@@ -20,8 +20,10 @@
  *     stored: arguments passed to `invoke`, resolved value of `updateSettings()`.
  * 13. A rejected update rejects with the backend error as is: rejection value of
  *     `updateSettings()`.
+ * 14. There is a backend exactly when the app runs inside Tauri: return value of `hasBackend()`
+ *     for both answers of `isTauri()`.
  */
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { describe, expect, it, vi } from "vitest";
 import {
   type FfmpegStatus,
@@ -29,13 +31,23 @@ import {
   getAppInfo,
   getFfmpegStatus,
   getSettings,
+  hasBackend,
   toBackendError,
   updateSettings,
 } from "./backend";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
+  isTauri: vi.fn(),
 }));
+
+describe("hasBackend", () => {
+  it.each([true, false])("returns %s when isTauri() does", (inTauri) => {
+    vi.mocked(isTauri).mockReturnValueOnce(inTauri);
+
+    expect(hasBackend()).toBe(inTauri);
+  });
+});
 
 describe("toBackendError", () => {
   it("passes a backend error object through unchanged", () => {
