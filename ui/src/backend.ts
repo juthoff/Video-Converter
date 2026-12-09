@@ -88,3 +88,36 @@ export interface FfmpegStatus {
 export function getFfmpegStatus(): Promise<FfmpegStatus> {
   return call<FfmpegStatus>("ffmpeg_status");
 }
+
+/** Mirrors `Settings` in `crates/vc-core/src/settings.rs`. `null` means "not set". */
+export interface Settings {
+  /** The format version. The backend sets it; send back what you got. */
+  version: number;
+  /**
+   * The folder that holds ffmpeg and ffprobe. Not set: the app searches for them. A build that
+   * carries its own FFmpeg ignores it; `FfmpegStatus.source` says which copy is in use.
+   */
+  ffmpegDir: string | null;
+  /** The default folder for exports. Not set: next to the source file. */
+  outputDir: string | null;
+  /** An FFmpeg encoder name such as `h264_videotoolbox`. Not set: the app chooses. */
+  preferredVideoEncoder: string | null;
+  /** How large the cache may grow, in megabytes. */
+  cacheLimitMb: number;
+}
+
+export function getSettings(): Promise<Settings> {
+  return call<Settings>("get_settings");
+}
+
+/**
+ * Checks and saves the settings. Resolves with what was stored, which can differ from what was
+ * sent (text is trimmed, empty text becomes `null`). Rejects with `invalid_argument` and a
+ * message naming the field when a value is not acceptable.
+ *
+ * Send every field, and `cacheLimitMb` as a whole number that is not negative: anything else
+ * does not reach the check and rejects with the kind `internal` and no usable message.
+ */
+export function updateSettings(settings: Settings): Promise<Settings> {
+  return call<Settings>("update_settings", { settings });
+}

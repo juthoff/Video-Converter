@@ -14,10 +14,24 @@
  *    `invoke`, resolved value of `getFfmpegStatus()`.
  * 10. A failed FFmpeg check rejects with the backend error as is: rejection value of
  *     `getFfmpegStatus()`.
+ * 11. The settings come from the `get_settings` command: arguments passed to `invoke`, resolved
+ *     value of `getSettings()`.
+ * 12. An update sends the settings to `update_settings` and resolves with what the backend
+ *     stored: arguments passed to `invoke`, resolved value of `updateSettings()`.
+ * 13. A rejected update rejects with the backend error as is: rejection value of
+ *     `updateSettings()`.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { describe, expect, it, vi } from "vitest";
-import { type FfmpegStatus, getAppInfo, getFfmpegStatus, toBackendError } from "./backend";
+import {
+  type FfmpegStatus,
+  type Settings,
+  getAppInfo,
+  getFfmpegStatus,
+  getSettings,
+  toBackendError,
+  updateSettings,
+} from "./backend";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -125,6 +139,47 @@ describe("getFfmpegStatus", () => {
       kind: "ffmpeg_not_found",
       message: "FFmpeg was not found.",
       detail: "/usr/bin\n/opt/homebrew/bin",
+    });
+  });
+});
+
+const storedSettings: Settings = {
+  version: 1,
+  ffmpegDir: "/opt/homebrew/bin",
+  outputDir: null,
+  preferredVideoEncoder: "h264_videotoolbox",
+  cacheLimitMb: 4096,
+};
+
+describe("getSettings", () => {
+  it("returns what the get_settings command reports", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(storedSettings);
+
+    await expect(getSettings()).resolves.toEqual(storedSettings);
+    expect(vi.mocked(invoke).mock.lastCall?.[0]).toBe("get_settings");
+  });
+});
+
+describe("updateSettings", () => {
+  it("sends the settings to update_settings and resolves with what the backend stored", async () => {
+    const sent: Settings = { ...storedSettings, ffmpegDir: " /opt/homebrew/bin ", version: 0 };
+    vi.mocked(invoke).mockResolvedValueOnce(storedSettings);
+
+    await expect(updateSettings(sent)).resolves.toEqual(storedSettings);
+    expect(vi.mocked(invoke).mock.lastCall).toEqual(["update_settings", { settings: sent }]);
+  });
+
+  it("rejects with the backend error when the settings are not valid", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce({
+      kind: "invalid_argument",
+      message: "The FFmpeg folder must be an absolute path: videos",
+      detail: null,
+    });
+
+    await expect(updateSettings({ ...storedSettings, ffmpegDir: "videos" })).rejects.toEqual({
+      kind: "invalid_argument",
+      message: "The FFmpeg folder must be an absolute path: videos",
+      detail: null,
     });
   });
 });
