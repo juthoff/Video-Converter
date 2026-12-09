@@ -13,15 +13,17 @@ coverage/
 /src-tauri/gen/
 /src-tauri/binaries/
 
-# Media: never commit samples or exports. Small generated fixtures live in tests/fixtures/.
+# Media: never commit samples or exports. Tests generate their clips into tests/fixtures/
+# (crates/vc-testkit), where these patterns ignore them too.
 *.mp4
 *.m4v
+*.m4a
 *.mkv
 *.mov
 *.avi
 *.webm
 *.ts.part
-!/tests/fixtures/**
+/tests/fixtures/*.part
 
 # App working data
 *.vcproj.cache/
