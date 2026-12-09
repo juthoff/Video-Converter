@@ -69,7 +69,8 @@ fn not_found_message(settings_dir: Option<&Path>) -> String {
         ),
         None => format!(
             "FFmpeg was not found. Install FFmpeg {MIN_VERSION} or newer, make sure ffmpeg and \
-             ffprobe are on your PATH, and start Video Converter again."
+             ffprobe are on your PATH, and check again. If you had to change PATH, start Video \
+             Converter again: a running app keeps the PATH it was started with."
         ),
     }
 }

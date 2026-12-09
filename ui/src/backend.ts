@@ -2,7 +2,7 @@
  * The only module that talks to the Rust backend. Every Tauri command gets one typed function
  * here, so components never call `invoke` with a bare string.
  */
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 
 /** Mirrors `ErrorKind` in `crates/vc-core/src/error.rs`. */
 export type ErrorKind =
@@ -46,6 +46,14 @@ export function toBackendError(error: unknown): BackendError {
     }
   }
   return internalError("Something went wrong inside the app.");
+}
+
+/**
+ * Whether the UI runs inside the app. In a plain browser (`npm run dev`) there is no backend and
+ * every command would fail, so callers skip them.
+ */
+export function hasBackend(): boolean {
+  return isTauri();
 }
 
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
