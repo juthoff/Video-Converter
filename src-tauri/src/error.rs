@@ -70,10 +70,13 @@ mod tests {
     //! 5. An FFmpeg I/O error shows its context and keeps the cause: `kind`, `message`, `detail`.
     //! 6. An invalid job id becomes an invalid argument: `kind`, `message`, `detail`.
     //! 7. A bare I/O error gets a generic message and keeps the cause: `kind`, `message`, `detail`.
+    //! 8. FFmpeg not found reaches the UI as `ffmpeg_not_found` with its message and the
+    //!    searched folders as detail: JSON value.
 
     use super::*;
     use serde_json::json;
     use std::io;
+    use std::path::PathBuf;
 
     #[test]
     fn serialises_to_kind_message_and_null_detail() {
@@ -176,6 +179,27 @@ mod tests {
                 message: "A file operation failed.".to_string(),
                 detail: Some("disk gone".to_string()),
             }
+        );
+    }
+
+    #[test]
+    fn ffmpeg_not_found_reaches_the_ui_as_ffmpeg_not_found() {
+        let ffmpeg_error = FfmpegError::NotFound {
+            settings_dir: None,
+            searched: vec![PathBuf::from("/usr/bin")],
+        };
+        let message = ffmpeg_error.to_string();
+        let detail = ffmpeg_error.detail();
+
+        let error = CommandError::from(ffmpeg_error);
+
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            json!({
+                "kind": "ffmpeg_not_found",
+                "message": message,
+                "detail": detail,
+            })
         );
     }
 }

@@ -37,7 +37,8 @@ Because it never touches a file or a process, every rule in it is covered by fas
 
 Everything that knows how FFmpeg is called:
 
-- finds `ffmpeg` and `ffprobe` (bundled copy first, then `PATH`) and checks their version;
+- finds `ffmpeg` and `ffprobe` and checks that the app can use them (see
+  [The FFmpeg the app uses](#the-ffmpeg-the-app-uses));
 - turns an export plan into an argument list;
 - runs the process, parses `-progress` output into progress events, and kills it on cancel;
 - detects which hardware encoders work on this machine by test-encoding one frame.
@@ -103,6 +104,33 @@ The default export target. `vc-core` holds the rules, taken from Media-Player's 
 check, so the app can say before exporting whether a file will play and what it will cost to make
 it play. Details and sources: [media-player-compatibility.md](media-player-compatibility.md).
 
+## The FFmpeg the app uses
+
+`vc_ffmpeg::locate` looks for `ffmpeg` and `ffprobe` in this order:
+
+1. **the bundled copy**, next to the app's executable (release builds);
+2. **the folder from the settings**, if the user set one;
+3. **`PATH`**. On macOS the Homebrew folders `/opt/homebrew/bin` and `/usr/local/bin` are searched
+   after it, because an app started from the Finder does not get the shell's `PATH`.
+
+The first place that has both programs is used. `PATH` counts as one place: as in a shell, each
+program is its first hit there, so the two may come from different folders. The copy is then
+checked, and a failed check is reported to the user with what to do about it. The search does not
+move on to the next place: nobody should run a different FFmpeg than the one they chose without
+knowing it.
+
+| Check | Requirement | Error kind when it fails |
+|---|---|---|
+| found at all | both programs exist in one of the places | `ffmpeg_not_found` |
+| runs | `-version` and `-encoders` answer as FFmpeg does, within ten seconds each | `ffmpeg_unusable` |
+| version | **6.0 or newer** for both programs; builds from FFmpeg's development branch count as newer | `ffmpeg_too_old` |
+| encoders | `aac` and `libx264`, which the Media Player profile is encoded with | `ffmpeg_missing_encoder` |
+
+The minimum is a support decision, not a limit found by testing: 6.0 (2023) keeps long-term
+distributions such as Ubuntu 24.04, which ships 6.1, usable, and nothing older is tested. It is
+`MIN_VERSION` in `vc_ffmpeg::version`; raise it there and here together. The UI
+asks for the result with the `ffmpeg_status` command.
+
 ## Errors and logging
 
 Each crate has one error type: `vc_core::error::CoreError`, `vc_ffmpeg::error::FfmpegError` and,
@@ -130,6 +158,7 @@ ever appears in `detail`.
 | `invalid_argument` | the caller passed something the app cannot work with |
 | `io` | reading or writing a file failed |
 | `internal` | a bug or an unexpected state; nothing the user can fix |
+| `ffmpeg_not_found`, `ffmpeg_unusable`, `ffmpeg_too_old`, `ffmpeg_missing_encoder` | see [The FFmpeg the app uses](#the-ffmpeg-the-app-uses) |
 
 The app logs through `tracing`. The shell writes the events as JSON lines to
 `video-converter.<date>.log` in the OS log directory, starts a new file each day and keeps the
