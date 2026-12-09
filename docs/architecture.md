@@ -103,6 +103,39 @@ The default export target. `vc-core` holds the rules, taken from Media-Player's 
 check, so the app can say before exporting whether a file will play and what it will cost to make
 it play. Details and sources: [media-player-compatibility.md](media-player-compatibility.md).
 
+## Errors and logging
+
+Each crate has one error type: `vc_core::error::CoreError`, `vc_ffmpeg::error::FfmpegError` and,
+in the shell, `CommandError`. All of them name what went wrong with an `ErrorKind` from
+`vc_core::error`, the one list of kinds the whole app shares.
+
+A command that fails rejects with a `CommandError`, which reaches the UI as:
+
+```json
+{ "kind": "io", "message": "Could not create the job log …", "detail": "Permission denied (os error 13)" }
+```
+
+| Field | Holds |
+|---|---|
+| `kind` | a stable snake_case name the UI can switch on. Kinds are added, never renamed. |
+| `message` | one or two sentences for the user, saying what failed and, where possible, what to do |
+| `detail` | technical text for diagnosis (an OS error, FFmpeg's output), or `null` |
+
+`ui/src/backend.ts` mirrors the shape as `BackendError` and turns anything else a failed call
+throws into one with the kind `internal`, so the UI handles a single shape. Raw FFmpeg text only
+ever appears in `detail`.
+
+| Kind | Meaning |
+|---|---|
+| `invalid_argument` | the caller passed something the app cannot work with |
+| `io` | reading or writing a file failed |
+| `internal` | a bug or an unexpected state; nothing the user can fix |
+
+The app logs through `tracing`. The shell writes the events as JSON lines to
+`video-converter.<date>.log` in the OS log directory, starts a new file each day and keeps the
+newest seven. FFmpeg's stderr is not mixed into that log: each job gets its own file,
+`jobs/<job id>.log` in the same directory (`vc_ffmpeg::job_log`).
+
 ## Data the app keeps
 
 | Data | Where | Lifetime |
@@ -110,6 +143,7 @@ it play. Details and sources: [media-player-compatibility.md](media-player-compa
 | Project (edit list, chapters, settings) | a `.vcproj` JSON file the user saves | until deleted |
 | Thumbnail, waveform and proxy cache | the OS cache directory | rebuilt on demand, size-limited |
 | Settings | the OS config directory | until changed |
+| App log and one stderr log per job | the OS log directory | seven daily files; job logs until deleted |
 | Job history | memory | until the app closes |
 
 ## Testing
