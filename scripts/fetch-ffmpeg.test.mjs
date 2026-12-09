@@ -93,6 +93,10 @@
  * 43. src-tauri/tauri.release.conf.json bundles ffmpeg and ffprobe: `bundle.externalBin`.
  * 44. src-tauri/tauri.conf.json bundles no sidecar, so development builds need no download:
  *     absence of `externalBin`.
+ * 45. src-tauri/capabilities/default.json grants exactly the core defaults and the open dialog:
+ *     `permissions`.
+ * 46. The video extensions a folder is searched for are the same in Rust and in the UI, in the
+ *     same order: `VIDEO_EXTENSIONS` in crates/vc-core/src/media.rs and ui/src/backend.ts.
  */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -1062,5 +1066,29 @@ describe("the repository's files", () => {
 
     assert.equal(JSON.parse(text).bundle.externalBin, undefined);
     assert.ok(!text.includes("externalBin"));
+  });
+
+  it("src-tauri/capabilities/default.json grants exactly the core defaults and the open dialog", async () => {
+    const capability = JSON.parse(
+      await readFile(path.join(REPO, "src-tauri", "capabilities", "default.json"), "utf8"),
+    );
+
+    assert.deepEqual(capability.permissions, ["core:default", "dialog:allow-open"]);
+  });
+
+  it("the video extensions are the same in Rust and in the UI, in the same order", async () => {
+    /** The quoted strings of the array literal assigned to `VIDEO_EXTENSIONS` in `source`. */
+    function extensionsIn(file, source) {
+      const array = /\bconst VIDEO_EXTENSIONS\b[^=]*=\s*(?:Object\.freeze\(\s*)?\[([^\]]*)\]/.exec(source);
+      assert.ok(array, `no VIDEO_EXTENSIONS array in ${file}`);
+      return [...array[1].matchAll(/"([^"]*)"/g)].map((match) => match[1]);
+    }
+    const rustFile = path.join("crates", "vc-core", "src", "media.rs");
+    const uiFile = path.join("ui", "src", "backend.ts");
+    const rust = extensionsIn(rustFile, await readFile(path.join(REPO, rustFile), "utf8"));
+    const ui = extensionsIn(uiFile, await readFile(path.join(REPO, uiFile), "utf8"));
+
+    assert.equal(rust.length, 17, `Rust: ${rust.join(", ")}`);
+    assert.deepEqual(ui, rust);
   });
 });
