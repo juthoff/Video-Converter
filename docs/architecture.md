@@ -165,13 +165,52 @@ The app logs through `tracing`. The shell writes the events as JSON lines to
 newest seven. FFmpeg's stderr is not mixed into that log: each job gets its own file,
 `jobs/<job id>.log` in the same directory (`vc_ffmpeg::job_log`).
 
+## Settings
+
+What the app remembers between runs is one struct, `vc_core::settings::Settings`:
+
+| Field (JSON key) | Meaning | When not set |
+|---|---|---|
+| `ffmpegDir` | the folder that holds ffmpeg and ffprobe | the app searches for them |
+| `outputDir` | the folder exports go to by default | next to the source file |
+| `preferredVideoEncoder` | the FFmpeg encoder for video, for example `h264_videotoolbox` | the app chooses |
+| `cacheLimitMb` | how large the cache may grow, 100 to 1,000,000 | 2048 |
+| `version` | the format version, currently 1 | read as the oldest format |
+
+The shell stores it as `settings.json` in the OS config directory (`settings_store`), writing a
+new file beside it and renaming that over the old one, so a crash never leaves half a file. The
+UI reads and changes it with the `get_settings` and `update_settings` commands.
+
+Two rules keep a bad file from costing the user their settings:
+
+- **Reading never fails.** A missing field takes its default. A field of the wrong kind does
+  too, and is logged; the rest is kept. Only a file that is not a JSON object at all, or not
+  text, gives the defaults throughout. That file is renamed to `settings.invalid.json` (replacing
+  an older one) so that the next save does not overwrite it. A file from a newer app version is
+  read for the fields this version knows.
+- **Writing is checked.** `update_settings` rejects with `invalid_argument` when a folder is not
+  a full path or is longer than 4096 bytes, the encoder is not an encoder name, or the cache
+  limit is out of range. Nothing is stored then. A value in the file that breaks one of these
+  rules is treated like a field of the wrong kind, so the rest of the app can rely on them
+  however the settings came in.
+
+On Windows the FFmpeg folder must be on a drive letter (`C:\…`). A network path
+(`\\server\share`) is refused there, because the app starts programs from that folder and such a
+path can name any server. The output folder may be a network path.
+
+The FFmpeg folder only matters when the app has no bundled copy: see
+[The FFmpeg the app uses](#the-ffmpeg-the-app-uses).
+
+A format change that renames a field or changes its meaning raises `SETTINGS_VERSION` and adds a
+step to `MIGRATIONS` in the same module, which carries older files over when they are read.
+
 ## Data the app keeps
 
 | Data | Where | Lifetime |
 |---|---|---|
 | Project (edit list, chapters, settings) | a `.vcproj` JSON file the user saves | until deleted |
 | Thumbnail, waveform and proxy cache | the OS cache directory | rebuilt on demand, size-limited |
-| Settings | the OS config directory | until changed |
+| Settings | `settings.json` in the OS config directory | until changed |
 | App log and one stderr log per job | the OS log directory | seven daily files; job logs until deleted |
 | Job history | memory | until the app closes |
 
