@@ -9,7 +9,9 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
-    "test": "vitest run",
+    "test": "vitest run && node --test \"scripts/**/*.test.mjs\"",
+    "fetch-ffmpeg": "node scripts/fetch-ffmpeg.mjs",
+    "build:release": "node scripts/fetch-ffmpeg.mjs && tauri build --config src-tauri/tauri.release.conf.json",
     "tauri": "tauri"
   },
   "dependencies": {
