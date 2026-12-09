@@ -1,0 +1,63 @@
+{
+    "streams": [
+        {
+            "index": 0,
+            "codec_name": "h264",
+            "profile": "Constrained Baseline",
+            "codec_type": "video",
+            "codec_tag_string": "encv",
+            "codec_tag": "0x76636e65",
+            "width": 320,
+            "height": 180,
+            "pix_fmt": "yuv420p",
+            "r_frame_rate": "25/1",
+            "avg_frame_rate": "25/1",
+            "duration": "2.000000",
+            "bit_rate": "599040",
+            "bits_per_raw_sample": "8",
+            "disposition": {
+                "default": 1,
+                "attached_pic": 0
+            },
+            "tags": {
+                "language": "und",
+                "handler_name": "VideoHandler"
+            }
+        },
+        {
+            "index": 1,
+            "codec_name": "aac",
+            "profile": "LC",
+            "codec_type": "audio",
+            "codec_tag_string": "enca",
+            "codec_tag": "0x61636e65",
+            "sample_rate": "44100",
+            "channels": 2,
+            "channel_layout": "stereo",
+            "r_frame_rate": "0/0",
+            "avg_frame_rate": "0/0",
+            "duration": "2.000000",
+            "bit_rate": "128000",
+            "disposition": {
+                "default": 1,
+                "attached_pic": 0
+            },
+            "tags": {
+                "language": "eng",
+                "handler_name": "SoundHandler"
+            }
+        }
+    ],
+    "chapters": [
+
+    ],
+    "format": {
+        "filename": "mp4-encrypted.mp4",
+        "nb_streams": 2,
+        "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+        "format_long_name": "QuickTime / MOV",
+        "duration": "2.000000",
+        "size": "171579",
+        "bit_rate": "686316"
+    }
+}

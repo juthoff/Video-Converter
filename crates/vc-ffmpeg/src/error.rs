@@ -58,6 +58,19 @@ pub enum FfmpegError {
     /// technical: why it did not start, or what it printed instead.
     #[error("{} could not be run as FFmpeg. Reinstall FFmpeg.", .path.display())]
     Unusable { path: PathBuf, reason: String },
+    /// A path to a media file that FFmpeg cannot be given safely: not absolute, or not text.
+    #[error(
+        "The path \"{}\" cannot be used: a full (absolute) path made of readable text is needed.",
+        .path.display()
+    )]
+    InvalidPath { path: PathBuf },
+    /// ffprobe could not make sense of the file at `path`. `reason` is technical: what ffprobe
+    /// printed.
+    #[error(
+        "{} is not a video or audio file that Video Converter can read.",
+        .path.display()
+    )]
+    MediaUnreadable { path: PathBuf, reason: String },
 }
 
 fn not_found_message(settings_dir: Option<&Path>) -> String {
@@ -84,6 +97,8 @@ impl FfmpegError {
             FfmpegError::TooOld { .. } => ErrorKind::FfmpegTooOld,
             FfmpegError::MissingEncoders { .. } => ErrorKind::FfmpegMissingEncoder,
             FfmpegError::Unusable { .. } => ErrorKind::FfmpegUnusable,
+            FfmpegError::InvalidPath { .. } => ErrorKind::InvalidArgument,
+            FfmpegError::MediaUnreadable { .. } => ErrorKind::MediaUnreadable,
         }
     }
 
@@ -99,7 +114,12 @@ impl FfmpegError {
                 Some(folders.join("\n"))
             }
             FfmpegError::Unusable { reason, .. } => Some(reason.clone()),
+            FfmpegError::MediaUnreadable { reason, .. } if !reason.is_empty() => {
+                Some(reason.clone())
+            }
             FfmpegError::InvalidJobId(_)
+            | FfmpegError::InvalidPath { .. }
+            | FfmpegError::MediaUnreadable { .. }
             | FfmpegError::NotFound { .. }
             | FfmpegError::TooOld { .. }
             | FfmpegError::MissingEncoders { .. } => None,
@@ -125,6 +145,12 @@ mod tests {
     //! 8. Missing encoders are named with the path: `kind()`, `to_string()`, `detail()`.
     //! 9. An unusable tool names its path and keeps the raw reason out of the message, in
     //!    detail: `kind()`, `to_string()`, `detail()`.
+    //! 10. An invalid path names the path and asks for a full path: `kind()`, `to_string()`,
+    //!     `detail()`.
+    //! 11. Unreadable media names the file, says it is no video or audio file the app can read,
+    //!     and keeps ffprobe's reason out of the message, in detail: `kind()`, `to_string()`,
+    //!     `detail()`.
+    //! 12. Unreadable media without a reason has no detail: `detail()`.
 
     use super::*;
     use crate::version::{Version, MIN_VERSION};
@@ -299,5 +325,49 @@ mod tests {
         assert_eq!(error.detail(), Some(reason.to_string()));
         assert_mentions(&message, &[&path.display().to_string()]);
         assert!(!message.contains(reason), "raw output in {message:?}");
+    }
+
+    #[test]
+    fn invalid_path_names_the_path_and_asks_for_a_full_path() {
+        let path = PathBuf::from("Videos/film.mp4");
+        let error = FfmpegError::InvalidPath { path: path.clone() };
+        let message = error.to_string();
+
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        assert_eq!(error.detail(), None);
+        assert_mentions(&message, &[&path.display().to_string()]);
+        let lower = message.to_lowercase();
+        assert!(
+            lower.contains("full") || lower.contains("absolute"),
+            "no word for a full path in {message:?}"
+        );
+    }
+
+    #[test]
+    fn unreadable_media_names_the_file_and_keeps_the_reason_in_detail() {
+        let path = PathBuf::from("/Users/me/Movies/notes.mp4");
+        let reason = "[mov,mp4,m4a,3gp,3g2,mj2 @ 0x74cc44000] moov atom not found\n\
+                      file:/Users/me/Movies/notes.mp4: Invalid data found when processing input";
+        let error = FfmpegError::MediaUnreadable {
+            path: path.clone(),
+            reason: reason.to_string(),
+        };
+        let message = error.to_string();
+
+        assert_eq!(error.kind(), ErrorKind::MediaUnreadable);
+        assert_eq!(error.detail(), Some(reason.to_string()));
+        assert_mentions(&message, &[&path.display().to_string()]);
+        assert_mentions_ignoring_case(&message, &["video", "audio", "not"]);
+        assert!(!message.contains("moov atom"), "raw output in {message:?}");
+    }
+
+    #[test]
+    fn unreadable_media_without_a_reason_has_no_detail() {
+        let error = FfmpegError::MediaUnreadable {
+            path: PathBuf::from("/Users/me/Movies/notes.mp4"),
+            reason: String::new(),
+        };
+
+        assert_eq!(error.detail(), None);
     }
 }
