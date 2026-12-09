@@ -133,6 +133,35 @@ distributions such as Ubuntu 24.04, which ships 6.1, usable, and nothing older i
 `MIN_VERSION` in `vc_ffmpeg::version`; raise it there and here together. The UI
 asks for the result with the `ffmpeg_status` command.
 
+## Reading a file
+
+Every feature starts from knowing what a file holds. `vc_ffmpeg::probe::probe` answers that with
+one `vc_core::media::MediaInfo`:
+
+| Part | Holds |
+|---|---|
+| container | ffprobe's format name and long name, duration, size, bit rate, tags |
+| streams | per stream: kind, codec, profile, codec tag, language, title, dispositions, tags, and for video the size, pixel format, frame rate and bit depth, for audio the channels, layout and sample rate |
+| chapters | start, end and title |
+| MP4 layout | for MP4-family files: whether the index comes first (faststart) and whether the file is fragmented |
+
+Most of it comes from `ffprobe -of json -show_format -show_streams -show_chapters`. Three things
+do not, and are worked out by the app:
+
+- **Faststart and fragmentation** are not in ffprobe's output. The app reads the box headers at
+  the top level of the file (`moov`, `mdat`, `moof`) and an `mvex` inside `moov`. A seek skips
+  each box, so the cost does not grow with the size of the file; the walk reads at most 16,384
+  headers.
+- **Encryption.** ffprobe names the codec inside an encrypted track as if it were a normal one.
+  The sample entry type in the file (`encv`, `enca`, …) is the sign, read from each track of the
+  first `moov` (`trak/mdia/minf/stbl/stsd`) in the same walk.
+- **Cover art** is a video stream for ffprobe. The model marks it, and it is never taken for the
+  video to play.
+
+The file is always handed to FFmpeg as `-i file:<absolute path>`, so that no file name can be
+read as an option or as a network address. A file ffprobe cannot read gives `media_unreadable`,
+with ffprobe's own words as the detail; a file that is not there gives `io`.
+
 ## Errors and logging
 
 Each crate has one error type: `vc_core::error::CoreError`, `vc_ffmpeg::error::FfmpegError` and,
@@ -161,6 +190,7 @@ ever appears in `detail`.
 | `io` | reading or writing a file failed |
 | `internal` | a bug or an unexpected state; nothing the user can fix |
 | `ffmpeg_not_found`, `ffmpeg_unusable`, `ffmpeg_too_old`, `ffmpeg_missing_encoder` | see [The FFmpeg the app uses](#the-ffmpeg-the-app-uses) |
+| `media_unreadable` | the file is not media the app can read; see [Reading a file](#reading-a-file) |
 
 The app logs through `tracing`. The shell writes the events as JSON lines to
 `video-converter.<date>.log` in the OS log directory, starts a new file each day and keeps the
