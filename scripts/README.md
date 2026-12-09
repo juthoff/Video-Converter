@@ -5,7 +5,9 @@ Build helpers that run with plain Node, without dependencies.
 - `fetch-ffmpeg.mjs`: downloads the FFmpeg that release builds bundle.
 - `ffmpeg-builds.json`: which FFmpeg build each platform gets, pinned by URL and SHA-256.
 - `lib/ffmpeg-builds.mjs`: the logic behind the command.
-- `fetch-ffmpeg.test.mjs`: its tests (`node --test`, part of `npm test`).
+- `fetch-ffmpeg.test.mjs`: its tests (`node --test`, part of `npm test`). They also check files
+  of the repository that must agree with each other, such as the Tauri configs, the window's
+  permissions and the list of video extensions in Rust and TypeScript.
 
 ## Fetching FFmpeg
 

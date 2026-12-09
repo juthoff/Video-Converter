@@ -70,7 +70,13 @@ a tooltip.
 
 ## Library
 
-Where files come in. Drop files or folders onto the window, or use **Add files**.
+Where files come in. Drop files or folders onto the window, whichever view is shown, or use
+**Add files** or **Add folder**. A folder is searched for video files, and the files appear at
+once and fill in as they are read. **Clear** empties the list, and each row has **Remove**;
+neither touches the files themselves.
+
+A file that cannot be read stays in the list with the reason in place of its contents, and
+**Details** shows what FFmpeg said about it.
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐

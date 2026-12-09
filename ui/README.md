@@ -9,6 +9,9 @@ The React 19 + TypeScript interface, built with Vite. Design: [`docs/design/ui.m
 - `src/errors.tsx`: the one place a failed command is shown. Report with `useReportError()`;
   `ErrorBanner` shows it.
 - `src/FfmpegNotice.tsx`: the notice shown while the app has no usable FFmpeg.
+- `src/library/`: the imported files and the reading of them. See its
+  [README](src/library/README.md).
+- `src/format.ts`: how values of the media model are worded: durations, codec names, channels.
 - `src/views/`: one module per view (Library, Editor, Export, Queue), and `views.ts` with their
   order and titles.
 - `src/backend.ts`: the only module that calls the Rust backend. Add one typed function per command.
@@ -22,6 +25,8 @@ alone in a browser (no backend: the sidebar says so and no command is called), o
 ## Rules for new UI
 
 - A failed command goes to `useReportError()`. Do not invent another place to show errors.
+  The one exception is an outcome the user expects to meet and that belongs to one item: a
+  file that cannot be read is shown in its row of the Library, not in the banner.
 - Text from outside the app (messages, FFmpeg output, file names, tags) is rendered as text,
   never as HTML.
 - Everything works by keyboard. Do not remove the focus outline; `styles.css` has one for all.
