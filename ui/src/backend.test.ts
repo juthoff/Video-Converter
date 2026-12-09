@@ -10,10 +10,14 @@
  * 7. A backend error whose `detail` is not a string gets `detail: null`: `kind`, `message`,
  *    `detail`.
  * 8. A rejected command rejects with the normalised error: rejection value of `getAppInfo()`.
+ * 9. The FFmpeg status comes from the `ffmpeg_status` command: command name passed to
+ *    `invoke`, resolved value of `getFfmpegStatus()`.
+ * 10. A failed FFmpeg check rejects with the backend error as is: rejection value of
+ *     `getFfmpegStatus()`.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { describe, expect, it, vi } from "vitest";
-import { getAppInfo, toBackendError } from "./backend";
+import { type FfmpegStatus, getAppInfo, getFfmpegStatus, toBackendError } from "./backend";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -93,6 +97,34 @@ describe("getAppInfo", () => {
       kind: "internal",
       message: "command app_info not found",
       detail: null,
+    });
+  });
+});
+
+describe("getFfmpegStatus", () => {
+  it("returns what the ffmpeg_status command reports", async () => {
+    const status: FfmpegStatus = {
+      source: "path",
+      ffmpeg: { path: "/opt/homebrew/bin/ffmpeg", version: "9.1" },
+      ffprobe: { path: "/opt/homebrew/bin/ffprobe", version: "9.1" },
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(status);
+
+    await expect(getFfmpegStatus()).resolves.toEqual(status);
+    expect(vi.mocked(invoke).mock.lastCall?.[0]).toBe("ffmpeg_status");
+  });
+
+  it("rejects with the backend error when FFmpeg is not usable", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce({
+      kind: "ffmpeg_not_found",
+      message: "FFmpeg was not found.",
+      detail: "/usr/bin\n/opt/homebrew/bin",
+    });
+
+    await expect(getFfmpegStatus()).rejects.toEqual({
+      kind: "ffmpeg_not_found",
+      message: "FFmpeg was not found.",
+      detail: "/usr/bin\n/opt/homebrew/bin",
     });
   });
 });

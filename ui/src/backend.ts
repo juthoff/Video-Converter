@@ -5,7 +5,14 @@
 import { invoke } from "@tauri-apps/api/core";
 
 /** Mirrors `ErrorKind` in `crates/vc-core/src/error.rs`. */
-export type ErrorKind = "invalid_argument" | "io" | "internal";
+export type ErrorKind =
+  | "invalid_argument"
+  | "io"
+  | "internal"
+  | "ffmpeg_not_found"
+  | "ffmpeg_too_old"
+  | "ffmpeg_missing_encoder"
+  | "ffmpeg_unusable";
 
 /**
  * What every function of this module rejects with. Mirrors `CommandError` in
@@ -57,4 +64,27 @@ export interface AppInfo {
 
 export function getAppInfo(): Promise<AppInfo> {
   return call<AppInfo>("app_info");
+}
+
+/** One of the two FFmpeg programs. Mirrors `ToolInfo` in `src-tauri/src/lib.rs`. */
+export interface ToolInfo {
+  path: string;
+  /** As the program prints it, for example `9.1` or `N-118193-gabc1234`. */
+  version: string;
+}
+
+/** The FFmpeg the app uses. Mirrors `FfmpegStatus` in `src-tauri/src/lib.rs`. */
+export interface FfmpegStatus {
+  /** Where it was found: shipped with the app, the folder from the settings, or `PATH`. */
+  source: "bundled" | "settings" | "path";
+  ffmpeg: ToolInfo;
+  ffprobe: ToolInfo;
+}
+
+/**
+ * Finds FFmpeg and checks it. Rejects with one of the `ffmpeg_*` kinds when there is none the
+ * app can use; the message says how to fix that.
+ */
+export function getFfmpegStatus(): Promise<FfmpegStatus> {
+  return call<FfmpegStatus>("ffmpeg_status");
 }

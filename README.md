@@ -32,8 +32,9 @@ exactly is in [docs/media-player-compatibility.md](docs/media-player-compatibili
 ## Develop
 
 You need [Rust](https://rustup.rs) (stable), Node.js 22 or newer, and the
-[Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform. FFmpeg must be on
-your `PATH` until the app bundles its own (M1).
+[Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform. FFmpeg 6.0 or
+newer, with `libx264`, must be on your `PATH` until the app bundles its own (M1); the tests use it
+too.
 
 ```sh
 npm ci

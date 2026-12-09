@@ -20,16 +20,28 @@ pub enum ErrorKind {
     Io,
     /// A bug or an unexpected state; nothing the user can fix.
     Internal,
+    /// Neither a bundled copy, the folder from the settings nor `PATH` has ffmpeg and ffprobe.
+    FfmpegNotFound,
+    /// The FFmpeg that was found is older than the app supports.
+    FfmpegTooOld,
+    /// The FFmpeg that was found was built without an encoder the app needs.
+    FfmpegMissingEncoder,
+    /// A file named like FFmpeg was found but does not run as FFmpeg.
+    FfmpegUnusable,
 }
 
 impl ErrorKind {
     /// Every kind, for tests and documentation that must cover all of them.
     // Not compiler-checked: a new variant must be added here by hand, and to the `ErrorKind`
     // union in `ui/src/backend.ts`.
-    pub const ALL: [ErrorKind; 3] = [
+    pub const ALL: [ErrorKind; 7] = [
         ErrorKind::InvalidArgument,
         ErrorKind::Io,
         ErrorKind::Internal,
+        ErrorKind::FfmpegNotFound,
+        ErrorKind::FfmpegTooOld,
+        ErrorKind::FfmpegMissingEncoder,
+        ErrorKind::FfmpegUnusable,
     ];
 
     /// The name this kind has on the wire and in logs.
@@ -38,6 +50,10 @@ impl ErrorKind {
             ErrorKind::InvalidArgument => "invalid_argument",
             ErrorKind::Io => "io",
             ErrorKind::Internal => "internal",
+            ErrorKind::FfmpegNotFound => "ffmpeg_not_found",
+            ErrorKind::FfmpegTooOld => "ffmpeg_too_old",
+            ErrorKind::FfmpegMissingEncoder => "ffmpeg_missing_encoder",
+            ErrorKind::FfmpegUnusable => "ffmpeg_unusable",
         }
     }
 }
@@ -72,18 +88,39 @@ mod tests {
     //! 3. Wire names are unique: `as_str()` over `ErrorKind::ALL`.
     //! 4. A kind displays as its wire name: `to_string()`.
     //! 5. An invalid argument keeps its message: `CoreError::kind()`, `to_string()`.
+    //! 6. `ALL` lists every kind, the FFmpeg kinds included: length and members of
+    //!    `ErrorKind::ALL`.
 
     use super::*;
     use std::collections::HashSet;
 
+    const WIRE_NAMES: [(ErrorKind, &str); 7] = [
+        (ErrorKind::InvalidArgument, "invalid_argument"),
+        (ErrorKind::Io, "io"),
+        (ErrorKind::Internal, "internal"),
+        (ErrorKind::FfmpegNotFound, "ffmpeg_not_found"),
+        (ErrorKind::FfmpegTooOld, "ffmpeg_too_old"),
+        (ErrorKind::FfmpegMissingEncoder, "ffmpeg_missing_encoder"),
+        (ErrorKind::FfmpegUnusable, "ffmpeg_unusable"),
+    ];
+
     #[test]
     fn each_kind_has_a_fixed_wire_name() {
-        for (kind, wire) in [
-            (ErrorKind::InvalidArgument, "invalid_argument"),
-            (ErrorKind::Io, "io"),
-            (ErrorKind::Internal, "internal"),
-        ] {
+        for (kind, wire) in WIRE_NAMES {
             assert_eq!(kind.as_str(), wire, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn all_lists_every_kind() {
+        assert_eq!(
+            ErrorKind::ALL.len(),
+            WIRE_NAMES.len(),
+            "{:?}",
+            ErrorKind::ALL
+        );
+        for (kind, _) in WIRE_NAMES {
+            assert!(ErrorKind::ALL.contains(&kind), "{kind:?} missing in ALL");
         }
     }
 
