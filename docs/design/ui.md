@@ -16,6 +16,58 @@ bring files in, edit them, choose the output, watch it being made.
 
 The Queue entry shows the number of unfinished jobs, so progress is visible from every view.
 
+## The frame around the views
+
+### Getting around
+
+| With | How |
+|---|---|
+| Mouse | click an entry in the sidebar |
+| Keyboard, anywhere | **Ctrl+1** to **Ctrl+4**, or the same with **Cmd**, open Library, Editor, Export, Queue |
+| Keyboard, in the sidebar | **↑ ↓ Home End** move between the entries, **Enter** or **Space** opens one |
+
+The current view is part of the address (`#/editor`), so reloading the window keeps it. After a
+switch, focus is on the view's heading: a screen reader reads the new view's name, and Tab goes
+on inside the view. Whatever has keyboard focus shows the same outline everywhere.
+
+### When something goes wrong
+
+A command that fails shows its message in one banner above the view, the same place for every
+view. **Details** opens the technical text (an OS error, FFmpeg's output) for a bug report;
+**Dismiss** closes the banner. A newer error replaces the one shown.
+
+```
+┌──────────┬──────────────────────────────────────────────────────────┐
+│ Library  │ ┌──────────────────────────────────────────────────────┐ │
+│ Editor   │ │ The settings could not be saved. [Details] [Dismiss] │ │
+│ Export   │ └──────────────────────────────────────────────────────┘ │
+│ Queue    │ Library                                                  │
+```
+
+The banner is for what should not happen. A problem the user is expected to meet and can fix
+gets its own notice in the same place, and stays until it is fixed.
+
+### FFmpeg is missing
+
+Without a usable FFmpeg the app says so above every view, with what to do, and **Check again**
+repeats the search once FFmpeg is installed. The views stay usable meanwhile. The text is the
+backend's message for the case at hand (not found, too old, an encoder missing, not runnable).
+
+```
+│ ┌────────────────────────────────────────────────────────────────┐ │
+│ │ FFmpeg is needed                                               │ │
+│ │ FFmpeg was not found. Install FFmpeg 6.0 or newer, make sure   │ │
+│ │ ffmpeg and ffprobe are on your PATH, and check again. …        │ │
+│ │ [Check again]                                                  │ │
+│ └────────────────────────────────────────────────────────────────┘ │
+```
+
+When the notice or the banner goes away while one of its buttons has focus, focus moves to the
+view's heading.
+
+The sidebar's last lines show the app version and the FFmpeg version in use, with its path as
+a tooltip.
+
 ## Library
 
 Where files come in. Drop files or folders onto the window, or use **Add files**.
@@ -142,4 +194,4 @@ system notification appears when the queue is empty.
   overwrites a file without asking.
 - **Usable by keyboard**, with visible focus, and readable by screen readers.
 - **Dark by default**, since video is judged against a dark surround. A light theme follows the
-  system setting.
+  system setting, and switches with it while the app is open.

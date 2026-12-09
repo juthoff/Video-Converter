@@ -1,11 +1,21 @@
+/*
+ * Colours are variables on :root. The dark values are the default, since video is judged
+ * against a dark surround; the light block below replaces them when the system asks for light.
+ * A new colour variable needs a value in both places (styles.test.ts checks that).
+ */
 :root {
-  color-scheme: dark;
+  color-scheme: dark light;
   --bg: #16181d;
   --panel: #1e2128;
   --border: #2c313b;
   --text: #e6e8ec;
   --muted: #98a0ae;
   --accent: #4f8cff;
+  --danger-bg: #3a1d1f;
+  --danger-border: #a8444a;
+  --notice-bg: #33290f;
+  --notice-border: #a07a1c;
+  --focus: var(--accent);
 
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 14px;
@@ -13,8 +23,29 @@
   background: var(--bg);
 }
 
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f6f7f9;
+    --panel: #ebedf1;
+    --border: #cfd4dc;
+    --text: #1b1e24;
+    --muted: #5a6373;
+    --accent: #1f5fd6;
+    --danger-bg: #fbe9ea;
+    --danger-border: #c2444b;
+    --notice-bg: #fdf3d7;
+    --notice-border: #a87b0a;
+  }
+}
+
 * {
   box-sizing: border-box;
+}
+
+/* One focus style for everything that can take focus, so nothing is left without one. */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 html,
@@ -22,6 +53,10 @@ body,
 #root {
   height: 100%;
   margin: 0;
+}
+
+button {
+  font: inherit;
 }
 
 .app {
@@ -41,7 +76,6 @@ body,
 
 .nav-button {
   padding: 8px 12px;
-  font: inherit;
   color: var(--muted);
   text-align: left;
   background: none;
@@ -52,10 +86,6 @@ body,
 
 .nav-button:hover {
   color: var(--text);
-}
-
-.nav-button:focus-visible {
-  outline: 2px solid var(--accent);
 }
 
 .nav-button[aria-current="page"] {
@@ -70,7 +100,90 @@ body,
   color: var(--muted);
 }
 
+.content {
+  display: flex;
+  flex-direction: column;
+  /* A grid item does not shrink below its content unless told to. Without these two the
+     window grows with a long view, and `.view` below never gets to scroll. */
+  min-width: 0;
+  min-height: 0;
+}
+
+.error-banner,
+.ffmpeg-notice {
+  margin: 12px 16px 0;
+  padding: 12px 16px;
+  border: 1px solid;
+  border-radius: 6px;
+}
+
+.error-banner {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px 16px;
+  align-items: start;
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+.error-message {
+  margin: 0;
+}
+
+.error-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.error-detail {
+  grid-column: 1 / -1;
+  max-height: 12em;
+  margin: 0;
+  overflow: auto;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ffmpeg-notice {
+  background: var(--notice-bg);
+  border-color: var(--notice-border);
+}
+
+.ffmpeg-notice h2 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.ffmpeg-notice p {
+  max-width: 70ch;
+  margin: 0 0 12px;
+}
+
+.error-banner button,
+.ffmpeg-notice button {
+  padding: 4px 12px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+/* The button is switched off with `aria-disabled`, not `disabled`: see FfmpegNotice.tsx. */
+.ffmpeg-notice button[aria-disabled="true"] {
+  color: var(--muted);
+  cursor: default;
+}
+
+.ffmpeg-progress {
+  margin-left: 12px;
+  color: var(--muted);
+}
+
 .view {
+  flex: 1;
   padding: 24px 32px;
   overflow: auto;
 }

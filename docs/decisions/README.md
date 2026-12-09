@@ -13,3 +13,4 @@ never rewritten; a changed decision gets a new record.
 | [0005](0005-copy-before-encode.md) | Copy streams before encoding them |
 | [0006](0006-non-destructive-projects.md) | Editing is non-destructive |
 | [0007](0007-chapter-formats.md) | Chapters are written as a QuickTime track and a Nero atom |
+| [0008](0008-ffmpeg-build-source.md) | Bundled FFmpeg comes from pinned third-party builds |

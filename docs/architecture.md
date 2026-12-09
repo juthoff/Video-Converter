@@ -37,7 +37,8 @@ Because it never touches a file or a process, every rule in it is covered by fas
 
 Everything that knows how FFmpeg is called:
 
-- finds `ffmpeg` and `ffprobe` (bundled copy first, then `PATH`) and checks their version;
+- finds `ffmpeg` and `ffprobe` and checks that the app can use them (see
+  [The FFmpeg the app uses](#the-ffmpeg-the-app-uses));
 - turns an export plan into an argument list;
 - runs the process, parses `-progress` output into progress events, and kills it on cancel;
 - detects which hardware encoders work on this machine by test-encoding one frame.
@@ -103,6 +104,35 @@ The default export target. `vc-core` holds the rules, taken from Media-Player's 
 check, so the app can say before exporting whether a file will play and what it will cost to make
 it play. Details and sources: [media-player-compatibility.md](media-player-compatibility.md).
 
+## The FFmpeg the app uses
+
+`vc_ffmpeg::locate` looks for `ffmpeg` and `ffprobe` in this order:
+
+1. **the bundled copy**, next to the app's executable. Builds made with
+   `src-tauri/tauri.release.conf.json` have one: a pinned FFmpeg that
+   `scripts/fetch-ffmpeg.mjs` downloads and checks (ADR 0008);
+2. **the folder from the settings**, if the user set one;
+3. **`PATH`**. On macOS the Homebrew folders `/opt/homebrew/bin` and `/usr/local/bin` are searched
+   after it, because an app started from the Finder does not get the shell's `PATH`.
+
+The first place that has both programs is used. `PATH` counts as one place: as in a shell, each
+program is its first hit there, so the two may come from different folders. The copy is then
+checked, and a failed check is reported to the user with what to do about it. The search does not
+move on to the next place: nobody should run a different FFmpeg than the one they chose without
+knowing it.
+
+| Check | Requirement | Error kind when it fails |
+|---|---|---|
+| found at all | both programs exist in one of the places | `ffmpeg_not_found` |
+| runs | `-version` and `-encoders` answer as FFmpeg does, within ten seconds each | `ffmpeg_unusable` |
+| version | **6.0 or newer** for both programs; builds from FFmpeg's development branch count as newer | `ffmpeg_too_old` |
+| encoders | `aac` and `libx264`, which the Media Player profile is encoded with | `ffmpeg_missing_encoder` |
+
+The minimum is a support decision, not a limit found by testing: 6.0 (2023) keeps long-term
+distributions such as Ubuntu 24.04, which ships 6.1, usable, and nothing older is tested. It is
+`MIN_VERSION` in `vc_ffmpeg::version`; raise it there and here together. The UI
+asks for the result with the `ffmpeg_status` command.
+
 ## Errors and logging
 
 Each crate has one error type: `vc_core::error::CoreError`, `vc_ffmpeg::error::FfmpegError` and,
@@ -130,11 +160,51 @@ ever appears in `detail`.
 | `invalid_argument` | the caller passed something the app cannot work with |
 | `io` | reading or writing a file failed |
 | `internal` | a bug or an unexpected state; nothing the user can fix |
+| `ffmpeg_not_found`, `ffmpeg_unusable`, `ffmpeg_too_old`, `ffmpeg_missing_encoder` | see [The FFmpeg the app uses](#the-ffmpeg-the-app-uses) |
 
 The app logs through `tracing`. The shell writes the events as JSON lines to
 `video-converter.<date>.log` in the OS log directory, starts a new file each day and keeps the
 newest seven. FFmpeg's stderr is not mixed into that log: each job gets its own file,
 `jobs/<job id>.log` in the same directory (`vc_ffmpeg::job_log`).
+
+## Settings
+
+What the app remembers between runs is one struct, `vc_core::settings::Settings`:
+
+| Field (JSON key) | Meaning | When not set |
+|---|---|---|
+| `ffmpegDir` | the folder that holds ffmpeg and ffprobe | the app searches for them |
+| `outputDir` | the folder exports go to by default | next to the source file |
+| `preferredVideoEncoder` | the FFmpeg encoder for video, for example `h264_videotoolbox` | the app chooses |
+| `cacheLimitMb` | how large the cache may grow, 100 to 1,000,000 | 2048 |
+| `version` | the format version, currently 1 | read as the oldest format |
+
+The shell stores it as `settings.json` in the OS config directory (`settings_store`), writing a
+new file beside it and renaming that over the old one, so a crash never leaves half a file. The
+UI reads and changes it with the `get_settings` and `update_settings` commands.
+
+Two rules keep a bad file from costing the user their settings:
+
+- **Reading never fails.** A missing field takes its default. A field of the wrong kind does
+  too, and is logged; the rest is kept. Only a file that is not a JSON object at all, or not
+  text, gives the defaults throughout. That file is renamed to `settings.invalid.json` (replacing
+  an older one) so that the next save does not overwrite it. A file from a newer app version is
+  read for the fields this version knows.
+- **Writing is checked.** `update_settings` rejects with `invalid_argument` when a folder is not
+  a full path or is longer than 4096 bytes, the encoder is not an encoder name, or the cache
+  limit is out of range. Nothing is stored then. A value in the file that breaks one of these
+  rules is treated like a field of the wrong kind, so the rest of the app can rely on them
+  however the settings came in.
+
+On Windows the FFmpeg folder must be on a drive letter (`C:\…`). A network path
+(`\\server\share`) is refused there, because the app starts programs from that folder and such a
+path can name any server. The output folder may be a network path.
+
+The FFmpeg folder only matters when the app has no bundled copy: see
+[The FFmpeg the app uses](#the-ffmpeg-the-app-uses).
+
+A format change that renames a field or changes its meaning raises `SETTINGS_VERSION` and adds a
+step to `MIGRATIONS` in the same module, which carries older files over when they are read.
 
 ## Data the app keeps
 
@@ -142,7 +212,7 @@ newest seven. FFmpeg's stderr is not mixed into that log: each job gets its own 
 |---|---|---|
 | Project (edit list, chapters, settings) | a `.vcproj` JSON file the user saves | until deleted |
 | Thumbnail, waveform and proxy cache | the OS cache directory | rebuilt on demand, size-limited |
-| Settings | the OS config directory | until changed |
+| Settings | `settings.json` in the OS config directory | until changed |
 | App log and one stderr log per job | the OS log directory | seven daily files; job logs until deleted |
 | Job history | memory | until the app closes |
 
@@ -150,6 +220,6 @@ newest seven. FFmpeg's stderr is not mixed into that log: each job gets its own 
 
 - **Unit tests** in `vc-core` and `vc-ffmpeg` cover rules, plans and argument lists.
 - **Integration tests** run real FFmpeg on clips of a few seconds that the tests generate with
-  FFmpeg's `lavfi` sources. No media file is committed.
+  FFmpeg's `lavfi` sources (`crates/vc-testkit`). No media file is committed.
 - **UI tests** use Vitest and Testing Library with the backend module mocked.
 - **CI** runs all of it on macOS, Windows and Linux and builds the app on each.

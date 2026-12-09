@@ -42,6 +42,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      # The integration tests generate their clips with FFmpeg (crates/vc-testkit).
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg --no-progress -y
+      # Ubuntu 22.04 ships FFmpeg 4.4, older than the 6.0 the app requires, so Linux gets a
+      # pinned static build instead. A changed download fails the checksum. BtbN removes old
+      # builds in time: when this one is gone, pin a newer month-end build and its SHA-256
+      # (shown as "digest" by `gh api repos/BtbN/FFmpeg-Builds/releases`). Never drop the check.
+      - name: Install FFmpeg (Linux)
+        if: runner.os == 'Linux'
+        env:
+          FFMPEG_RELEASE: autobuild-2026-11-30-12-45
+          FFMPEG_BUILD: ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-9.1
+          FFMPEG_SHA256: 1baa4ab43583a6c9882e7c7e61ed3bf16f8f09254c9a4265d616c30fe1fdf173
+        run: |
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/ffmpeg.tar.xz" \
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/$FFMPEG_RELEASE/$FFMPEG_BUILD.tar.xz"
+          echo "$FFMPEG_SHA256  $RUNNER_TEMP/ffmpeg.tar.xz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          tar -xf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
+          echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
+      - run: ffmpeg -version
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -56,3 +81,30 @@ jobs:
       - run: cargo test --workspace
       - name: Build the app
         run: npm run tauri build -- --debug --no-bundle
+      # The FFmpeg that release builds bundle (ADR 0008). Kept between runs to save the
+      # download. The cache is not trusted: the fetch hashes both programs on every run and
+      # downloads again if one is not what the manifest pins.
+      - name: Restore the bundled FFmpeg
+        uses: actions/cache@v6
+        with:
+          path: src-tauri/binaries
+          # The scripts are part of the key: a change to how the files are installed starts
+          # from an empty folder instead of trusting what an older script left there.
+          key: bundled-ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ffmpeg-builds.json', 'scripts/**/*.mjs') }}
+      - name: Fetch the bundled FFmpeg
+        run: node scripts/fetch-ffmpeg.mjs
+      - name: Run the bundled FFmpeg
+        shell: bash
+        run: |
+          for tool in src-tauri/binaries/ffmpeg-* src-tauri/binaries/ffprobe-*; do
+            "$tool" -hide_banner -version
+          done
+      - name: Build the app with the bundled FFmpeg
+        run: npm run tauri build -- --debug --no-bundle --config src-tauri/tauri.release.conf.json
+      # The build must have put both programs next to the app, where the app looks first.
+      - name: Check that the build carries FFmpeg
+        shell: bash
+        run: ls -l target/debug/ffmpeg* target/debug/ffprobe*
+      # Runs the app's own search and checks on the fetched FFmpeg, with nothing on PATH.
+      - name: Check that the app accepts the bundled FFmpeg
+        run: cargo test -p vc-ffmpeg --test bundled_ffmpeg -- --nocapture

@@ -3,6 +3,9 @@
 //! FFmpeg and ffprobe run as separate processes (see `docs/decisions/0002-ffmpeg-as-sidecar.md`).
 //! This crate builds their argument lists and parses what they print.
 
+pub mod encoders;
 pub mod error;
 pub mod job_log;
+pub mod locate;
+pub mod run;
 pub mod version;

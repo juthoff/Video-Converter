@@ -1,13 +1,14 @@
 # Test fixtures
 
-Media files are not committed. Tests that need a clip generate one here with FFmpeg's built-in
-test sources, a few seconds long, for example:
+Media files are not committed. A test that needs a clip asks `vc-testkit` for it:
 
-```sh
-ffmpeg -f lavfi -i testsrc2=duration=3:size=320x180:rate=25 \
-       -f lavfi -i sine=frequency=440:duration=3 \
-       -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart sample.mp4
+```rust
+let source = vc_testkit::clip(vc_testkit::Clip::MkvH264Ac3);
 ```
 
-Generated clips in this directory are ignored by git. Small text fixtures (ffprobe JSON, chapter
-files, subtitles) may be committed.
+The first call generates the clip here with FFmpeg's built-in test sources (two seconds, 320x180);
+later calls reuse the file. The catalogue of clips, and what each one is for, is the `Clip` enum in
+[`crates/vc-testkit`](../../crates/vc-testkit/). FFmpeg must be on your `PATH` to run these tests.
+
+Generated clips in this directory are ignored by git, and deleting them is always safe. Small text
+fixtures (ffprobe JSON, chapter files, subtitles) may be committed.

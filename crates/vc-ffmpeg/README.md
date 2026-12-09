@@ -10,7 +10,10 @@ do run FFmpeg generate their own clips of a few seconds.
 |---|---|
 | `error` | `FfmpegError`, the error type of this crate |
 | `job_log` | the file that keeps one job's FFmpeg stderr |
-| `version` | parsing of `-version` output |
+| `encoders` | parsing of `-encoders` output and the encoders the app requires |
+| `locate` | finding `ffmpeg` and `ffprobe` (bundled, settings, `PATH`) and checking them |
+| `run` | running a program to completion with a time limit, for short questions to FFmpeg |
+| `version` | parsing of `-version` output and the minimum version, 6.0 |
 
-Planned modules, by milestone: `locate` (M1), `probe` (M2), `args`, `run`, `progress` and
-`encoders` (M3).
+Planned modules, by milestone: `probe` (M2), `args`, `job`, `progress` and hardware encoder
+detection in `encoders` (M3).

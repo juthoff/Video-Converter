@@ -5,8 +5,12 @@ The Tauri shell: it creates the window and connects the UI to the Rust crates.
 - `src/lib.rs`: the commands the UI can call, and `run()`.
 - `src/error.rs`: `CommandError`, the `{kind, message, detail}` object a failing command returns.
 - `src/logging.rs`: the app log in the OS log directory.
+- `src/settings_store.rs`: loads and saves `settings.json` in the OS config directory.
 - `src/main.rs`: the binary entry point.
 - `tauri.conf.json`: window, build and bundle settings.
+- `tauri.release.conf.json`: what release builds add: `ffmpeg` and `ffprobe` as sidecars, and
+  the license files. Used with `--config` (`npm run build:release`).
+- `binaries/`: where `scripts/fetch-ffmpeg.mjs` puts the sidecars. Not in git.
 - `capabilities/`: what the window is allowed to do. Add a permission only when a feature needs it.
 - `icons/`: app icons. Regenerate with `npm run tauri icon <1024px.png>`. The current icon is a
   placeholder.

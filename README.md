@@ -32,13 +32,22 @@ exactly is in [docs/media-player-compatibility.md](docs/media-player-compatibili
 ## Develop
 
 You need [Rust](https://rustup.rs) (stable), Node.js 22 or newer, and the
-[Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform. FFmpeg must be on
-your `PATH` until the app bundles its own (M1).
+[Tauri prerequisites](https://tauri.app/start/prerequisites/) for your platform. FFmpeg 6.0 or
+newer, with `libx264`, must be on your `PATH`: development builds and the tests use it.
 
 ```sh
 npm ci
 npm run tauri dev        # run the app with hot reload
 ```
+
+Release builds bundle their own FFmpeg, so users need none:
+
+```sh
+npm run build:release    # downloads the pinned FFmpeg, checks it, builds the installers
+```
+
+Which FFmpeg that is, and why: [`scripts/README.md`](scripts/README.md) and
+[ADR 0008](docs/decisions/0008-ffmpeg-build-source.md).
 
 Checks, the same ones CI runs:
 
