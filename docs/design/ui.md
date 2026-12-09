@@ -103,6 +103,14 @@ Selecting a row opens an inspector with every stream, tag and chapter, and the r
 badge in one sentence. Double-clicking opens the file in the Editor. **Convert all** queues every
 file that needs work with the default profile, for the common case of "just make these play".
 
+The inspector sits beside the list, or below it in a narrow window. A row is selected with a
+click, or with the keyboard: Tab reaches the list, Enter or Space selects the row, and Up, Down,
+Home and End move the selection.
+The inspector shows the file, each stream, the tags and the chapters. A technical value is
+shown as the file has it, with what it means in plain words next to it, for example
+`ac3 (Dolby Digital)` or `5.1(side) (Surround 5.1)`. For a file that could not be read it shows
+the reason and what FFmpeg said.
+
 ## Editor
 
 Where one file is trimmed, cut and given chapters.
