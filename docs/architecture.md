@@ -108,7 +108,9 @@ it play. Details and sources: [media-player-compatibility.md](media-player-compa
 
 `vc_ffmpeg::locate` looks for `ffmpeg` and `ffprobe` in this order:
 
-1. **the bundled copy**, next to the app's executable (release builds);
+1. **the bundled copy**, next to the app's executable. Builds made with
+   `src-tauri/tauri.release.conf.json` have one: a pinned FFmpeg that
+   `scripts/fetch-ffmpeg.mjs` downloads and checks (ADR 0008);
 2. **the folder from the settings**, if the user set one;
 3. **`PATH`**. On macOS the Homebrew folders `/opt/homebrew/bin` and `/usr/local/bin` are searched
    after it, because an app started from the Finder does not get the shell's `PATH`.

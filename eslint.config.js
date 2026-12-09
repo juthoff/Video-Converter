@@ -8,6 +8,13 @@ export default defineConfig(
   js.configs.recommended,
   tseslint.configs.recommended,
   {
+    // Node scripts. Node's own modules are imported by name; these are the globals they use.
+    files: ["scripts/**/*.mjs"],
+    languageOptions: {
+      globals: { AbortSignal: "readonly", console: "readonly", fetch: "readonly", URL: "readonly" },
+    },
+  },
+  {
     files: ["ui/**/*.{ts,tsx}"],
     plugins: { "react-hooks": reactHooks },
     rules: {

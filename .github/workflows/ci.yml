@@ -81,3 +81,30 @@ jobs:
       - run: cargo test --workspace
       - name: Build the app
         run: npm run tauri build -- --debug --no-bundle
+      # The FFmpeg that release builds bundle (ADR 0008). Kept between runs to save the
+      # download. The cache is not trusted: the fetch hashes both programs on every run and
+      # downloads again if one is not what the manifest pins.
+      - name: Restore the bundled FFmpeg
+        uses: actions/cache@v6
+        with:
+          path: src-tauri/binaries
+          # The scripts are part of the key: a change to how the files are installed starts
+          # from an empty folder instead of trusting what an older script left there.
+          key: bundled-ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ffmpeg-builds.json', 'scripts/**/*.mjs') }}
+      - name: Fetch the bundled FFmpeg
+        run: node scripts/fetch-ffmpeg.mjs
+      - name: Run the bundled FFmpeg
+        shell: bash
+        run: |
+          for tool in src-tauri/binaries/ffmpeg-* src-tauri/binaries/ffprobe-*; do
+            "$tool" -hide_banner -version
+          done
+      - name: Build the app with the bundled FFmpeg
+        run: npm run tauri build -- --debug --no-bundle --config src-tauri/tauri.release.conf.json
+      # The build must have put both programs next to the app, where the app looks first.
+      - name: Check that the build carries FFmpeg
+        shell: bash
+        run: ls -l target/debug/ffmpeg* target/debug/ffprobe*
+      # Runs the app's own search and checks on the fetched FFmpeg, with nothing on PATH.
+      - name: Check that the app accepts the bundled FFmpeg
+        run: cargo test -p vc-ffmpeg --test bundled_ffmpeg -- --nocapture
