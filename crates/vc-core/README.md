@@ -9,8 +9,9 @@ take data and return data, which keeps every rule testable in microseconds.
 | Module | Holds |
 |---|---|
 | `error` | `ErrorKind`, the list of error kinds every layer shares, and `CoreError` |
+| `media` | the media model: `MediaInfo` with its streams, tags and chapters, as ffprobe reports them |
 | `media_player` | the Media Player compatibility profile (`docs/media-player-compatibility.md`) |
 | `settings` | the user's `Settings`: reading them from JSON leniently, migrating older files, checking new values |
 
-Planned modules, by milestone: `media` (M2), `verdict` and `plan` (M3), `project` and `edit` (M4),
+Planned modules, by milestone: `verdict` and `plan` (M3), `project` and `edit` (M4),
 `chapter` (M5), `tags` (M6).
