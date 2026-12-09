@@ -16,9 +16,14 @@ with FFmpeg's `lavfi` test sources and caching it in `tests/fixtures/`.
 | `AviMpeg4Mp2` | AVI, MPEG-4 part 2 + MP2 | a full conversion from an old container |
 | `M4aAac` | M4A, AAC only | a file without video |
 | `Mp4H264NoAudio` | MP4, H.264 only | a file without audio |
+| `Mp4Rich` | MP4, H.264, AAC `eng` (default) + AAC `deu`, `mov_text` subtitle `eng`, container tags `title` and `artist`, chapters "Opening" and "Ending", MJPEG cover picture | a real film file with everything ffprobe can report |
+| `Mp4Fragmented` | MP4, H.264 + AAC, fragmented (`moof`/`mdat` after an empty `moov`) | what streaming recorders write |
 
 To add a clip, add a variant with its `spec` and file name. `Clip::recipe` derives the FFmpeg
 arguments from the spec; teach it the encoder and the muxer if the codec or the extension is new.
+A clip too rich for a spec, such as `Mp4Rich`, has its own recipe function; text files it reads
+(chapters, subtitles) are listed in `Clip::side_inputs`, and `generate` writes them next to the
+clip under `.part` names and removes them afterwards.
 When a recipe changes, raise `RECIPE_VERSION` so that clips cached from the old one are not reused.
 
 Recipes only use encoders every GPL build of FFmpeg has. Only test helpers belong here: nothing the

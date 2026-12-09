@@ -11,6 +11,11 @@
 //! 5. A failing ffmpeg leaves nothing behind: error variant, `to_string()`, entries in the dir.
 //! 6. `clip()` caches in the repo's fixtures: returned path, the file exists.
 //! 7. A missing target directory is created: returned path, the file exists.
+//! 8. Top-level `moof` boxes are in exactly the fragmented clips: types of the top-level ISO
+//!    BMFF boxes.
+//! 9. The rich clip carries its languages, dispositions, cover picture, container tags and
+//!    chapters, and the side files are gone: ffprobe's stream, chapter and format lines,
+//!    entries in the dir.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -25,8 +30,13 @@ const FFMPEG: &str = "ffmpeg";
 
 /// Runs `ffprobe -v error -show_entries <entries> -of csv=p=0 <path>` and returns its stdout.
 fn ffprobe(path: &Path, entries: &str) -> String {
+    ffprobe_as(path, entries, "csv=p=0")
+}
+
+/// Runs `ffprobe -v error -show_entries <entries> -of <format> <path>` and returns its stdout.
+fn ffprobe_as(path: &Path, entries: &str, format: &str) -> String {
     let output = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", entries, "-of", "csv=p=0"])
+        .args(["-v", "error", "-show_entries", entries, "-of", format])
         .arg(path)
         .output()
         .expect("ffprobe must be on PATH");
@@ -63,6 +73,11 @@ fn expected_streams(clip: Clip) -> Vec<(String, String)> {
     let mut streams: Vec<(String, String)> = codecs
         .into_iter()
         .filter_map(|(kind, codec)| Some((kind.to_owned(), codec?.to_owned())))
+        .chain(
+            spec.other_streams
+                .iter()
+                .map(|(kind, codec)| ((*kind).to_owned(), (*codec).to_owned())),
+        )
         .collect();
     streams.sort();
     streams
@@ -152,6 +167,56 @@ fn moov_comes_before_mdat_exactly_in_faststart_clips() {
             "{clip:?}: moov before mdat? boxes are {boxes:?}"
         );
     }
+}
+
+#[test]
+fn top_level_moof_boxes_are_in_exactly_the_fragmented_clips() {
+    let dir = tempfile::tempdir().unwrap();
+    for clip in Clip::ALL {
+        if clip.spec().faststart.is_none() {
+            continue; // not an ISO BMFF file
+        }
+        let path = generate(dir.path(), clip, OsStr::new(FFMPEG))
+            .unwrap_or_else(|error| panic!("{clip:?}: {error}"));
+
+        let boxes = top_level_boxes(&path);
+        assert_eq!(
+            boxes.iter().any(|name| name == "moof"),
+            clip.spec().fragmented,
+            "{clip:?}: boxes are {boxes:?}"
+        );
+    }
+}
+
+#[test]
+fn the_rich_clip_carries_languages_cover_tags_and_chapters() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let path = generate(dir.path(), Clip::Mp4Rich, OsStr::new(FFMPEG)).unwrap();
+
+    let entries_shown = "stream=index,codec_type:stream_tags=language\
+                         :stream_disposition=default,attached_pic\
+                         :format_tags=title,artist\
+                         :chapter=start_time,end_time:chapter_tags=title";
+    let described = ffprobe_as(&path, entries_shown, "compact=p=0");
+    // The chapters make the MP4 muxer add a chapter text track (index 4), and it puts the cover
+    // picture last.
+    assert_eq!(
+        described.lines().collect::<Vec<_>>(),
+        [
+            "index=0|codec_type=video|disposition:default=1|disposition:attached_pic=0|tag:language=und",
+            "index=1|codec_type=audio|disposition:default=1|disposition:attached_pic=0|tag:language=eng",
+            "index=2|codec_type=audio|disposition:default=0|disposition:attached_pic=0|tag:language=deu",
+            "index=3|codec_type=subtitle|disposition:default=1|disposition:attached_pic=0|tag:language=eng",
+            "index=4|codec_type=data|disposition:default=0|disposition:attached_pic=0|tag:language=eng",
+            "index=5|codec_type=video|disposition:default=0|disposition:attached_pic=1",
+            "start_time=0.000000|end_time=1.000000|tag:title=Opening",
+            "start_time=1.000000|end_time=2.000000|tag:title=Ending",
+            "tag:title=Rich clip|tag:artist=vc-testkit",
+        ],
+        "{described}"
+    );
+    assert_eq!(entries(dir.path()), vec![path]);
 }
 
 #[test]
