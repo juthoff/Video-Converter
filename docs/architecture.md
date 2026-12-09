@@ -150,6 +150,6 @@ newest seven. FFmpeg's stderr is not mixed into that log: each job gets its own 
 
 - **Unit tests** in `vc-core` and `vc-ffmpeg` cover rules, plans and argument lists.
 - **Integration tests** run real FFmpeg on clips of a few seconds that the tests generate with
-  FFmpeg's `lavfi` sources. No media file is committed.
+  FFmpeg's `lavfi` sources (`crates/vc-testkit`). No media file is committed.
 - **UI tests** use Vitest and Testing Library with the backend module mocked.
 - **CI** runs all of it on macOS, Windows and Linux and builds the app on each.
