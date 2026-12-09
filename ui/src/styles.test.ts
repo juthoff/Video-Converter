@@ -13,6 +13,8 @@
  * 4. Keyboard focus is visible everywhere, in the theme's focus colour: a top-level
  *    `:focus-visible` rule, its `outline`, `--focus` in `:root`.
  * 5. No rule hides the focus outline: every `outline` value in the stylesheet.
+ * 6. The selected row of the Library is marked by more than a background colour: a top-level
+ *    rule for `.library-table tbody tr[aria-selected="true"]` and its `box-shadow`.
  */
 import { describe, expect, it } from "vitest";
 
@@ -145,5 +147,18 @@ describe("styles.css", () => {
       });
 
     expect(hiding).toEqual([]);
+  });
+
+  it("marks the selected Library row with more than a background colour", () => {
+    const selectedRow = topLevel.filter((block) =>
+      block.prelude
+        .split(",")
+        .some((selector) => selector.trim() === '.library-table tbody tr[aria-selected="true"]'),
+    );
+
+    expect(selectedRow, "number of rules for the selected row").toHaveLength(1);
+    const boxShadow = declarations(selectedRow[0]!.body).get("box-shadow");
+    expect(boxShadow).toBeDefined();
+    expect(boxShadow).not.toMatch(/^none\b/);
   });
 });

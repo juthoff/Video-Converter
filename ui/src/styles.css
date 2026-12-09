@@ -264,6 +264,83 @@ button {
   text-align: right;
 }
 
+.library-table tbody tr {
+  cursor: default;
+}
+
+.library-table tbody tr[aria-selected="true"] {
+  background: var(--panel);
+  /* A mark beside the tint: the panel colour alone is close to the page's. */
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* The list and, beside it, the inspector. In a narrow window the inspector goes below. */
+.library-split {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 24px;
+  align-items: start;
+}
+
+.library-split .library-table {
+  /* This base, the inspector's and the gap set where it wraps: below 420 + 24 + 280 px of room. */
+  flex: 2 1 420px;
+  width: auto;
+}
+
+.inspector {
+  flex: 1 1 280px;
+  min-width: 0;
+  padding: 16px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  /* Names, paths and tags come from the file and can be one long word. */
+  overflow-wrap: anywhere;
+}
+
+.inspector h2 {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.inspector h3 {
+  margin: 16px 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.inspector-path {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.inspector-properties {
+  margin: 0;
+}
+
+.inspector-properties div {
+  display: grid;
+  grid-template-columns: 9em 1fr;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.inspector-properties dt {
+  color: var(--muted);
+}
+
+.inspector-properties dd {
+  margin: 0;
+}
+
+.inspector-chapters {
+  margin: 0;
+  padding-left: 2em;
+}
+
 .library-problem {
   margin-right: 12px;
 }

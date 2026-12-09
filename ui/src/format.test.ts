@@ -32,6 +32,31 @@
  * 15. Cover art is never the main video, even marked default, and only cover art is none:
  *     returned stream.
  * 16. No stream of the kind is `undefined`, other kinds are passed over: return value.
+ *
+ * formatSize
+ * 17. Bytes in binary units (B, KB, MB, GB, TB): bytes whole, KB and MB below 10 with one
+ *     decimal, GB and TB below 10 with two, every unit from 10 to 100 with one and from 100 on
+ *     with none: return value.
+ * 18. An unknown, negative or not-a-number size is an en dash: return value.
+ * 19. A value that would round to 1024 of a unit is shown as 1 of the next one (KB to MB, MB to
+ *     GB, GB to TB); one that rounds to 1023 stays: return value.
+ * 20. TB is the last unit: 1024 TB and more stay in TB: return value.
+ *
+ * formatBitRate
+ * 21. Bits per second in decimal units: bit/s and kbit/s whole, Mbit/s with one decimal:
+ *     return value.
+ * 22. An unknown, negative or not-a-number bit rate is an en dash: return value.
+ * 23. A rate that would round to 1000 kbit/s is shown in Mbit/s: return value.
+ *
+ * formatFrameRate
+ * 24. A frame rate as a number with at most three decimals, trailing zeros dropped, and "fps":
+ *     return value.
+ * 25. No frame rate, one with denominator 0, or one with a negative numerator or denominator
+ *     is an en dash; 0/1 is "0 fps": return value.
+ * 26. A numerator or denominator that is not a finite number is an en dash: return value.
+ *
+ * formatSampleRate
+ * 27. Hertz as kHz without trailing zeros; no sample rate is an en dash: return value.
  */
 import { describe, expect, it } from "vitest";
 import type { AudioProps, MediaInfo, MediaStream } from "./backend";
@@ -39,7 +64,11 @@ import {
   channelLabel,
   codecLabel,
   fileName,
+  formatBitRate,
   formatDuration,
+  formatFrameRate,
+  formatSampleRate,
+  formatSize,
   mainAudio,
   mainCodecs,
   mainVideo,
@@ -313,5 +342,149 @@ describe("mainAudio", () => {
     ["no streams", []],
   ])("is undefined for %s", (_name, streams) => {
     expect(mainAudio(media(streams))).toBeUndefined();
+  });
+});
+
+const KB = 1024;
+const MB = 1024 * KB;
+const GB = 1024 * MB;
+const TB = 1024 * GB;
+
+describe("formatSize", () => {
+  it.each([
+    [0, "0 B"],
+    [999, "999 B"],
+    [1023, "1023 B"],
+    [KB, "1.0 KB"],
+    [1536, "1.5 KB"],
+    [15 * KB, "15.0 KB"],
+    [150 * KB, "150 KB"],
+    [MB, "1.0 MB"],
+    [50 * MB, "50.0 MB"],
+    [700 * MB, "700 MB"],
+    [GB, "1.00 GB"],
+    [1.5 * GB, "1.50 GB"],
+    [4.5 * GB, "4.50 GB"],
+    [15 * GB, "15.0 GB"],
+    [150 * GB, "150 GB"],
+    [TB, "1.00 TB"],
+    [2.5 * TB, "2.50 TB"],
+    [25 * TB, "25.0 TB"],
+  ])("shows %s bytes as %s", (bytes, text) => {
+    expect(formatSize(bytes)).toBe(text);
+  });
+
+  it.each([null, -1, Number.NaN])("shows the size %s as an en dash", (bytes) => {
+    expect(formatSize(bytes)).toBe("–");
+  });
+
+  it.each([
+    // 1023.96 KB would be "1024 KB".
+    [Math.round(1023.96 * KB), "1.0 MB"],
+    [MB - 1, "1.0 MB"],
+    [Math.round(1023.96 * MB), "1.00 GB"],
+    [GB - 1, "1.00 GB"],
+    [Math.round(1023.96 * GB), "1.00 TB"],
+    [TB - 1, "1.00 TB"],
+  ])("shows %s bytes, which would round to 1024 of a unit, as %s", (bytes, text) => {
+    expect(formatSize(bytes)).toBe(text);
+  });
+
+  it.each([
+    [Math.round(1023.4 * KB), "1023 KB"],
+    [Math.round(1023.4 * MB), "1023 MB"],
+    [Math.round(1023.4 * GB), "1023 GB"],
+  ])("keeps %s bytes, which round to 1023 of a unit, in that unit as %s", (bytes, text) => {
+    expect(formatSize(bytes)).toBe(text);
+  });
+
+  it.each([
+    [1024 * TB, "1024 TB"],
+    [1024 * 1024 * TB, "1048576 TB"],
+  ])("keeps %s bytes in TB as %s, there being no larger unit", (bytes, text) => {
+    expect(formatSize(bytes)).toBe(text);
+  });
+});
+
+describe("formatBitRate", () => {
+  it.each([
+    [0, "0 bit/s"],
+    [800, "800 bit/s"],
+    [999, "999 bit/s"],
+    [1000, "1 kbit/s"],
+    [128_000, "128 kbit/s"],
+    // Rounded to the nearest whole kbit/s, not cut off.
+    [191_600, "192 kbit/s"],
+    [1_000_000, "1.0 Mbit/s"],
+    [1_500_000, "1.5 Mbit/s"],
+    [5_743_210, "5.7 Mbit/s"],
+    [25_000_000, "25.0 Mbit/s"],
+  ])("shows %s bits per second as %s", (bitsPerSecond, text) => {
+    expect(formatBitRate(bitsPerSecond)).toBe(text);
+  });
+
+  it.each([null, -1, Number.NaN])("shows the bit rate %s as an en dash", (bitsPerSecond) => {
+    expect(formatBitRate(bitsPerSecond)).toBe("–");
+  });
+
+  it.each([
+    [999_499, "999 kbit/s"],
+    // Would be "1000 kbit/s" in kbit/s.
+    [999_500, "1.0 Mbit/s"],
+    [999_999, "1.0 Mbit/s"],
+  ])("shows %s bits per second, at the kbit/s to Mbit/s border, as %s", (bitsPerSecond, text) => {
+    expect(formatBitRate(bitsPerSecond)).toBe(text);
+  });
+});
+
+describe("formatFrameRate", () => {
+  it.each([
+    [25, 1, "25 fps"],
+    [24000, 1001, "23.976 fps"],
+    [30000, 1001, "29.97 fps"],
+    [60000, 1001, "59.94 fps"],
+    [60, 1, "60 fps"],
+    [1, 2, "0.5 fps"],
+    [90000, 1, "90000 fps"],
+  ])("shows %s/%s as %s", (num, den, text) => {
+    expect(formatFrameRate({ num, den })).toBe(text);
+  });
+
+  it.each([
+    ["no frame rate", null],
+    ["25/0", { num: 25, den: 0 }],
+    ["0/0", { num: 0, den: 0 }],
+    ["-25/1", { num: -25, den: 1 }],
+    ["25/-1", { num: 25, den: -1 }],
+    ["-25/-1", { num: -25, den: -1 }],
+  ])("shows %s as an en dash", (_name, rate) => {
+    expect(formatFrameRate(rate)).toBe("–");
+  });
+
+  it("shows 0/1 as 0 fps", () => {
+    expect(formatFrameRate({ num: 0, den: 1 })).toBe("0 fps");
+  });
+
+  it.each([
+    ["NaN/1", { num: Number.NaN, den: 1 }],
+    ["25/NaN", { num: 25, den: Number.NaN }],
+    ["Infinity/1", { num: Number.POSITIVE_INFINITY, den: 1 }],
+  ])("shows %s as an en dash", (_name, rate) => {
+    expect(formatFrameRate(rate)).toBe("–");
+  });
+});
+
+describe("formatSampleRate", () => {
+  it.each([
+    [48000, "48 kHz"],
+    [44100, "44.1 kHz"],
+    [96000, "96 kHz"],
+    [8000, "8 kHz"],
+  ])("shows %s Hz as %s", (hertz, text) => {
+    expect(formatSampleRate(hertz)).toBe(text);
+  });
+
+  it("shows no sample rate as an en dash", () => {
+    expect(formatSampleRate(null)).toBe("–");
   });
 });

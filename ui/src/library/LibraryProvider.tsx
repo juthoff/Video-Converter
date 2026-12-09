@@ -45,6 +45,10 @@ export interface Library {
   entries: LibraryEntry[];
   /** An import since the last `clear()` hit a limit and left files out. */
   truncated: boolean;
+  /** The path of the entry the inspector shows, if one is selected. */
+  selected: string | null;
+  /** Selects the entry with this path, or nothing. A path that is not listed changes nothing. */
+  select(path: string | null): void;
   /** Adds files, and the video files in folders. Resolves when they are listed, not when read. */
   add(paths: string[]): Promise<void>;
   remove(path: string): void;
@@ -67,6 +71,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const reportError = useReportError();
   const [entries, setEntries] = useState<LibraryEntry[]>([]);
   const [truncated, setTruncated] = useState(false);
+  const [selected, setSelected] = useState<string | null>(null);
 
   // The reading queue is kept outside React's state: it changes many times between two
   // renders, and every decision ("is this path listed?", "is a place free?") needs its value
@@ -142,6 +147,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     // Also from the queue: added again before its turn, the path would be read twice.
     waiting.current = waiting.current.filter((queued) => queued !== path);
     setEntries((current) => current.filter((entry) => entry.path !== path));
+    setSelected((current) => (current === path ? null : current));
+  }, []);
+
+  const select = useCallback((path: string | null) => {
+    // A path that is not listed (any more) leaves the selection as it is.
+    if (path === null || listed.current.has(path)) setSelected(path);
   }, []);
 
   const clear = useCallback(() => {
@@ -150,11 +161,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     // `running` stays as it is: the reads under way still end and count themselves down.
     setEntries([]);
     setTruncated(false);
+    setSelected(null);
   }, []);
 
   const library = useMemo(
-    () => ({ entries, truncated, add, remove, clear }),
-    [entries, truncated, add, remove, clear],
+    () => ({ entries, truncated, selected, add, remove, clear, select }),
+    [entries, truncated, selected, add, remove, clear, select],
   );
   return <LibraryContext value={library}>{children}</LibraryContext>;
 }

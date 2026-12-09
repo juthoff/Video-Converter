@@ -1,4 +1,5 @@
-import { memo, useState } from "react";
+import { type KeyboardEvent, memo, useState } from "react";
+import { Inspector } from "../library/Inspector";
 import { hasBackend, pickFiles, pickFolders } from "../backend";
 import { useReportError } from "../errors";
 import { formatDuration, mainCodecs } from "../format";
@@ -44,13 +45,27 @@ function Contents({ entry }: { entry: LibraryEntry }) {
  */
 const Row = memo(function Row({
   entry,
+  selected,
+  tabStop,
+  onSelect,
   onRemove,
 }: {
   entry: LibraryEntry;
+  selected: boolean;
+  /** This row is the one the Tab key reaches; the arrow keys go on from it. */
+  tabStop: boolean;
+  onSelect: (path: string) => void;
   onRemove: (path: string) => void;
 }) {
   return (
-    <tr>
+    <tr
+      aria-selected={selected}
+      tabIndex={tabStop ? 0 : -1}
+      onClick={(event) => {
+        // A click on a button in the row does what the button says and nothing else.
+        if (!(event.target as Element).closest("button")) onSelect(entry.path);
+      }}
+    >
       <th scope="row" title={entry.path}>
         {entry.name}
       </th>
@@ -75,7 +90,7 @@ const Row = memo(function Row({
 /** Where files come in. See "Library" in `docs/design/ui.md`. */
 export function Library() {
   const reportError = useReportError();
-  const { entries, truncated, add, remove, clear } = useLibrary();
+  const { entries, truncated, selected, add, remove, clear, select } = useLibrary();
   // Read once: the backend does not come or go while the window is open.
   const [backend] = useState(hasBackend);
   const empty = entries.length === 0;
@@ -83,6 +98,38 @@ export function Library() {
   const addPicked = (pick: () => Promise<string[]>) => {
     if (!backend) return;
     pick().then(add, reportError);
+  };
+
+  /** Up, Down, Home and End move the selection, and the focus with it, from row to row. */
+  const moveSelection = (event: KeyboardEvent<HTMLTableSectionElement>) => {
+    // INVARIANT: the body's rows are `entries`, one each and in the same order, so the index of
+    // a row is the index of its entry.
+    const rows = Array.from(event.currentTarget.rows);
+    // Only keys pressed on a row itself: in a button of the row they belong to the button.
+    const from = rows.indexOf(event.target as HTMLTableRowElement);
+    if (from === -1) return;
+    const last = rows.length - 1;
+    // Enter and Space select the focused row, as a click does.
+    if (event.key === "Enter" || event.key === " ") {
+      const current = entries[from];
+      if (current === undefined) return;
+      event.preventDefault();
+      select(current.path);
+      return;
+    }
+    const steps = new Map([
+      ["ArrowDown", Math.min(from + 1, last)],
+      ["ArrowUp", Math.max(from - 1, 0)],
+      ["Home", 0],
+      ["End", last],
+    ]);
+    const to = steps.get(event.key);
+    const entry = to === undefined ? undefined : entries[to];
+    if (to === undefined || entry === undefined) return;
+    // Otherwise the keys would also scroll the view.
+    event.preventDefault();
+    select(entry.path);
+    rows[to]?.focus();
   };
 
   return (
@@ -117,21 +164,34 @@ export function Library() {
           <p className="placeholder">Drop files or folders onto the window, or use Add files.</p>
         </>
       ) : (
-        <table className="library-table" aria-label="Files">
-          <thead>
-            <tr>
-              <th scope="col">Name</th>
-              <th scope="col">Duration</th>
-              <th scope="col">Contents</th>
-              <th scope="col" />
-            </tr>
-          </thead>
-          <tbody>
-            {entries.map((entry) => (
-              <Row key={entry.path} entry={entry} onRemove={remove} />
-            ))}
-          </tbody>
-        </table>
+        <div className="library-split">
+          <table className="library-table" aria-label="Files">
+            <thead>
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col">Duration</th>
+                <th scope="col">Contents</th>
+                <th scope="col" />
+              </tr>
+            </thead>
+            <tbody onKeyDown={moveSelection}>
+              {entries.map((entry, index) => (
+                <Row
+                  key={entry.path}
+                  entry={entry}
+                  selected={entry.path === selected}
+                  // One row is in the tab order: the selected one, or the first while none is.
+                  tabStop={selected === null ? index === 0 : entry.path === selected}
+                  // `select` and `remove` keep their identity in the provider (`useCallback`);
+                  // a new function at every render would undo the memo on `Row`.
+                  onSelect={select}
+                  onRemove={remove}
+                />
+              ))}
+            </tbody>
+          </table>
+          <Inspector />
+        </div>
       )}
     </>
   );

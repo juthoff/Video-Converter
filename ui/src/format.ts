@@ -2,7 +2,7 @@
  * Turns values of the media model into what the UI shows: durations, codec names, channel
  * layouts. The model keeps ffprobe's names; the words a person reads are chosen here.
  */
-import type { AudioProps, MediaInfo, MediaStream } from "./backend";
+import type { AudioProps, MediaInfo, MediaStream, Rational } from "./backend";
 
 /** Shown where a value is not known. */
 const UNKNOWN = "–";
@@ -100,4 +100,57 @@ export function mainCodecs(media: MediaInfo): string {
     parts.push([codecLabel(audio.codec), channelLabel(audio.audio)].filter(Boolean).join(" "));
   }
   return parts.length > 0 ? parts.join(" · ") : "No video or audio";
+}
+
+/** A number that is no usable measure: not known, not finite, or below zero. */
+function unusable(value: number | null): value is null {
+  // The type says `null` for NaN and negatives too: fit for an early return, not for a branch
+  // that goes on with the value.
+  return value === null || !Number.isFinite(value) || value < 0;
+}
+
+/** Size units in steps of 1024, and how many decimals a value below ten gets in each. */
+const SIZE_UNITS = [
+  { name: "KB", decimals: 1 },
+  { name: "MB", decimals: 1 },
+  { name: "GB", decimals: 2 },
+  { name: "TB", decimals: 2 },
+] as const;
+
+/** Bytes as a size with about three digits, for example `4.50 GB`. */
+export function formatSize(bytes: number | null): string {
+  if (unusable(bytes)) return UNKNOWN;
+  if (bytes < 1024) return `${bytes} B`;
+  let value = bytes;
+  let text = "";
+  for (const { name, decimals } of SIZE_UNITS) {
+    value /= 1024;
+    const digits = value < 10 ? decimals : value < 100 ? 1 : 0;
+    text = `${value.toFixed(digits)} ${name}`;
+    // The last unit takes whatever is left, however large. A value that rounds up to 1024 is
+    // shown in the next unit, not as "1024 KB".
+    if (Number(value.toFixed(digits)) < 1024) break;
+  }
+  return text;
+}
+
+/** Bits per second in the unit people quote: `128 kbit/s`, `1.5 Mbit/s`. */
+export function formatBitRate(bitsPerSecond: number | null): string {
+  if (unusable(bitsPerSecond)) return UNKNOWN;
+  if (bitsPerSecond < 1000) return `${Math.round(bitsPerSecond)} bit/s`;
+  // 999,500 and up would round to "1000 kbit/s".
+  if (bitsPerSecond < 999_500) return `${Math.round(bitsPerSecond / 1000)} kbit/s`;
+  return `${(bitsPerSecond / 1_000_000).toFixed(1)} Mbit/s`;
+}
+
+/** A frame rate with at most three decimals: 24000/1001 is `23.976 fps`. */
+export function formatFrameRate(rate: Rational | null): string {
+  if (rate === null || unusable(rate.num) || unusable(rate.den) || rate.den === 0) return UNKNOWN;
+  return `${Number((rate.num / rate.den).toFixed(3))} fps`;
+}
+
+/** Hertz as kilohertz: `48 kHz`, `44.1 kHz`. */
+export function formatSampleRate(hertz: number | null): string {
+  if (unusable(hertz)) return UNKNOWN;
+  return `${Number((hertz / 1000).toFixed(1))} kHz`;
 }
