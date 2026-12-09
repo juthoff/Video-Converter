@@ -18,20 +18,22 @@ pub const MAX_LOG_FILES: usize = 7;
 
 /// Opens today's log file in `log_dir`, creating the directory if needed.
 ///
-/// A new file starts each day (UTC). Old files are removed so that at most [`MAX_LOG_FILES`]
-/// remain, here and at every later rotation.
+/// A new file starts each day (UTC). Old files are removed here, at start, so that at most
+/// [`MAX_LOG_FILES`] remain. An app that stays open past midnight goes one file over until its
+/// next start.
 pub fn appender(log_dir: &Path) -> io::Result<RollingFileAppender> {
     fs::create_dir_all(log_dir)?;
     let appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix(LOG_FILE_PREFIX)
         .filename_suffix(LOG_FILE_SUFFIX)
-        .max_log_files(MAX_LOG_FILES)
         .build(log_dir)
         .map_err(io::Error::other)?;
-    // tracing-appender only removes old files when it rotates, which a short session never
-    // reaches. Do it once at start as well. A file that cannot be removed (still open elsewhere,
-    // for example) is no reason to run without a log, so a failure here is ignored.
+    // Old files are removed here and not by tracing-appender's `max_log_files`: that goes by
+    // the files' creation time, which says nothing about files that were copied or restored
+    // together, and it removed arbitrary ones on Linux. The date in the name is what counts.
+    // A file that cannot be removed (still open elsewhere, for example) is no reason to run
+    // without a log, so a failure here is ignored.
     // Must stay after `build`, which creates today's file: it has to count towards the limit.
     let _ = remove_old_log_files(log_dir);
     Ok(appender)
