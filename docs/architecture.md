@@ -1,0 +1,121 @@
+# Architecture
+
+Video Converter is a [Tauri 2](https://tauri.app) desktop app. A Rust core plans and supervises
+the work, a React UI shows it, and FFmpeg does it.
+
+```mermaid
+flowchart LR
+    subgraph app["Video Converter process"]
+        ui["ui/<br/>React + TypeScript"]
+        shell["src-tauri/<br/>commands and events"]
+        core["crates/vc-core<br/>projects, edit lists, chapters,<br/>compatibility, export plans"]
+        ff["crates/vc-ffmpeg<br/>arguments, progress,<br/>encoder detection"]
+        ui <-->|"invoke / events"| shell
+        shell --> core
+        shell --> ff
+        ff --> core
+    end
+    ff -->|"spawns"| ffprobe["ffprobe"]
+    ff -->|"spawns"| ffmpeg["ffmpeg"]
+    ffmpeg --> out[("output .mp4")]
+```
+
+## Components
+
+### `crates/vc-core`: the domain
+
+Pure Rust with no I/O. It holds:
+
+- the **media model**: containers, streams, tags and chapters as ffprobe reports them;
+- the **project**: a source file plus an edit list, chapters, tag changes and export settings;
+- the **compatibility verdict**: whether Media Player plays a file, and if not, why;
+- the **export plan**: for each stream, whether to copy or encode it, and how.
+
+Because it never touches a file or a process, every rule in it is covered by fast unit tests.
+
+### `crates/vc-ffmpeg`: the FFmpeg layer
+
+Everything that knows how FFmpeg is called:
+
+- finds `ffmpeg` and `ffprobe` (bundled copy first, then `PATH`) and checks their version;
+- turns an export plan into an argument list;
+- runs the process, parses `-progress` output into progress events, and kills it on cancel;
+- detects which hardware encoders work on this machine by test-encoding one frame.
+
+Argument lists are built as data and tested as data. No test needs to encode a film.
+
+### `src-tauri`: the shell
+
+Creates the window and exposes commands and events to the UI. It contains no domain logic: a
+command reads its arguments, calls `vc-core` or `vc-ffmpeg`, and returns the result. It also owns
+the job queue, because jobs outlive any single command.
+
+### `ui`: the interface
+
+A React single-page app with four views: Library, Editor, Export and Queue (see
+[design/ui.md](design/ui.md)). It calls the backend only through `ui/src/backend.ts` and gets
+progress through Tauri events. It never reads media data itself, except to play a preview through
+a `<video>` element.
+
+## How it stays fast
+
+Video work is limited by encoding speed and disk throughput. The design avoids both where it can.
+
+1. **FFmpeg is a separate process.** The UI stays responsive whatever FFmpeg does. A crash or a
+   hang in FFmpeg cannot take the app down, and a job is cancelled by ending its process.
+   ([ADR 0002](decisions/0002-ffmpeg-as-sidecar.md))
+
+2. **Copy before encode.** The export planner picks the cheapest path that gives a correct file:
+
+   | Path | When | Cost |
+   |---|---|---|
+   | Remux | codecs are fine, only the container, faststart, tags or chapters change | disk speed |
+   | Audio transcode | video is fine, the default audio track is not AAC | minutes at most |
+   | Full transcode | the video codec is not H.264 or HEVC, or the user asks for it | encoder speed |
+
+   Cuts follow the same rule. A cut on a keyframe is a stream copy. A frame-accurate cut
+   re-encodes only the group of pictures at each cut edge and copies everything between
+   ("smart cut"). ([ADR 0005](decisions/0005-copy-before-encode.md))
+
+3. **Hardware encoders first.** VideoToolbox on macOS; NVENC, Quick Sync and AMF on Windows;
+   NVENC, Quick Sync and VAAPI on Linux. Each is verified once with a one-frame test encode.
+   Software x264/x265 is the fallback and the choice when quality per bit matters most.
+
+4. **Non-destructive editing.** Trimming, cutting and chapter edits only change the project's
+   edit list. Nothing is written until export, so editing is instant at any file size, and the
+   source is never modified. ([ADR 0006](decisions/0006-non-destructive-projects.md))
+
+5. **Cheap previews.** Thumbnail strips and audio waveforms are generated in the background at low
+   resolution and cached on disk, keyed by the source file's path, size and modification time.
+   Sources the webview cannot decode get a low-resolution proxy instead of blocking the editor.
+
+6. **A bounded job queue.** One encode uses all cores already, so encodes run one at a time by
+   default while remux jobs may run in parallel. Jobs report progress, speed and remaining time,
+   and can be paused, cancelled and reordered.
+
+7. **Nothing large crosses the bridge.** Video frames never pass through Tauri's command channel.
+   The UI gets file URLs (asset protocol) for previews and thumbnails, and small JSON for
+   everything else.
+
+## The Media Player profile
+
+The default export target. `vc-core` holds the rules, taken from Media-Player's own playability
+check, so the app can say before exporting whether a file will play and what it will cost to make
+it play. Details and sources: [media-player-compatibility.md](media-player-compatibility.md).
+
+## Data the app keeps
+
+| Data | Where | Lifetime |
+|---|---|---|
+| Project (edit list, chapters, settings) | a `.vcproj` JSON file the user saves | until deleted |
+| Thumbnail, waveform and proxy cache | the OS cache directory | rebuilt on demand, size-limited |
+| Settings | the OS config directory | until changed |
+| Job history | memory | until the app closes |
+
+## Testing
+
+- **Unit tests** in `vc-core` and `vc-ffmpeg` cover rules, plans and argument lists.
+- **Integration tests** run real FFmpeg on clips of a few seconds that the tests generate with
+  FFmpeg's `lavfi` sources. No media file is committed.
+- **UI tests** use Vitest and Testing Library with the backend module mocked.
+- **CI** runs all of it on macOS, Windows and Linux and builds the app on each.

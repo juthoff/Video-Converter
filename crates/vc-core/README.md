@@ -1,0 +1,14 @@
+# vc-core
+
+The domain logic of Video Converter: what a media file is, what a project is, whether Media Player
+can play a file, and what an export has to do.
+
+This crate does **no I/O**. It does not open files, start processes or read the clock. Functions
+take data and return data, which keeps every rule testable in microseconds.
+
+| Module | Holds |
+|---|---|
+| `media_player` | the Media Player compatibility profile (`docs/media-player-compatibility.md`) |
+
+Planned modules, by milestone: `media` (M2), `verdict` and `plan` (M3), `project` and `edit` (M4),
+`chapter` (M5), `tags` (M6).

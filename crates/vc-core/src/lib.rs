@@ -1,0 +1,6 @@
+//! Domain logic of Video Converter.
+//!
+//! This crate does no I/O and starts no processes, so everything in it can be unit-tested
+//! without media files. See `docs/architecture.md`.
+
+pub mod media_player;

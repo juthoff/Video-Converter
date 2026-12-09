@@ -1,0 +1,45 @@
+# Rust
+/target/
+**/target/
+*.rs.bk
+
+# Node / Vite
+node_modules/
+/dist/
+*.tsbuildinfo
+coverage/
+
+# Tauri
+/src-tauri/gen/
+/src-tauri/binaries/
+
+# Media: never commit samples or exports. Small generated fixtures live in tests/fixtures/.
+*.mp4
+*.m4v
+*.mkv
+*.mov
+*.avi
+*.webm
+*.ts.part
+!/tests/fixtures/**
+
+# App working data
+*.vcproj.cache/
+.cache/
+*.log
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.key
+
+# OS and editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp

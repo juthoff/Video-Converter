@@ -1,0 +1,145 @@
+# UI design
+
+The app has one window with a sidebar and four views. The sidebar order follows the work:
+bring files in, edit them, choose the output, watch it being made.
+
+```
+┌──────────┬──────────────────────────────────────────────────────────┐
+│ Library  │                                                          │
+│ Editor   │                     current view                         │
+│ Export   │                                                          │
+│ Queue  2 │                                                          │
+│          │                                                          │
+│ v0.1.0   │                                                          │
+└──────────┴──────────────────────────────────────────────────────────┘
+```
+
+The Queue entry shows the number of unfinished jobs, so progress is visible from every view.
+
+## Library
+
+Where files come in. Drop files or folders onto the window, or use **Add files**.
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│ Library                              [Add files]  [Convert all (3)]│
+├────────────────────────────────────────────────────────────────────┤
+│ ▣ Film (2020).mkv      1:52:10  HEVC · AC-3 5.1    ● Audio convert │
+│ ▣ Holiday.mov          0:04:31  ProRes · PCM       ● Full convert  │
+│ ▣ Concert.mp4          1:10:02  H.264 · AAC        ● Remux         │
+│ ▣ Pilot.m4v            0:43:57  H.264 · AAC        ✓ Plays as is   │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+Each row shows a thumbnail, duration, the main codecs and a **compatibility badge**:
+
+| Badge | Meaning |
+|---|---|
+| ✓ Plays as is | Media Player plays the file unchanged |
+| ● Remux | only the container, faststart or tags need fixing; takes seconds |
+| ● Audio convert | video is copied, audio is converted to AAC |
+| ● Full convert | video must be re-encoded |
+| ✕ Cannot convert | for example, the file is DRM-protected |
+
+Selecting a row opens an inspector with every stream, tag and chapter, and the reason behind the
+badge in one sentence. Double-clicking opens the file in the Editor. **Convert all** queues every
+file that needs work with the default profile, for the common case of "just make these play".
+
+## Editor
+
+Where one file is trimmed, cut and given chapters.
+
+```
+┌────────────────────────────────────────────┬───────────────────────┐
+│                                            │ Chapters          [+] │
+│                                            │ 1  00:00:00  Opening  │
+│               video preview                │ 2  00:04:12  Arrival  │
+│                                            │ 3  00:31:40  The deal │
+│                                            │                       │
+│  ⏮  ◀  ▶  ▶  ⏭      00:31:40.120 / 1:52:10 │ [Import] [Every 5min] │
+├────────────────────────────────────────────┴───────────────────────┤
+│ ▏thumbnails ░░░░░░░░░░▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒░░░░░▒▒▒▒▒▒▒▒▒▒▒▒░░░░░░ ▕│
+│ ▏waveform   ▁▂▃▅▃▂▁▂▃▅▇▅▃▂▁▁▂▃▅▃▂▁▂▃▅▇▅▃▂▁▁▂▃▅▃▂▁▂▃▅▇▅▃▂▁▁▂▃▅▃▂▁ ▕│
+│ ▏chapters   ◆        ◆                    ◆                        ▕│
+│ [Set in] [Set out] [Split] [Remove section]   Snap: [Keyframe ▾]   │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+- **Timeline.** A thumbnail strip, the audio waveform and chapter markers share one time axis.
+  The mouse wheel zooms around the pointer; dragging scrolls.
+- **Trim.** Drag the handles at either end, or press **I** and **O** at the playhead.
+- **Cut.** **Split** at the playhead, select a section, **Remove section**. Removed sections stay
+  visible, greyed out, and can be restored.
+- **Snap.** *Keyframe* snaps cuts to keyframes, which keeps the export lossless and fast.
+  *Exact frame* cuts anywhere; the editor then says how many seconds must be re-encoded.
+- **Chapters.** **+** adds one at the playhead; click a name to rename it; drag a marker to move
+  it. **Import** reads chapters from the source or a text file. **Every 5 min** creates evenly
+  spaced ones. Chapters move with cuts, and a chapter inside a removed section is dropped.
+- **Keyboard.** Space plays and pauses, **J K L** shuttle, arrow keys step one frame, with Shift
+  one second. Undo and redo cover every edit.
+
+Editing never writes to disk. The source file is not changed.
+
+## Export
+
+Where the output is defined. It opens with the **Media Player** profile selected, and for most
+files nothing needs changing.
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│ Export                                                             │
+│ Profile   [Media Player ▾]                                         │
+│                                                                    │
+│ Video     ◉ Copy (H.264, no quality loss)   ○ Re-encode            │
+│ Audio     1  English  AC-3 5.1 → AAC 5.1    ★ default              │
+│           2  German   AAC 2.0   copy                               │
+│ Subtitles 1  English  SRT → embedded text                          │
+│ Chapters  3 chapters                                               │
+│ Tags      Title [The Film      ] Year [2020] Kind [Movie ▾]  more… │
+│                                                                    │
+│ Save to   ~/Movies/The Film (2020).mp4                    [Change] │
+│                                                                    │
+│ ✓ Media Player will play this file.   About 40 s.  [Add to queue]  │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+- The planner fills in the cheapest valid choice for every stream. The user can override it, for
+  example to re-encode for a smaller file.
+- When re-encoding, the choices are codec (H.264 or HEVC), encoder (hardware or software) and a
+  quality slider. Advanced values sit behind a disclosure.
+- The line at the bottom states the result in plain words: whether Media Player will play the
+  output, and roughly how long the export takes. A setting that would break compatibility turns it
+  into a warning that names the setting.
+- The suggested file name follows Media Player's library layout: `Title (Year).mp4` for films,
+  `Show/Season 01/01 - Title.mp4` for episodes.
+
+## Queue
+
+Where the work is watched.
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│ Queue                                                 [Pause all]  │
+├────────────────────────────────────────────────────────────────────┤
+│ The Film (2020).mp4   ▓▓▓▓▓▓▓▓░░░░░░  58 %  3.2× · 0:42 left    ✕  │
+│ Holiday.mp4           waiting                                   ✕  │
+│ Concert.mp4           ✓ done · 4.1 GB · plays in Media Player   ▸  │
+│ Old tape.mp4          ✕ failed · show details                   ↻  │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+Each job shows progress, speed and time left. Finished jobs are checked again against the Media
+Player profile, so "done" means "will play". Failed jobs keep FFmpeg's output for diagnosis. A
+system notification appears when the queue is empty.
+
+## Principles
+
+- **Say what will happen before it happens.** Badges, the export summary and the re-encode hint
+  all answer "what will this cost me?" up front.
+- **The fast path is the default.** Copying is preferred everywhere; encoding is a choice the user
+  sees.
+- **Nothing is lost.** Sources are never modified, edits can be undone, and an export never
+  overwrites a file without asking.
+- **Usable by keyboard**, with visible focus, and readable by screen readers.
+- **Dark by default**, since video is judged against a dark surround. A light theme follows the
+  system setting.

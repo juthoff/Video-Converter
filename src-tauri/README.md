@@ -1,0 +1,13 @@
+# src-tauri
+
+The Tauri shell: it creates the window and connects the UI to the Rust crates.
+
+- `src/lib.rs`: the commands the UI can call, and `run()`.
+- `src/main.rs`: the binary entry point.
+- `tauri.conf.json`: window, build and bundle settings.
+- `capabilities/`: what the window is allowed to do. Add a permission only when a feature needs it.
+- `icons/`: app icons. Regenerate with `npm run tauri icon <1024px.png>`. The current icon is a
+  placeholder.
+
+No domain logic belongs here. A command validates its arguments, calls `vc-core` or `vc-ffmpeg`
+and returns the result. Each command has a typed counterpart in `ui/src/backend.ts`.
