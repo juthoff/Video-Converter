@@ -8,6 +8,7 @@ take data and return data, which keeps every rule testable in microseconds.
 
 | Module | Holds |
 |---|---|
+| `error` | `ErrorKind`, the list of error kinds every layer shares, and `CoreError` |
 | `media_player` | the Media Player compatibility profile (`docs/media-player-compatibility.md`) |
 
 Planned modules, by milestone: `media` (M2), `verdict` and `plan` (M3), `project` and `edit` (M4),
