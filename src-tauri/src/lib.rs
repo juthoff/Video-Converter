@@ -23,6 +23,7 @@ use vc_ffmpeg::thumbnail::Thumbnails;
 use crate::error::CommandError;
 use crate::import::Expanded;
 use crate::keyed_worker::KeyedWorker;
+use crate::preview::{PreviewKind, PreviewSource, ProxyFailed, ProxyProgress, ProxyReady};
 use crate::settings_store::SettingsStore;
 use crate::thumbnails::{ThumbnailsFailed, ThumbnailsReady};
 use crate::toolchain::ToolchainCache;
@@ -31,6 +32,7 @@ pub mod error;
 pub mod import;
 pub mod keyed_worker;
 pub mod logging;
+pub mod preview;
 pub mod settings_store;
 pub mod thumbnails;
 pub mod toolchain;
@@ -264,15 +266,147 @@ fn make_thumbnails(
     duration: Option<f64>,
     cancel: &CancelToken,
 ) -> Result<Option<Thumbnails>, CommandError> {
-    let cache_dir = app.path().app_cache_dir().map_err(|error| {
+    let toolchain = toolchain(app)?;
+    thumbnails::make(
+        &cache_dir(app)?,
+        &toolchain.ffmpeg.path,
+        source,
+        duration,
+        cancel,
+    )
+}
+
+/// The app's cache directory, where thumbnails and proxies live.
+fn cache_dir(app: &tauri::AppHandle) -> Result<PathBuf, CommandError> {
+    app.path().app_cache_dir().map_err(|error| {
         CommandError::new(ErrorKind::Io, "The app has no cache folder for previews.")
             .with_detail(error.to_string())
-    })?;
-    let toolchain = app
+    })
+}
+
+/// The FFmpeg the app uses, located now if it was not before.
+fn toolchain(app: &tauri::AppHandle) -> Result<Toolchain, CommandError> {
+    Ok(app
         .state::<ToolchainCache>()
         // INVARIANT: the settings are read under the cache lock; see `probe_file`.
-        .get_or_locate(|| find_ffmpeg(&app.state::<SettingsStore>().get()))?;
-    thumbnails::make(&cache_dir, &toolchain.ffmpeg.path, source, duration, cancel)
+        .get_or_locate(|| find_ffmpeg(&app.state::<SettingsStore>().get()))?)
+}
+
+/// The worker that makes preview proxies, one file at a time. Its payload is what the file
+/// holds. It is apart from the thumbnail worker, so that a proxy, which takes minutes for a
+/// film, does not keep the Library's pictures waiting.
+struct ProxyWorker(KeyedWorker<MediaInfo>);
+
+/// Starts the proxy worker. Like the thumbnail worker it answers through events.
+fn start_proxy_worker(app: &tauri::App) {
+    let handle = app.handle().clone();
+    let worker = KeyedWorker::start("proxies", move |path, media, cancel| {
+        let told = |sent: tauri::Result<()>| {
+            if let Err(error) = sent {
+                tracing::warn!("The UI could not be told about a preview: {error}");
+            }
+        };
+        let mut on_progress = |fraction: f64| {
+            told(handle.emit(
+                preview::PROGRESS_EVENT,
+                ProxyProgress {
+                    path: path.to_owned(),
+                    fraction,
+                },
+            ));
+        };
+        match build_proxy(&handle, Path::new(path), &media, cancel, &mut on_progress) {
+            // Cancelled: the UI no longer shows the file and wants no answer.
+            Ok(None) => {}
+            Ok(Some(file)) => told(handle.emit(
+                preview::READY_EVENT,
+                ProxyReady {
+                    path: path.to_owned(),
+                    file: file.to_string_lossy().into_owned(),
+                },
+            )),
+            Err(error) => {
+                // Not the path; see `probe_file`.
+                tracing::warn!(kind = error.kind.as_str(), "A preview could not be made");
+                told(handle.emit(
+                    preview::FAILED_EVENT,
+                    ProxyFailed {
+                        path: path.to_owned(),
+                        error,
+                    },
+                ));
+            }
+        }
+    });
+    app.manage(ProxyWorker(worker));
+}
+
+/// Makes the proxy of `source` in the app's cache directory.
+fn build_proxy(
+    app: &tauri::AppHandle,
+    source: &Path,
+    media: &MediaInfo,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(f64),
+) -> Result<Option<PathBuf>, CommandError> {
+    let out = preview::proxy_file(&cache_dir(app)?, source)?;
+    let toolchain = toolchain(app)?;
+    Ok(vc_ffmpeg::proxy::build(
+        &toolchain.ffmpeg.path,
+        source,
+        media,
+        &out,
+        cancel,
+        on_progress,
+    )?)
+}
+
+/// Says what the player shall play for the file at `path`: the file itself, its proxy from
+/// the cache, or nothing yet while a proxy is made in the background. In the last case
+/// `proxy://progress` events follow, and then `proxy://ready` or `proxy://failed`.
+///
+/// The file is read again here and not taken from the UI, so that the decision and the proxy
+/// rest on what is on disk now.
+#[tauri::command]
+async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSource, CommandError> {
+    full_path(&path)?;
+    blocking("Opening the preview", move || {
+        let source = Path::new(&path);
+        let runner = SystemRunner {
+            timeout: PROBE_TIMEOUT,
+        };
+        let media = probe(&toolchain(&app)?.ffprobe.path, &runner, source)?;
+        let found = preview::source_for(&cache_dir(&app)?, source, &media)?;
+        match (found.kind, &found.path) {
+            // The webview may load files of the cache only. A file that is played as it is
+            // is let in here, this one file and nothing around it.
+            // FIXME: any full path is taken, and it stays let in until the app ends; only files
+            // that came in through the import should be (issue #78, ADR 0009).
+            (PreviewKind::Direct, _) => {
+                app.asset_protocol_scope()
+                    .allow_file(source)
+                    .map_err(|error| {
+                        CommandError::internal("The file could not be opened for the preview.")
+                            .with_detail(error.to_string())
+                    })?;
+            }
+            (PreviewKind::Proxy, None) => {
+                // Refused when the proxy is already waiting or in work: the events of that
+                // build answer this opening too.
+                app.state::<ProxyWorker>().0.submit(path.clone(), media);
+            }
+            (PreviewKind::Proxy, Some(_)) => {}
+        }
+        Ok(found)
+    })
+    .await?
+}
+
+/// Says that the proxy of the file at `path` is no longer wanted. Work on it stops and
+/// nothing is left in the cache.
+#[tauri::command]
+fn cancel_preview(worker: tauri::State<'_, ProxyWorker>, path: String) {
+    worker.0.cancel(&path);
 }
 
 /// Checks that `path` is a full path, as every command that takes a file does.
@@ -410,6 +544,7 @@ pub fn run() {
             start_logging(app);
             load_settings(app);
             start_thumbnail_worker(app);
+            start_proxy_worker(app);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -420,7 +555,9 @@ pub fn run() {
             expand_paths,
             probe_file,
             request_thumbnails,
-            cancel_thumbnails
+            cancel_thumbnails,
+            open_preview,
+            cancel_preview
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Video Converter")

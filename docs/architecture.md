@@ -232,6 +232,33 @@ thumbnails of all the others.
 
 Nothing removes old thumbnails yet, and the `cacheLimitMb` setting is not enforced (#41).
 
+## Preview
+
+The Editor plays the file that was opened from the Library. Why it works this way is
+[ADR 0009](decisions/0009-preview-playback.md).
+
+| Step | Where | What happens |
+|---|---|---|
+| Open | `open_preview(path)` in the shell | The file is read again with ffprobe, and `vc_core::preview::playback` decides: play it as it is, or through a proxy |
+| Direct | shell | That one file is added to the asset protocol's scope; the answer is `{ kind: "direct", path }` |
+| Proxy in the cache | shell | The answer is `{ kind: "proxy", path, reason }` with the proxy file |
+| Proxy to make | proxy worker | The answer has no path. `vc_ffmpeg::proxy::build` runs FFmpeg at low priority; the UI gets `proxy://progress`, then `proxy://ready` or `proxy://failed` |
+| Cancel | `cancel_preview(path)` | FFmpeg is stopped and the unfinished file removed. No event follows |
+
+- A file is played directly only when it is in the MP4 family with 8-bit 4:2:0 H.264 and AAC
+  or MP3. The reason for a proxy (video codec, pixel format, audio codec or container) goes to
+  the UI, which says it in a sentence.
+- A proxy is `<app cache>/proxies/<key>.mp4`, with the key the thumbnails use. It is written as
+  `<key>.mp4.part` and renamed when whole, so a file with the final name can always be played.
+- The proxy keeps every frame of the source, in order and with the same distances in time,
+  counted from zero. The player shows the start time of
+  the frame on screen and steps by seeking to the middle of a frame (`ui/src/player/timecode.ts`).
+- The proxy worker is a second `KeyedWorker`, apart from the one for thumbnails: a proxy takes
+  minutes for a film and must not keep the Library's pictures waiting. Both will move into the
+  job queue of M3.
+- The asset protocol's static scope is `$APPCACHE/thumbs/**` and `$APPCACHE/proxies/**`.
+- Not done yet: `open_preview` takes any path (#78), and the cache is never emptied (#41).
+
 ## Errors and logging
 
 Each crate has one error type: `vc_core::error::CoreError`, `vc_ffmpeg::error::FfmpegError` and,

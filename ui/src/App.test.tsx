@@ -86,6 +86,24 @@
  *     heading, `aria-current`, arguments of `expand_paths`, rows of table "Files".
  * 41. The drop zone's status and the Library's status are both there, each with its own text,
  *     during a drag: number of role `status` elements, their texts in document order.
+ *
+ * Opening a file in the Editor
+ * 42. A double-click on the row of a read file shows the Editor with the file's name as its
+ *     level-2 heading and asks for its preview: level-1 heading, `aria-current`, level-2
+ *     heading in `main`, arguments of `open_preview`.
+ * 43. Enter on the focused row of a read file does the same: level-1 heading, level-2 heading,
+ *     arguments of `open_preview`.
+ * 44. Space on that row only selects it, and the Library stays; Enter then opens it: level-1
+ *     heading, `aria-selected`, calls to `open_preview`.
+ * 45. A file still being read is not opened by a double-click; once read, it is: level-1
+ *     heading, calls to `open_preview`.
+ * 46. The opened file is still open after a switch to the Library and back: level-1 headings,
+ *     table "Files", level-2 heading.
+ * 47. Opening a file writes the Editor's hash: `window.location.hash`.
+ *
+ * Routing from outside the sidebar (`showView` in `route.ts`)
+ * 48. `showView` writes the view's hash, and the App follows through `hashchange` without
+ *     anything else being done: `window.location.hash`, level-1 heading, `aria-current`.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -93,6 +111,7 @@ import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { showView } from "./route";
 import { VIEWS } from "./views/views";
 
 /** What the fake backend answers; each test may replace it. */
@@ -106,6 +125,8 @@ const backend = vi.hoisted(() => ({
     Promise.resolve({ files: paths, truncated: false }),
   probeFile: (path: string): Promise<unknown> =>
     Promise.reject(new Error(`unexpected probe of ${path}`)),
+  openPreview: (path: string): Promise<unknown> =>
+    Promise.resolve({ kind: "direct", path, reason: null }),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -115,6 +136,8 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "ffmpeg_status") return backend.ffmpegStatus();
     if (command === "expand_paths") return backend.expandPaths(args?.paths as string[]);
     if (command === "probe_file") return backend.probeFile(args?.path as string);
+    if (command === "open_preview") return backend.openPreview(args?.path as string);
+    if (command === "cancel_preview") return null;
     throw new Error(`unexpected command ${command}`);
   }),
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
@@ -258,6 +281,7 @@ beforeEach(() => {
   backend.open = () => Promise.resolve(null);
   backend.expandPaths = (paths) => Promise.resolve({ files: paths, truncated: false });
   backend.probeFile = () => Promise.resolve(NO_STREAMS);
+  backend.openPreview = (path) => Promise.resolve({ kind: "direct", path, reason: null });
   dragDrop.handlers.clear();
   vi.mocked(invoke).mockClear();
   // `replaceState` rather than `location.hash = ""`: jsdom fires `hashchange` for a hash
@@ -882,5 +906,132 @@ describe("App library", () => {
       "Drop to add to the Library",
       "1 file in the library.",
     ]);
+  });
+});
+
+describe("App opening a file in the Editor", () => {
+  function openPreviewCalls() {
+    return vi.mocked(invoke).mock.calls.filter(([command]) => command === "open_preview");
+  }
+
+  /** The row of the file at `path` in the Library's table "Files". */
+  function row(path: string) {
+    const found = within(screen.getByRole("table", { name: "Files" }))
+      .getByTitle(path)
+      .closest("tr");
+    if (found === null) throw new Error(`no row for ${path}`);
+    return found;
+  }
+
+  function fileHeading(name: string) {
+    return within(screen.getByRole("main")).queryByRole("heading", { level: 2, name });
+  }
+
+  /** Adds FILM and HOLIDAY with Add files; resolves once both are read. */
+  async function addTwo() {
+    backend.open = () => Promise.resolve([FILM, HOLIDAY]);
+    render(<App />);
+    const main = within(screen.getByRole("main"));
+    await userEvent.click(main.getByRole("button", { name: "Add files" }));
+    await waitFor(() => expect(libraryRows()).toEqual([FILM, HOLIDAY]));
+    await waitFor(() => expect(main.getByRole("status")).toHaveTextContent("2 files in the library."));
+  }
+
+  it("shows the Editor with the file and asks for its preview on a double-click", async () => {
+    await addTwo();
+
+    await userEvent.dblClick(within(row(FILM)).getByTitle(FILM));
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+    expect(navButton("Editor")).toHaveAttribute("aria-current", "page");
+    expect(fileHeading("Film (2020).mkv")).toBeInTheDocument();
+    await waitFor(() => expect(openPreviewCalls()).toEqual([["open_preview", { path: FILM }]]));
+  });
+
+  it("shows the Editor with the file and asks for its preview on Enter", async () => {
+    await addTwo();
+    act(() => row(HOLIDAY).focus());
+
+    fireEvent.keyDown(row(HOLIDAY), { key: "Enter" });
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+    expect(fileHeading("Holiday.mov")).toBeInTheDocument();
+    await waitFor(() => expect(openPreviewCalls()).toEqual([["open_preview", { path: HOLIDAY }]]));
+  });
+
+  it("only selects the row on Space and stays in the Library, where Enter then opens it", async () => {
+    await addTwo();
+    act(() => row(HOLIDAY).focus());
+
+    fireEvent.keyDown(row(HOLIDAY), { key: " " });
+
+    expect(heading("Library")).toBeInTheDocument();
+    expect(row(HOLIDAY)).toHaveAttribute("aria-selected", "true");
+    expect(openPreviewCalls()).toEqual([]);
+
+    fireEvent.keyDown(row(HOLIDAY), { key: "Enter" });
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+  });
+
+  it("does not open a file while it is read, and opens it once it is", async () => {
+    let answer!: (media: unknown) => void;
+    backend.probeFile = () => new Promise((resolve) => (answer = resolve));
+    backend.open = () => Promise.resolve([FILM]);
+    render(<App />);
+    const main = within(screen.getByRole("main"));
+    await userEvent.click(main.getByRole("button", { name: "Add files" }));
+    await waitFor(() => expect(libraryRows()).toEqual([FILM]));
+
+    await userEvent.dblClick(within(row(FILM)).getByTitle(FILM));
+
+    expect(heading("Library")).toBeInTheDocument();
+    expect(openPreviewCalls()).toEqual([]);
+
+    await act(async () => answer(NO_STREAMS));
+    await waitFor(() => expect(main.getByRole("status")).toHaveTextContent("1 file in the library."));
+    await userEvent.dblClick(within(row(FILM)).getByTitle(FILM));
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+    await waitFor(() => expect(openPreviewCalls()).toEqual([["open_preview", { path: FILM }]]));
+  });
+
+  it("keeps the opened file across a switch to the Library and back", async () => {
+    await addTwo();
+    await userEvent.dblClick(within(row(FILM)).getByTitle(FILM));
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+
+    await userEvent.click(navButton("Library"));
+
+    expect(heading("Library")).toBeInTheDocument();
+    expect(screen.getByRole("table", { name: "Files" })).toBeInTheDocument();
+
+    await userEvent.click(navButton("Editor"));
+
+    expect(heading("Editor")).toBeInTheDocument();
+    expect(fileHeading("Film (2020).mkv")).toBeInTheDocument();
+  });
+
+  it("writes the Editor's hash when a file is opened", async () => {
+    await addTwo();
+    expect(window.location.hash).toBe("");
+
+    await userEvent.dblClick(within(row(FILM)).getByTitle(FILM));
+
+    expect(window.location.hash).toBe("#/editor");
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+  });
+});
+
+describe("App routing through showView", () => {
+  it("writes the view's hash and follows it through hashchange", async () => {
+    render(<App />);
+
+    act(() => showView("queue"));
+
+    expect(window.location.hash).toBe("#/queue");
+    expect(await screen.findByRole("heading", { level: 1, name: "Queue" })).toBeInTheDocument();
+    expect(navButton("Queue")).toHaveAttribute("aria-current", "page");
+    expect(navButton("Library")).not.toHaveAttribute("aria-current");
   });
 });

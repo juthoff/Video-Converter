@@ -414,3 +414,74 @@ export async function onThumbnails(handler: (event: ThumbnailEvent) => void): Pr
     throw toBackendError(error);
   }
 }
+
+/**
+ * What keeps the webview from playing a file as it is; `value` is FFmpeg's name for it.
+ * Mirrors `ProxyReason` in `crates/vc-core/src/preview.rs`.
+ */
+export interface ProxyReason {
+  kind: "video" | "pixelFormat" | "audio" | "container";
+  value: string;
+}
+
+/** What the player is given for a file. Mirrors `PreviewSource` in `src-tauri/src/preview.rs`. */
+export interface PreviewSource {
+  /** `direct`: the file itself is played. `proxy`: a smaller copy made for the preview. */
+  kind: "direct" | "proxy";
+  /** The file to play, for `assetUrl`. `null` while the proxy is being made. */
+  path: string | null;
+  /** Why a proxy is needed; `null` for `direct`. */
+  reason: ProxyReason | null;
+}
+
+/**
+ * Asks what to play for the file at `path`. When the answer has no path, a proxy is being
+ * made and `onProxy` reports on it; subscribe before calling this, since the first report may
+ * come before the answer.
+ */
+export function openPreview(path: string): Promise<PreviewSource> {
+  return call<PreviewSource>("open_preview", { path });
+}
+
+/** Says that the proxy of the file at `path` is no longer wanted. No event follows. */
+export function cancelPreview(path: string): Promise<void> {
+  return call<void>("cancel_preview", { path });
+}
+
+/** News about the proxy of the file at `path`. `file` is the finished proxy, for `assetUrl`. */
+export type ProxyEvent =
+  | { kind: "progress"; path: string; fraction: number }
+  | { kind: "ready"; path: string; file: string }
+  | { kind: "failed"; path: string; error: BackendError };
+
+/**
+ * Calls `handler` while proxies are made: how far one is, that it is ready, or that it could
+ * not be made. Resolves with the function that ends the subscription.
+ */
+export async function onProxy(handler: (event: ProxyEvent) => void): Promise<() => void> {
+  const stops: (() => void)[] = [];
+  try {
+    // The event names are `PROGRESS_EVENT`, `READY_EVENT` and `FAILED_EVENT`, and the
+    // payloads `ProxyProgress`, `ProxyReady` and `ProxyFailed`, in `src-tauri/src/preview.rs`.
+    stops.push(
+      await listen<{ path: string; fraction: number }>("proxy://progress", ({ payload }) => {
+        handler({ kind: "progress", path: payload.path, fraction: payload.fraction });
+      }),
+    );
+    stops.push(
+      await listen<{ path: string; file: string }>("proxy://ready", ({ payload }) => {
+        handler({ kind: "ready", path: payload.path, file: payload.file });
+      }),
+    );
+    stops.push(
+      await listen<{ path: string; error: unknown }>("proxy://failed", ({ payload }) => {
+        handler({ kind: "failed", path: payload.path, error: toBackendError(payload.error) });
+      }),
+    );
+    return () => stops.forEach((stop) => stop());
+  } catch (error) {
+    // Part of a subscription is none: nobody would ever end what was started.
+    stops.forEach((stop) => stop());
+    throw toBackendError(error);
+  }
+}

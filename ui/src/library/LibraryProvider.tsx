@@ -57,6 +57,10 @@ export interface Library {
   selected: string | null;
   /** Selects the entry with this path, or nothing. A path that is not listed changes nothing. */
   select(path: string | null): void;
+  /** The path of the entry the Editor shows, if one was opened. */
+  opened: string | null;
+  /** Opens the entry with this path in the Editor and selects it. Not listed: nothing changes. */
+  open(path: string): void;
   /** Adds files, and the video files in folders. Resolves when they are listed, not when read. */
   add(paths: string[]): Promise<void>;
   remove(path: string): void;
@@ -80,6 +84,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const [entries, setEntries] = useState<LibraryEntry[]>([]);
   const [truncated, setTruncated] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
+  const [opened, setOpened] = useState<string | null>(null);
 
   // The reading queue is kept outside React's state: it changes many times between two
   // renders, and every decision ("is this path listed?", "is a place free?") needs its value
@@ -216,7 +221,15 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     cancelAwaited(path);
     setEntries((current) => current.filter((entry) => entry.path !== path));
     setSelected((current) => (current === path ? null : current));
+    setOpened((current) => (current === path ? null : current));
   }, [cancelAwaited]);
+
+  const open = useCallback((path: string) => {
+    if (!listed.current.has(path)) return;
+    // The opened file is also the selected one: back in the Library, it is where one was.
+    setSelected(path);
+    setOpened(path);
+  }, []);
 
   const select = useCallback((path: string | null) => {
     // A path that is not listed (any more) leaves the selection as it is.
@@ -231,11 +244,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     setEntries([]);
     setTruncated(false);
     setSelected(null);
+    setOpened(null);
   }, [cancelAwaited]);
 
   const library = useMemo(
-    () => ({ entries, truncated, selected, add, remove, clear, select }),
-    [entries, truncated, selected, add, remove, clear, select],
+    () => ({ entries, truncated, selected, opened, add, remove, clear, select, open }),
+    [entries, truncated, selected, opened, add, remove, clear, select, open],
   );
   return <LibraryContext value={library}>{children}</LibraryContext>;
 }

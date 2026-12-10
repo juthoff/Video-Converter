@@ -99,7 +99,8 @@
  *     same order: `VIDEO_EXTENSIONS` in crates/vc-core/src/media.rs and ui/src/backend.ts.
  * 47. src-tauri/Cargo.toml enables tauri's `protocol-asset` feature, which thumbnails reach the
  *     UI through: `features` of the `tauri` dependency.
- * 48. src-tauri/tauri.conf.json turns the asset protocol on for the thumbnail cache only:
+ * 48. src-tauri/tauri.conf.json turns the asset protocol on for the thumbnail and the proxy
+ *     cache only (`$APPCACHE/thumbs/**`, `$APPCACHE/proxies/**`):
  *     `app.security.assetProtocol.enable` and `scope`.
  * 49. The CSP still lets images come from the asset protocol (`asset:` and
  *     `http://asset.localhost`): tokens of the `img-src` directive. (The capability list stays
@@ -107,6 +108,8 @@
  * 50. The error kinds are the same in Rust and in the UI, `ffmpeg_failed` among the nine: wire
  *     names in `ErrorKind::as_str` in crates/vc-core/src/error.rs and the `ErrorKind` union in
  *     ui/src/backend.ts.
+ * 51. The CSP lets the preview's `<video>` load from the asset protocol (`asset:` and
+ *     `http://asset.localhost`): tokens of the `media-src` directive.
  */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -1113,12 +1116,12 @@ describe("the repository's files", () => {
     assert.ok(names.includes("protocol-asset"), `tauri features: ${JSON.stringify(names)}`);
   });
 
-  it("src-tauri/tauri.conf.json turns the asset protocol on for the thumbnail cache only", async () => {
+  it("src-tauri/tauri.conf.json turns the asset protocol on for the thumbnail and proxy caches only", async () => {
     const config = JSON.parse(await readFile(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
 
     const assetProtocol = config.app.security.assetProtocol;
     assert.equal(assetProtocol?.enable, true, `assetProtocol: ${JSON.stringify(assetProtocol) ?? "absent"}`);
-    assert.deepEqual(assetProtocol.scope, ["$APPCACHE/thumbs/**"]);
+    assert.deepEqual(assetProtocol.scope, ["$APPCACHE/thumbs/**", "$APPCACHE/proxies/**"]);
   });
 
   it("the CSP still lets images come from the asset protocol", async () => {
@@ -1129,6 +1132,16 @@ describe("the repository's files", () => {
     assert.ok(imgSrc, `no img-src in ${config.app.security.csp}`);
     assert.ok(imgSrc.includes("asset:"), imgSrc.join(" "));
     assert.ok(imgSrc.includes("http://asset.localhost"), imgSrc.join(" "));
+  });
+
+  it("the CSP lets the preview's video load from the asset protocol", async () => {
+    const config = JSON.parse(await readFile(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
+
+    const directives = config.app.security.csp.split(";").map((directive) => directive.trim().split(/\s+/));
+    const mediaSrc = directives.find(([name]) => name === "media-src");
+    assert.ok(mediaSrc, `no media-src in ${config.app.security.csp}`);
+    assert.ok(mediaSrc.includes("asset:"), mediaSrc.join(" "));
+    assert.ok(mediaSrc.includes("http://asset.localhost"), mediaSrc.join(" "));
   });
 
   it("the error kinds are the same in Rust and in the UI, ffmpeg_failed among the nine", async () => {

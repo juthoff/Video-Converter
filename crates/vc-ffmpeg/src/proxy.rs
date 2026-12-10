@@ -1,0 +1,829 @@
+//! Makes the preview proxy: a small H.264/AAC MP4 of a file the webview cannot play itself.
+//!
+//! The proxy is only ever looked at. Exports are made from the source, which is only read here.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use vc_core::media::MediaInfo;
+use vc_core::preview::proxy_height;
+
+use crate::error::FfmpegError;
+use crate::job::{self, CancelToken, JobEnd, Priority};
+use crate::progress;
+use crate::thumbnail::file_argument;
+
+/// The arguments that write the proxy of `source` to `out`.
+///
+/// Only the main video and the main audio are taken; subtitles, further tracks, cover art,
+/// tags and chapters stay behind, since the proxy is for looking, not for keeping.
+pub fn proxy_args(
+    source: &Path,
+    media: &MediaInfo,
+    out: &Path,
+) -> Result<Vec<String>, FfmpegError> {
+    let source = file_argument(source)?;
+    let out = file_argument(out)?;
+    let video = media.main_video();
+    let audio = media.main_audio();
+
+    // `-y`: a part file left behind when the app was killed is written over without a question.
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error", "-y", "-i"]
+        .map(str::to_owned)
+        .into();
+    args.push(source);
+    for stream in [video, audio].into_iter().flatten() {
+        args.extend(["-map".to_owned(), format!("0:{}", stream.index)]);
+    }
+    let mut add = |words: &[&str]| args.extend(words.iter().map(|word| (*word).to_owned()));
+    add(&["-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1"]);
+    // INVARIANT: the proxy must itself pass `vc_core::preview::playback` (H.264, `yuv420p`,
+    // AAC, MP4), or the webview cannot play it either. Change the two together (ADR 0009).
+    match video {
+        Some(video) => {
+            let height = proxy_height(video.video.as_ref().map_or(0, |props| props.height));
+            // `-2`: the width follows the height, rounded to an even number as 4:2:0 needs.
+            let scale = format!("scale=-2:{height}");
+            add(&["-c:v", "libx264", "-preset", "veryfast", "-crf", "28"]);
+            add(&["-vf", &scale, "-pix_fmt", "yuv420p"]);
+            // INVARIANT: `-g 12` and `-fps_mode passthrough` are what make the timecode true.
+            // Passthrough keeps every frame of the source with its own time, so frame N of the
+            // proxy is frame N of the source; the short distance between keyframes lets the
+            // webview land on the exact frame it is sent to without decoding seconds of video.
+            // `-fps_mode` exists from FFmpeg 5.1 on (`-vsync` before); `MIN_VERSION` is above it.
+            add(&["-g", "12", "-fps_mode", "passthrough"]);
+        }
+        None => add(&["-vn"]),
+    }
+    match audio {
+        Some(_) => add(&["-c:a", "aac", "-ac", "2", "-b:a", "128k"]),
+        None => add(&["-an"]),
+    }
+    // `+faststart` puts the index first, so the webview can seek without reading to the end.
+    // `-progress pipe:1` prints the lines `build` reads with `progress::out_time` on stdout;
+    // `-nostats` and `-v error` keep stderr for the reason of a failure alone.
+    add(&["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]);
+    // The format is named because the part file's name does not end in `.mp4`.
+    add(&["-f", "mp4"]);
+    args.push(out);
+    Ok(args)
+}
+
+/// `out` with `.part` added: where the proxy is written until it is whole.
+fn part_file(out: &Path) -> PathBuf {
+    let mut name = out.as_os_str().to_owned();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+/// Makes the proxy of `source` at `out` and returns `out`, or `None` when `cancel` was set.
+///
+/// `on_progress` hears how far the work is, from 0 to 1, as long as the length of the file is
+/// known. The proxy is written beside `out` and renamed when it is whole, so a file at `out`
+/// is always a finished proxy; whatever happens, no part file is left behind.
+pub fn build(
+    ffmpeg: &Path,
+    source: &Path,
+    media: &MediaInfo,
+    out: &Path,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(f64),
+) -> Result<Option<PathBuf>, FfmpegError> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let io_error = |context: String| move |source: io::Error| FfmpegError::Io { context, source };
+    if let Some(folder) = out.parent() {
+        fs::create_dir_all(folder)
+            .map_err(io_error(format!("Could not create {}", folder.display())))?;
+    }
+    // INVARIANT: one build per `out` at a time, since two would write the same part file. The
+    // shell's proxy worker runs one piece after the other, which is what keeps this true.
+    let part = part_file(out);
+    let args = proxy_args(source, media, &part)?;
+    let mut last = None;
+    let mut on_line = |line: &str| {
+        let Some(fraction) =
+            progress::out_time(line).and_then(|time| progress::fraction(time, media.duration))
+        else {
+            return;
+        };
+        // FFmpeg prints the time under two keys in every block; one report is enough.
+        if last != Some(fraction) {
+            last = Some(fraction);
+            on_progress(fraction);
+        }
+    };
+    let end = job::run_with_output(ffmpeg, &args, Priority::Low, cancel, &mut on_line);
+    let written = fs::metadata(&part).is_ok_and(|file| file.len() > 0);
+    let result = match end {
+        Ok(JobEnd::Finished) if written => fs::rename(&part, out)
+            .map(|()| Some(out.to_owned()))
+            .map_err(io_error(format!("Could not write {}", out.display()))),
+        Ok(JobEnd::Finished) => Err(FfmpegError::JobFailed {
+            reason: "FFmpeg ended without writing the preview.".to_owned(),
+        }),
+        // `run_with_output` sets no time limit, so only a cancel ends a job early.
+        Ok(JobEnd::Cancelled | JobEnd::TimedOut) => Ok(None),
+        Err(error) => Err(error),
+    };
+    // After a rename there is nothing to remove, and that is fine.
+    let _ = fs::remove_file(&part);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    //! Scenarios and the attributes they check (no real FFmpeg: `build` runs a fake ffmpeg, a
+    //! shell script that logs its arguments and writes, or does not write, its output and some
+    //! `-progress` lines, so those scenarios are Unix only; `tests/proxy.rs` runs the real one):
+    //!
+    //! `proxy_args`
+    //! 1. A 1080p source with video at index 0 and audio at index 1 becomes a 540p H.264/AAC MP4
+    //!    with faststart that reports its progress on stdout: the whole list.
+    //! 2. The maps name the main video and the main audio by their stream index, so cover art,
+    //!    a second audio track and subtitles are left out: the `-map` values, in order.
+    //! 3. Without audio there is no audio map, and `-an` stands where the audio options were:
+    //!    the whole list.
+    //! 4. Without video there is no video map, and `-vn` stands where the video options were:
+    //!    the whole list.
+    //! 5. The scale height is `proxy_height` of the source height: the value after `-vf` for
+    //!    2160, 1080, 361 and 180.
+    //! 6. A source or output whose name looks like an option is still read and written through
+    //!    `file:`: the argument after `-i`, the last argument.
+    //! 7. A relative or empty source or output is refused naming it: error variant, `path`.
+    //! 8. A source or output that is not UTF-8 is refused (Unix only): error variant, `path`.
+    //!
+    //! `build` (fake ffmpeg)
+    //! 9. FFmpeg is run once with `proxy_args` for `<out>.part`, into a folder that is created;
+    //!    the part file is renamed to `out`, which is returned: arguments of every run, returned
+    //!    value, contents of `out`, `.part` file left.
+    //! 10. The `out_time_us` lines FFmpeg prints reach `on_progress` as fractions of the
+    //!     duration, in order; other lines and `N/A` do not: fractions received.
+    //! 11. With an unknown duration nothing reaches `on_progress`, and the proxy is still made:
+    //!     fractions received, returned value.
+    //! 12. A failing FFmpeg is a failed job with its complaint, and leaves neither `out` nor the
+    //!     part file: error variant, `reason`, files left.
+    //! 13. An FFmpeg that exits 0 without writing, or with an empty file, is a failed job and
+    //!     leaves nothing: error variant, files left.
+    //! 14. A token cancelled while FFmpeg runs gives `Ok(None)` within seconds and leaves
+    //!     nothing: result, time from cancel to return, files left.
+    //! 15. A token cancelled before the start runs nothing and leaves nothing: `Ok(None)`, runs,
+    //!     files left.
+    //! 16. An existing `out` is kept when the build fails and replaced when it succeeds:
+    //!     contents of `out`.
+    //! 17. A fraction repeated in consecutive progress lines is reported once: the same time
+    //!     under `out_time_us` and `out_time_ms`, the same time in the next block, and two times
+    //!     past the end that both clamp to 1; other lines between them change nothing: fractions
+    //!     received.
+
+    use super::*;
+    use crate::error::FfmpegError;
+    // Only the scenarios with a fake ffmpeg use these two, and those are Unix only.
+    #[cfg(unix)]
+    use crate::job::CancelToken;
+    #[cfg(unix)]
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use vc_core::media::{AudioProps, MediaInfo, Rational, Stream, StreamKind, VideoProps};
+    use vc_core::preview::proxy_height;
+
+    /// `path` as an absolute path on this platform: as is, or on drive `C:` on Windows.
+    fn absolute(path: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:{}", path.replace('/', "\\")))
+        } else {
+            PathBuf::from(path)
+        }
+    }
+
+    fn file_arg(path: &Path) -> String {
+        format!("file:{}", path.to_str().unwrap())
+    }
+
+    fn bare(index: u32, kind: StreamKind, codec: &str) -> Stream {
+        Stream {
+            index,
+            kind,
+            codec: Some(codec.to_owned()),
+            profile: None,
+            codec_tag: None,
+            language: None,
+            title: None,
+            duration: None,
+            bit_rate: None,
+            dispositions: Vec::new(),
+            tags: Vec::new(),
+            encrypted: false,
+            video: None,
+            audio: None,
+        }
+    }
+
+    fn video(index: u32, height: u32) -> Stream {
+        Stream {
+            video: Some(VideoProps {
+                width: height * 16 / 9,
+                height,
+                pixel_format: Some("yuv420p".to_owned()),
+                frame_rate: Some(Rational { num: 25, den: 1 }),
+                bit_depth: Some(8),
+                cover_art: false,
+            }),
+            ..bare(index, StreamKind::Video, "h264")
+        }
+    }
+
+    fn cover(index: u32) -> Stream {
+        Stream {
+            dispositions: vec!["attached_pic".to_owned()],
+            video: Some(VideoProps {
+                width: 600,
+                height: 600,
+                pixel_format: Some("yuvj420p".to_owned()),
+                frame_rate: None,
+                bit_depth: Some(8),
+                cover_art: true,
+            }),
+            ..bare(index, StreamKind::Video, "mjpeg")
+        }
+    }
+
+    fn audio(index: u32, codec: &str) -> Stream {
+        Stream {
+            audio: Some(AudioProps {
+                channels: Some(6),
+                channel_layout: Some("5.1(side)".to_owned()),
+                sample_rate: Some(48_000),
+            }),
+            ..bare(index, StreamKind::Audio, codec)
+        }
+    }
+
+    fn marked_default(mut stream: Stream) -> Stream {
+        stream.dispositions.insert(0, "default".to_owned());
+        stream
+    }
+
+    fn info(streams: Vec<Stream>) -> MediaInfo {
+        MediaInfo {
+            container: "matroska,webm".to_owned(),
+            container_name: None,
+            duration: Some(2.0),
+            size: None,
+            bit_rate: None,
+            streams,
+            tags: Vec::new(),
+            chapters: Vec::new(),
+            mp4_layout: None,
+        }
+    }
+
+    /// A 1080p H.264 film with AC-3 sound, video at index 0 and audio at index 1.
+    fn film_1080p() -> MediaInfo {
+        info(vec![video(0, 1080), audio(1, "ac3")])
+    }
+
+    fn args_for(media: &MediaInfo) -> Vec<String> {
+        proxy_args(
+            &absolute("/videos/film.mkv"),
+            media,
+            &absolute("/cache/proxies/0123456789abcdef.mp4.part"),
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn position(args: &[String], word: &str) -> usize {
+        args.iter()
+            .position(|arg| arg == word)
+            .unwrap_or_else(|| panic!("{word} missing in {args:?}"))
+    }
+
+    fn value_after(args: &[String], word: &str) -> String {
+        args[position(args, word) + 1].clone()
+    }
+
+    fn maps(args: &[String]) -> Vec<String> {
+        args.windows(2)
+            .filter(|pair| pair[0] == "-map")
+            .map(|pair| pair[1].clone())
+            .collect()
+    }
+
+    // ----- proxy_args -----
+
+    #[test]
+    fn a_1080p_source_becomes_a_540p_h264_aac_mp4_that_reports_its_progress() {
+        let source = absolute("/videos/film.mkv");
+        let out = absolute("/cache/proxies/0123456789abcdef.mp4.part");
+
+        let args = proxy_args(&source, &film_1080p(), &out).unwrap();
+
+        let input = file_arg(&source);
+        let output = file_arg(&out);
+        #[rustfmt::skip] // one option and its value per line
+        let expected = [
+            "-hide_banner",
+            "-nostdin",
+            "-v", "error",
+            "-y",
+            "-i", &input,
+            "-map", "0:0",
+            "-map", "0:1",
+            "-sn",
+            "-dn",
+            "-map_metadata", "-1",
+            "-map_chapters", "-1",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "28",
+            "-vf", "scale=-2:540",
+            "-pix_fmt", "yuv420p",
+            "-g", "12",
+            "-fps_mode", "passthrough",
+            "-c:a", "aac",
+            "-ac", "2",
+            "-b:a", "128k",
+            "-movflags", "+faststart",
+            "-progress", "pipe:1",
+            "-nostats",
+            "-f", "mp4",
+            &output,
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn the_maps_name_the_main_video_and_the_main_audio_by_their_index() {
+        let mut subtitle = bare(5, StreamKind::Subtitle, "subrip");
+        subtitle.dispositions = vec!["default".to_owned()];
+        let media = info(vec![
+            marked_default(cover(0)),
+            audio(1, "aac"),
+            marked_default(audio(2, "ac3")),
+            video(3, 1080),
+            video(4, 720),
+            subtitle,
+        ]);
+
+        let args = args_for(&media);
+
+        assert_eq!(maps(&args), ["0:3", "0:2"]);
+    }
+
+    #[test]
+    fn without_audio_there_is_no_audio_map_and_an_replaces_the_audio_options() {
+        let source = absolute("/videos/silent.mp4");
+        let out = absolute("/cache/proxies/0123456789abcdef.mp4.part");
+        let media = info(vec![video(0, 1080)]);
+
+        let args = proxy_args(&source, &media, &out).unwrap();
+
+        let input = file_arg(&source);
+        let output = file_arg(&out);
+        #[rustfmt::skip] // one option and its value per line
+        let expected = [
+            "-hide_banner",
+            "-nostdin",
+            "-v", "error",
+            "-y",
+            "-i", &input,
+            "-map", "0:0",
+            "-sn",
+            "-dn",
+            "-map_metadata", "-1",
+            "-map_chapters", "-1",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "28",
+            "-vf", "scale=-2:540",
+            "-pix_fmt", "yuv420p",
+            "-g", "12",
+            "-fps_mode", "passthrough",
+            "-an",
+            "-movflags", "+faststart",
+            "-progress", "pipe:1",
+            "-nostats",
+            "-f", "mp4",
+            &output,
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn without_video_there_is_no_video_map_and_vn_replaces_the_video_options() {
+        let source = absolute("/music/song.mka");
+        let out = absolute("/cache/proxies/0123456789abcdef.mp4.part");
+        // Cover art is no video: the song has none to convert.
+        let media = info(vec![audio(0, "ac3"), cover(1)]);
+
+        let args = proxy_args(&source, &media, &out).unwrap();
+
+        let input = file_arg(&source);
+        let output = file_arg(&out);
+        #[rustfmt::skip] // one option and its value per line
+        let expected = [
+            "-hide_banner",
+            "-nostdin",
+            "-v", "error",
+            "-y",
+            "-i", &input,
+            "-map", "0:0",
+            "-sn",
+            "-dn",
+            "-map_metadata", "-1",
+            "-map_chapters", "-1",
+            "-vn",
+            "-c:a", "aac",
+            "-ac", "2",
+            "-b:a", "128k",
+            "-movflags", "+faststart",
+            "-progress", "pipe:1",
+            "-nostats",
+            "-f", "mp4",
+            &output,
+        ];
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn the_scale_height_is_the_proxy_height_of_the_source() {
+        for height in [2160, 1080, 361, 180] {
+            let media = info(vec![video(0, height), audio(1, "ac3")]);
+
+            let args = args_for(&media);
+
+            assert_eq!(
+                value_after(&args, "-vf"),
+                format!("scale=-2:{}", proxy_height(height)),
+                "{height}"
+            );
+        }
+        // The premise: the heights above are not all the same.
+        assert_eq!(proxy_height(361), 360);
+        assert_eq!(proxy_height(2160), 540);
+    }
+
+    #[test]
+    fn names_that_look_like_options_are_still_files() {
+        let source = absolute("/videos/-version.mkv");
+        let out = absolute("/cache/-y.mp4.part");
+
+        let args = proxy_args(&source, &film_1080p(), &out).unwrap();
+
+        assert_eq!(value_after(&args, "-i"), file_arg(&source));
+        assert_eq!(args.last(), Some(&file_arg(&out)));
+    }
+
+    #[test]
+    fn a_relative_or_empty_path_is_refused_naming_it() {
+        let good = absolute("/videos/film.mkv");
+        for name in ["film.mkv", "-version", ""] {
+            let relative = Path::new(name);
+
+            let as_source =
+                proxy_args(relative, &film_1080p(), &good).expect_err("relative source");
+            let as_output =
+                proxy_args(&good, &film_1080p(), relative).expect_err("relative output");
+
+            for error in [as_source, as_output] {
+                assert!(
+                    matches!(&error, FfmpegError::InvalidPath { path } if path == relative),
+                    "{name:?}: {error:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_refused() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bad = Path::new(OsStr::from_bytes(b"/videos/\xFFfilm.mkv"));
+        let good = Path::new("/cache/proxies/0123456789abcdef.mp4.part");
+
+        let as_source = proxy_args(bad, &film_1080p(), good).expect_err("non-UTF-8 source");
+        let as_output = proxy_args(good, &film_1080p(), bad).expect_err("non-UTF-8 output");
+
+        for error in [as_source, as_output] {
+            assert!(
+                matches!(&error, FfmpegError::InvalidPath { path } if path == bad),
+                "{error:?}"
+            );
+        }
+    }
+
+    // ----- build, with a fake ffmpeg -----
+
+    #[cfg(unix)]
+    mod build_with_a_fake_ffmpeg {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+        use tempfile::TempDir;
+
+        /// What the fake writes as the proxy when it writes one.
+        const FAKE_MP4: &[u8] = b"fake mp4";
+
+        /// What the fake does.
+        #[derive(Debug, Clone, Copy)]
+        enum Act {
+            /// Prints `-progress` lines for 0.5, 1 and 1.5 seconds among others, then writes
+            /// [`FAKE_MP4`] and exits with 0.
+            Write,
+            /// Writes part of a file, complains on stderr and exits with 1.
+            Fail,
+            /// Writes an empty file and exits with 0.
+            Empty,
+            /// Writes nothing and exits with 0.
+            NoFile,
+            /// Writes part of a file, prints one progress line and sleeps for 30 seconds.
+            Hang,
+            /// Prints every time twice, under `out_time_us` and `out_time_ms`, as FFmpeg does,
+            /// for 0.5 s (in two blocks), 1 s, 2.5 s and 3 s, then writes [`FAKE_MP4`] and exits
+            /// with 0.
+            Repeat,
+        }
+
+        struct Fake {
+            /// Holds everything below; removed when the test ends.
+            _dir: TempDir,
+            program: PathBuf,
+            log: PathBuf,
+            source: PathBuf,
+            /// Where the proxy goes; its folder does not exist yet.
+            out: PathBuf,
+        }
+
+        impl Fake {
+            fn part(&self) -> PathBuf {
+                PathBuf::from(format!("{}.part", self.out.display()))
+            }
+
+            /// The names of the files in the proxy folder; none when there is no folder.
+            fn files(&self) -> Vec<String> {
+                let Ok(entries) = fs::read_dir(self.out.parent().unwrap()) else {
+                    return Vec::new();
+                };
+                let mut names: Vec<String> = entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            }
+        }
+
+        fn fake(act: Act) -> Fake {
+            let dir = tempfile::tempdir().unwrap();
+            let program = dir.path().join("fake-ffmpeg");
+            let log = dir.path().join("runs.log");
+            let source = dir.path().join("film.mkv");
+            fs::write(&source, b"not really a film").unwrap();
+            let out = dir
+                .path()
+                .join("cache")
+                .join("proxies")
+                .join("0123456789abcdef.mp4");
+
+            let action = match act {
+                Act::Write => {
+                    "echo frame=12; echo out_time_us=500000; echo progress=continue; \
+                     echo out_time_us=1000000; echo out_time_us=N/A; echo out_time=00:00:01.0; \
+                     echo out_time_us=1500000; echo progress=end; \
+                     printf 'fake mp4' > \"$out\"; exit 0"
+                }
+                Act::Fail => "printf partial > \"$out\"; echo 'Conversion failed!' >&2; exit 1",
+                Act::Empty => ": > \"$out\"; exit 0",
+                Act::NoFile => "exit 0",
+                Act::Hang => {
+                    "printf partial > \"$out\"; echo out_time_us=100000; exec /bin/sleep 30"
+                }
+                Act::Repeat => {
+                    "echo frame=12; echo out_time_us=500000; echo out_time_ms=500000; \
+                     echo out_time=00:00:00.500000; echo progress=continue; \
+                     echo frame=12; echo out_time_us=500000; echo out_time_ms=500000; \
+                     echo progress=continue; \
+                     echo out_time_us=1000000; echo out_time_ms=1000000; echo progress=continue; \
+                     echo out_time_us=2500000; echo out_time_ms=2500000; echo progress=continue; \
+                     echo out_time_us=3000000; echo out_time_ms=3000000; echo progress=end; \
+                     printf 'fake mp4' > \"$out\"; exit 0"
+                }
+            };
+            let script = format!(
+                r#"#!/bin/sh
+# A fake ffmpeg: logs its arguments, then acts as the test says.
+log='{log}'
+for arg in "$@"; do out="$arg"; done
+out="${{out#file:}}"
+for arg in "$@"; do printf '%s\n' "$arg" >> "$log"; done
+echo '--end--' >> "$log"
+{action}
+"#,
+                log = log.display(),
+            );
+            fs::write(&program, script).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            Fake {
+                _dir: dir,
+                program,
+                log,
+                source,
+                out,
+            }
+        }
+
+        /// The arguments of every run the fake logged, in order.
+        fn runs(fake: &Fake) -> Vec<Vec<String>> {
+            let Ok(text) = fs::read_to_string(&fake.log) else {
+                return Vec::new();
+            };
+            let mut runs = Vec::new();
+            let mut current = Vec::new();
+            for line in text.lines() {
+                if line == "--end--" {
+                    runs.push(std::mem::take(&mut current));
+                } else {
+                    current.push(line.to_owned());
+                }
+            }
+            runs
+        }
+
+        type Built = Result<Option<PathBuf>, FfmpegError>;
+
+        /// `build` with the fake, a token nobody cancels, and the fractions it reported.
+        fn built(fake: &Fake, media: &MediaInfo) -> (Built, Vec<f64>) {
+            let mut fractions = Vec::new();
+            let result = build(
+                &fake.program,
+                &fake.source,
+                media,
+                &fake.out,
+                &CancelToken::default(),
+                &mut |fraction| fractions.push(fraction),
+            );
+            (result, fractions)
+        }
+
+        fn failure_reason(result: Built) -> String {
+            match result {
+                Err(FfmpegError::JobFailed { reason }) => reason,
+                other => panic!("expected a failed job, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn ffmpeg_writes_the_part_file_into_a_new_folder_and_it_is_renamed_to_out() {
+            let fake = fake(Act::Write);
+            assert!(!fake.out.parent().unwrap().exists(), "premise: no folder");
+            let media = film_1080p();
+
+            let (result, _) = built(&fake, &media);
+
+            let found = result.unwrap_or_else(|error| panic!("{error}: {:?}", error.detail()));
+            assert_eq!(found, Some(fake.out.clone()));
+            let expected = proxy_args(&fake.source, &media, &fake.part()).unwrap();
+            assert_eq!(runs(&fake), vec![expected]);
+            assert_eq!(fs::read(&fake.out).unwrap(), FAKE_MP4);
+            assert_eq!(fake.files(), ["0123456789abcdef.mp4"]);
+        }
+
+        #[test]
+        fn out_time_lines_reach_on_progress_as_fractions_of_the_duration() {
+            let fake = fake(Act::Write);
+
+            let (result, fractions) = built(&fake, &film_1080p());
+
+            assert!(matches!(result, Ok(Some(_))), "{result:?}");
+            assert_eq!(fractions, [0.25, 0.5, 0.75]);
+        }
+
+        #[test]
+        fn with_an_unknown_duration_no_progress_is_reported_and_the_proxy_is_made() {
+            let fake = fake(Act::Write);
+            let media = MediaInfo {
+                duration: None,
+                ..film_1080p()
+            };
+
+            let (result, fractions) = built(&fake, &media);
+
+            assert_eq!(fractions, Vec::<f64>::new());
+            assert!(
+                matches!(&result, Ok(Some(path)) if *path == fake.out),
+                "{result:?}"
+            );
+        }
+
+        #[test]
+        fn a_failing_ffmpeg_is_a_failed_job_and_leaves_nothing() {
+            let fake = fake(Act::Fail);
+
+            let (result, _) = built(&fake, &film_1080p());
+
+            assert_eq!(failure_reason(result), "Conversion failed!");
+            assert_eq!(fake.files(), Vec::<String>::new());
+        }
+
+        #[test]
+        fn an_ffmpeg_that_writes_nothing_or_an_empty_file_is_a_failed_job_and_leaves_nothing() {
+            for act in [Act::NoFile, Act::Empty] {
+                let fake = fake(act);
+
+                let (result, _) = built(&fake, &film_1080p());
+
+                assert!(
+                    matches!(result, Err(FfmpegError::JobFailed { .. })),
+                    "{act:?}: {result:?}"
+                );
+                assert_eq!(fake.files(), Vec::<String>::new(), "{act:?}");
+            }
+        }
+
+        #[test]
+        fn a_token_cancelled_while_ffmpeg_runs_gives_nothing_within_seconds_and_leaves_nothing() {
+            let fake = fake(Act::Hang);
+            let cancel = CancelToken::default();
+            let (sender, receiver) = mpsc::channel();
+            let (program, source, out, token) = (
+                fake.program.clone(),
+                fake.source.clone(),
+                fake.out.clone(),
+                cancel.clone(),
+            );
+            thread::spawn(move || {
+                let result = build(&program, &source, &film_1080p(), &out, &token, &mut |_| {});
+                let _ = sender.send(result);
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !fake.part().exists() {
+                assert!(Instant::now() < deadline, "ffmpeg never started writing");
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            let cancelled_at = Instant::now();
+            cancel.cancel();
+            let result = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("build did not return after cancel");
+
+            assert!(matches!(result, Ok(None)), "{result:?}");
+            let took = cancelled_at.elapsed();
+            assert!(took < Duration::from_secs(3), "took {took:?}");
+            assert_eq!(fake.files(), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_token_cancelled_before_the_start_runs_nothing_and_leaves_nothing() {
+            let fake = fake(Act::Write);
+            let cancel = CancelToken::default();
+            cancel.cancel();
+
+            let result = build(
+                &fake.program,
+                &fake.source,
+                &film_1080p(),
+                &fake.out,
+                &cancel,
+                &mut |_| {},
+            );
+
+            assert!(matches!(result, Ok(None)), "{result:?}");
+            assert_eq!(runs(&fake), Vec::<Vec<String>>::new(), "ffmpeg ran");
+            assert_eq!(fake.files(), Vec::<String>::new());
+        }
+
+        #[test]
+        fn an_existing_out_is_kept_when_the_build_fails_and_replaced_when_it_succeeds() {
+            for (act, expected) in [
+                (Act::Fail, &b"an older proxy"[..]),
+                (Act::NoFile, &b"an older proxy"[..]),
+                (Act::Write, FAKE_MP4),
+            ] {
+                let fake = fake(act);
+                fs::create_dir_all(fake.out.parent().unwrap()).unwrap();
+                fs::write(&fake.out, b"an older proxy").unwrap();
+
+                let _ = built(&fake, &film_1080p());
+
+                assert_eq!(fs::read(&fake.out).unwrap(), expected, "{act:?}");
+                assert_eq!(fake.files(), ["0123456789abcdef.mp4"], "{act:?}");
+            }
+        }
+
+        #[test]
+        fn a_fraction_repeated_in_consecutive_lines_is_reported_once() {
+            let fake = fake(Act::Repeat);
+
+            // The film is 2 seconds long: 2.5 s and 3 s are both the end.
+            let (result, fractions) = built(&fake, &film_1080p());
+
+            assert!(matches!(result, Ok(Some(_))), "{result:?}");
+            assert_eq!(fractions, [0.25, 0.5, 1.0]);
+        }
+    }
+}

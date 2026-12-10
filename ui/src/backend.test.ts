@@ -67,6 +67,25 @@
  *     `BackendError`: calls to the first unlisten function, rejection value.
  * 37. When the first subscription fails, the promise rejects with a `BackendError`: rejection
  *     value.
+ *
+ * Preview
+ * 38. `openPreview` sends the path to `open_preview` and resolves with the preview source as the
+ *     backend sent it, direct or proxy, with or without a path: arguments passed to `invoke`,
+ *     resolved value.
+ * 39. `cancelPreview` sends the path to `cancel_preview` and resolves: arguments passed to
+ *     `invoke`, resolution.
+ * 40. Both reject with the normalised error, a backend error as is: rejection value.
+ * 41. `onProxy` listens to `proxy://progress`, `proxy://ready` and `proxy://failed`: event names
+ *     passed to `listen`.
+ * 42. "Progress" reaches the handler with its path and fraction, "ready" with its path and the
+ *     proxy file's path as it came (not an asset URL): events the handler receives.
+ * 43. "Failed" reaches the handler with the error as a `BackendError`, also when Tauri sends a
+ *     bare string: events the handler receives.
+ * 44. `onProxy` resolves with one function that ends all three subscriptions: calls to each
+ *     unlisten function before and after it is called.
+ * 45. When a later subscription fails, the earlier ones are ended and the promise rejects with a
+ *     `BackendError`; when the first fails, it rejects too: calls to the earlier unlisten
+ *     functions, rejection value.
  */
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -78,10 +97,13 @@ import {
   type ExpandedPaths,
   type FfmpegStatus,
   type MediaInfo,
+  type PreviewSource,
+  type ProxyEvent,
   type Settings,
   type ThumbnailEvent,
   VIDEO_EXTENSIONS,
   assetUrl,
+  cancelPreview,
   cancelThumbnails,
   expandPaths,
   getAppInfo,
@@ -89,7 +111,9 @@ import {
   getSettings,
   hasBackend,
   onFilesDropped,
+  onProxy,
   onThumbnails,
+  openPreview,
   pickFiles,
   pickFolders,
   probeFile,
@@ -673,6 +697,175 @@ describe("onThumbnails", () => {
       .mockResolvedValueOnce(vi.fn());
 
     await expect(onThumbnails(() => undefined)).rejects.toEqual({
+      kind: "internal",
+      message: "event.listen not allowed",
+      detail: null,
+    });
+  });
+});
+
+const PROXY_FILE =
+  "/Users/me/Library/Caches/io.github.juthoff.video-converter/proxies/0123456789abcdef.mp4";
+
+describe("openPreview", () => {
+  const sources: [string, PreviewSource][] = [
+    ["direct", { kind: "direct", path: "/Users/me/Movies/Holiday.mp4", reason: null }],
+    [
+      "a proxy in the cache",
+      { kind: "proxy", path: PROXY_FILE, reason: { kind: "audio", value: "ac3" } },
+    ],
+    [
+      "a proxy still to build",
+      { kind: "proxy", path: null, reason: { kind: "container", value: "matroska,webm" } },
+    ],
+  ];
+
+  it.each(sources)("sends the path to open_preview and resolves with %s", async (_name, source) => {
+    vi.mocked(invoke).mockResolvedValueOnce(source);
+
+    await expect(openPreview(FILM)).resolves.toEqual(source);
+    expect(vi.mocked(invoke).mock.lastCall).toEqual(["open_preview", { path: FILM }]);
+  });
+});
+
+describe("cancelPreview", () => {
+  it("sends the path to cancel_preview and resolves", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+
+    await expect(cancelPreview(FILM)).resolves.toBeFalsy();
+    expect(vi.mocked(invoke).mock.lastCall).toEqual(["cancel_preview", { path: FILM }]);
+  });
+});
+
+describe.each([
+  ["openPreview", () => openPreview("Movies/film.mkv")],
+  ["cancelPreview", () => cancelPreview("Movies/film.mkv")],
+])("%s failing", (_name, command) => {
+  it("rejects with the backend error as is", async () => {
+    const refused = {
+      kind: "invalid_argument",
+      message: '"Movies/film.mkv" cannot be used: a full path is needed.',
+      detail: null,
+    };
+    vi.mocked(invoke).mockRejectedValueOnce(refused);
+
+    await expect(command()).rejects.toEqual(refused);
+  });
+
+  it("rejects with the normalised error when Tauri fails", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce("command not found");
+
+    await expect(command()).rejects.toEqual({
+      kind: "internal",
+      message: "command not found",
+      detail: null,
+    });
+  });
+});
+
+describe("onProxy", () => {
+  type TauriHandler = (event: { event: string; id: number; payload: unknown }) => void;
+
+  const EVENTS = ["proxy://progress", "proxy://ready", "proxy://failed"];
+
+  beforeEach(() => {
+    vi.mocked(listen).mockReset();
+  });
+
+  /** Subscribes with every `listen` succeeding; returns the handles the test needs. */
+  async function subscribe() {
+    const handlers = new Map<string, TauriHandler>();
+    const unlistens = new Map<string, ReturnType<typeof vi.fn>>();
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      const unlisten = vi.fn();
+      handlers.set(String(event), handler as unknown as TauriHandler);
+      unlistens.set(String(event), unlisten);
+      return unlisten;
+    });
+    const received: ProxyEvent[] = [];
+    const stop = await onProxy((event) => received.push(event));
+    const emit = (event: string, payload: unknown) => {
+      const handler = handlers.get(event);
+      if (handler === undefined) throw new Error(`nothing listens to ${event}`);
+      handler({ event, id: 1, payload });
+    };
+    return { stop, received, emit, unlistens };
+  }
+
+  it("listens to proxy://progress, proxy://ready and proxy://failed", async () => {
+    await subscribe();
+
+    expect(vi.mocked(listen).mock.calls.map(([event]) => event).sort()).toEqual([...EVENTS].sort());
+  });
+
+  it("hands on progress with its fraction and ready with the proxy file's path", async () => {
+    const { received, emit } = await subscribe();
+
+    emit("proxy://progress", { path: FILM, fraction: 0.42 });
+    emit("proxy://progress", { path: "/videos/a.mkv", fraction: 0 });
+    emit("proxy://ready", { path: FILM, file: PROXY_FILE });
+
+    expect(received).toEqual([
+      { kind: "progress", path: FILM, fraction: 0.42 },
+      { kind: "progress", path: "/videos/a.mkv", fraction: 0 },
+      { kind: "ready", path: FILM, file: PROXY_FILE },
+    ]);
+  });
+
+  it("hands on failed with the error as a BackendError", async () => {
+    const { received, emit } = await subscribe();
+    const failure = {
+      kind: "ffmpeg_failed",
+      message: "FFmpeg could not finish the work.",
+      detail: "Conversion failed!",
+    };
+
+    emit("proxy://failed", { path: FILM, error: failure });
+    emit("proxy://failed", { path: "/videos/a.mkv", error: "worker gone" });
+
+    expect(received).toEqual([
+      { kind: "failed", path: FILM, error: failure },
+      {
+        kind: "failed",
+        path: "/videos/a.mkv",
+        error: { kind: "internal", message: "worker gone", detail: null },
+      },
+    ]);
+  });
+
+  it("resolves with one function that ends all three subscriptions", async () => {
+    const { stop, unlistens } = await subscribe();
+    for (const event of EVENTS) expect(unlistens.get(event)).not.toHaveBeenCalled();
+
+    stop();
+
+    for (const event of EVENTS) expect(unlistens.get(event)).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["the second", 1],
+    ["the third", 2],
+  ])("ends the earlier subscriptions and rejects with a BackendError when %s fails", async (_name, failing) => {
+    const earlier = Array.from({ length: failing }, () => vi.fn());
+    for (const unlisten of earlier) vi.mocked(listen).mockResolvedValueOnce(unlisten);
+    vi.mocked(listen)
+      .mockRejectedValueOnce("event.listen not allowed")
+      .mockResolvedValue(vi.fn());
+
+    await expect(onProxy(() => undefined)).rejects.toEqual({
+      kind: "internal",
+      message: "event.listen not allowed",
+      detail: null,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    for (const unlisten of earlier) expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects with a BackendError when the first subscription fails", async () => {
+    vi.mocked(listen).mockRejectedValueOnce("event.listen not allowed").mockResolvedValue(vi.fn());
+
+    await expect(onProxy(() => undefined)).rejects.toEqual({
       kind: "internal",
       message: "event.listen not allowed",
       detail: null,

@@ -7,6 +7,8 @@ The Tauri shell: it creates the window and connects the UI to the Rust crates.
 - `src/import.rs`: turns dropped or picked files and folders into the list of files to read.
 - `src/keyed_worker.rs`: one background thread that works through a queue, each piece
   cancellable by its key. Preview work runs on it.
+- `src/preview.rs`: what the player is given for a file (the file or its proxy), where proxies
+  are cached and what the UI is told while one is made.
 - `src/thumbnails.rs`: where a file's thumbnails are cached and what the UI is told about them.
 - `src/toolchain.rs`: remembers the FFmpeg that was found, so that it is searched for once.
 - `src/logging.rs`: the app log in the OS log directory.

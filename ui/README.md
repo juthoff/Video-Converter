@@ -11,6 +11,7 @@ The React 19 + TypeScript interface, built with Vite. Design: [`docs/design/ui.m
 - `src/FfmpegNotice.tsx`: the notice shown while the app has no usable FFmpeg.
 - `src/library/`: the imported files and the reading of them. See its
   [README](src/library/README.md).
+- `src/player/`: the preview of one file. See its [README](src/player/README.md).
 - `src/format.ts`: how values of the media model are worded: durations, codec names, channels.
 - `src/views/`: one module per view (Library, Editor, Export, Queue), and `views.ts` with their
   order and titles.

@@ -11,7 +11,7 @@ take data and return data, which keeps every rule testable in microseconds.
 | `error` | `ErrorKind`, the list of error kinds every layer shares, and `CoreError` |
 | `media` | the media model: `MediaInfo` with its streams, tags and chapters, as ffprobe reports them |
 | `media_player` | the Media Player compatibility profile (`docs/media-player-compatibility.md`) |
-| `preview` | which frames stand for a file (poster, thumbnail strip) and the name of its cache folder |
+| `preview` | which frames stand for a file (poster, thumbnail strip), the name of its cache folder, and whether the webview plays it directly or needs a proxy |
 | `settings` | the user's `Settings`: reading them from JSON leniently, migrating older files, checking new values |
 
 Planned modules, by milestone: `verdict` and `plan` (M3), `project` and `edit` (M4),

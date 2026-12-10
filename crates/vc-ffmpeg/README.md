@@ -11,6 +11,8 @@ do run FFmpeg generate their own clips of a few seconds.
 | `error` | `FfmpegError`, the error type of this crate |
 | `job` | running FFmpeg for work that takes a while: cancellable, and at low priority when asked |
 | `job_log` | the file that keeps one job's FFmpeg stderr |
+| `progress` | reading what FFmpeg prints with `-progress`: how far a job is |
+| `proxy` | the preview proxy: a small H.264/AAC MP4 of a file the webview cannot play itself |
 | `thumbnail` | a file's poster frame and thumbnail strip, made with keyframe seeks into a cache folder |
 | `encoders` | parsing of `-encoders` output and the encoders the app requires |
 | `locate` | finding `ffmpeg` and `ffprobe` (bundled, settings, `PATH`) and checking them |

@@ -14,6 +14,14 @@ function viewFromHash(hash: string): ViewId {
   return VIEWS.find((view) => view.id === id)?.id ?? DEFAULT_VIEW;
 }
 
+/**
+ * Switches to `view` from anywhere, for a view that sends the user on to another one (the
+ * Library opens a file in the Editor). `useRoute` follows through the `hashchange` event.
+ */
+export function showView(view: ViewId): void {
+  window.location.hash = `#/${view}`;
+}
+
 /** The current view and a function that switches to another one. */
 export function useRoute(): [ViewId, (view: ViewId) => void] {
   const [view, setView] = useState<ViewId>(() => viewFromHash(window.location.hash));
@@ -30,7 +38,7 @@ export function useRoute(): [ViewId, (view: ViewId) => void] {
     // The state is set here and not left to the `hashchange` event, which arrives a task
     // later: the view switches in the same turn as the click.
     setView(next);
-    window.location.hash = `#/${next}`;
+    showView(next);
   }, []);
 
   return [view, navigate];

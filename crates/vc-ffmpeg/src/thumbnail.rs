@@ -44,7 +44,7 @@ fn is_strip_name(name: &str) -> bool {
 }
 
 /// `path` as FFmpeg is given it. See the invariant in [`crate::probe::probe_args`].
-fn file_argument(path: &Path) -> Result<String, FfmpegError> {
+pub(crate) fn file_argument(path: &Path) -> Result<String, FfmpegError> {
     path.to_str()
         .filter(|_| path.is_absolute())
         .map(|text| format!("file:{text}"))

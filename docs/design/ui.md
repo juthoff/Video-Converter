@@ -104,8 +104,9 @@ badge in one sentence. Double-clicking opens the file in the Editor. **Convert a
 file that needs work with the default profile, for the common case of "just make these play".
 
 The inspector sits beside the list, or below it in a narrow window. A row is selected with a
-click, or with the keyboard: Tab reaches the list, Enter or Space selects the row, and Up, Down,
-Home and End move the selection.
+click, or with the keyboard: Tab reaches the list, Space selects the row, and Up, Down, Home and
+End move the selection. Enter opens the row's file in the Editor, as a double-click does; a file
+that is still being read or could not be read is only selected.
 The inspector shows the file, each stream, the tags and the chapters. A technical value is
 shown as the file has it, with what it means in plain words next to it, for example
 `ac3 (Dolby Digital)` or `5.1(side) (Surround 5.1)`. For a file that could not be read it shows
@@ -143,6 +144,12 @@ Where one file is trimmed, cut and given chapters.
   spaced ones. Chapters move with cuts, and a chapter inside a removed section is dropped.
 - **Keyboard.** Space plays and pauses, **J K L** shuttle, arrow keys step one frame, with Shift
   one second. Undo and redo cover every edit.
+
+What exists so far is the player: play and pause, one frame back and forward, a position
+slider and the timecode `HH:MM:SS.mmm` of the frame on screen. Space, the arrow keys and Shift
+with the arrow keys work when the player has focus; **J K L** come with the timeline. A file the
+webview cannot play gets a smaller copy first: the Editor says why in one sentence ("This
+file's audio (AC-3) cannot be played here directly."), shows the progress and offers Cancel.
 
 Editing never writes to disk. The source file is not changed.
 
