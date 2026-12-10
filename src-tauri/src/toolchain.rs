@@ -192,6 +192,7 @@ mod tests {
                 path: base.join("ffprobe"),
                 version: "9.1".to_owned(),
             },
+            tone_mapping: false,
         }
     }
 

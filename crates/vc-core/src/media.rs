@@ -175,6 +175,22 @@ pub struct VideoProps {
     pub cover_art: bool,
 }
 
+impl VideoProps {
+    /// HDR video: brighter than a normal picture can be, and flat and grey if shown as one.
+    pub fn is_hdr(&self) -> bool {
+        matches!(
+            self.color_transfer.as_deref(),
+            Some("smpte2084" | "arib-std-b67")
+        )
+    }
+
+    /// Whether the colours are those of BT.2020, as in HDR and some UHD video: more than a normal
+    /// picture has, and pale if shown as one.
+    pub fn has_wide_gamut(&self) -> bool {
+        self.color_primaries.as_deref() == Some("bt2020")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioProps {

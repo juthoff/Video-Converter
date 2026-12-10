@@ -27,6 +27,10 @@
 //!    next to another sound that starts earlier still, and a Matroska file. Sound and picture
 //!    stay together: the time of the first frame, times of all frames against the source's minus
 //!    its first, the time at which a tone sets in against its time in the source.
+//! 8. HDR video (PQ and HLG) and BT.2020 video gets a proxy that says it is BT.709, plays
+//!    directly, and shows a grey that is neither black nor white and a red that is red; also
+//!    through tone mapping, where this FFmpeg can do that (issue #100): color tags, `playback()`,
+//!    mean brightness and colours.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,7 +44,7 @@ use vc_core::preview::{playback, proxy_height, Playback};
 use vc_ffmpeg::error::FfmpegError;
 use vc_ffmpeg::job::CancelToken;
 use vc_ffmpeg::probe::{probe, PROBE_TIMEOUT};
-use vc_ffmpeg::proxy::build;
+use vc_ffmpeg::proxy::{build, Ffmpeg};
 use vc_ffmpeg::run::SystemRunner;
 use vc_testkit::Clip;
 
@@ -60,10 +64,26 @@ fn probed(path: &Path) -> MediaInfo {
 
 /// Builds the proxy of `source` into `out`, with a token nobody cancels.
 fn make(source: &Path, out: &Path) -> (Result<Option<PathBuf>, FfmpegError>, Vec<f64>) {
+    make_with(ffmpeg(false), source, out)
+}
+
+/// The real FFmpeg, said to be able to do tone mapping or not.
+fn ffmpeg(tone_mapping: bool) -> Ffmpeg<'static> {
+    Ffmpeg {
+        path: Path::new(FFMPEG),
+        tone_mapping,
+    }
+}
+
+fn make_with(
+    ffmpeg: Ffmpeg,
+    source: &Path,
+    out: &Path,
+) -> (Result<Option<PathBuf>, FfmpegError>, Vec<f64>) {
     let media = probed(source);
     let mut fractions = Vec::new();
     let result = build(
-        Path::new(FFMPEG),
+        ffmpeg,
         source,
         &media,
         out,
@@ -298,8 +318,15 @@ fn a_token_cancelled_once_ffmpeg_writes_gives_no_proxy_and_leaves_no_file() {
     let (sender, receiver) = mpsc::channel();
     let (from, to, token) = (source.clone(), out.clone(), cancel.clone());
     thread::spawn(move || {
-        let ffmpeg = Path::new(FFMPEG);
-        let result = build(ffmpeg, &from, &media, &to, STAMP, &token, &mut |_| {});
+        let result = build(
+            ffmpeg(false),
+            &from,
+            &media,
+            &to,
+            STAMP,
+            &token,
+            &mut |_| {},
+        );
         let _ = sender.send(result);
     });
     let part = folder.join("0123456789abcdef.mp4.part");
@@ -424,6 +451,109 @@ fn assert_counted_from_zero(out: &Path, source: &Path) {
             "frame {index}: {proxy} s in the proxy, {} s from the source's first",
             source - first
         );
+    }
+}
+
+/// Whether the FFmpeg on PATH has the filters that tone mapping takes.
+fn can_map_tones() -> bool {
+    let output = Command::new(FFMPEG)
+        .args(["-hide_banner", "-filters"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+    let filters = String::from_utf8_lossy(&output.stdout);
+    [" zscale ", " tonemap "]
+        .into_iter()
+        .all(|name| filters.contains(name))
+}
+
+/// Writes a few frames of `color` as 10-bit BT.2020 video with the transfer `transfer`, without
+/// loss, as a Matroska file to `path`.
+fn write_wide_color(path: &Path, color: &str, transfer: &str) {
+    let source = format!("color=c={color}:duration=0.4:size=320x180:rate=25");
+    let filters = format!(
+        "scale=out_color_matrix=bt2020:out_range=tv,format=yuv420p10le,\
+         setparams=color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc:range=tv"
+    );
+    #[rustfmt::skip] // one option and its value per line
+    let args = [
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", "lavfi", "-i", &source,
+        "-vf", &filters,
+        "-c:v", "ffv1",
+        "-f", "matroska",
+    ];
+    let output = Command::new(FFMPEG)
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+    assert!(
+        output.status.success(),
+        "ffmpeg could not write {path:?}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The mean red, green and blue of the first frame of `path`, as a player shows it.
+fn mean_color(path: &Path) -> [u8; 3] {
+    let output = Command::new(FFMPEG)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", "scale=1:1", "-pix_fmt", "rgb24"])
+        .args(["-f", "rawvideo", "pipe:1"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+    output.stdout[..]
+        .try_into()
+        .unwrap_or_else(|_| panic!("{path:?}: {}", String::from_utf8_lossy(&output.stderr)))
+}
+
+#[test]
+fn hdr_and_wide_gamut_video_gets_a_proxy_in_normal_colors() {
+    let ways = if can_map_tones() {
+        &[false, true][..]
+    } else {
+        eprintln!("this ffmpeg cannot map tones: only tried without");
+        &[false][..]
+    };
+    for &tone_mapping in ways {
+        for transfer in ["smpte2084", "arib-std-b67", "bt2020-10"] {
+            for color in ["0x808080", "0xB04040"] {
+                let what = format!("{color} as {transfer}, tone mapping: {tone_mapping}");
+                let dir = tempfile::tempdir().unwrap();
+                let source = dir.path().join("wide.mkv");
+                write_wide_color(&source, color, transfer);
+                let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+                let read = probed(&source);
+                let video = read.main_video().and_then(|stream| stream.video.as_ref());
+                assert!(
+                    video.is_some_and(|video| video.has_wide_gamut()),
+                    "premise: {what}: {video:?}"
+                );
+
+                let (result, _) = make_with(ffmpeg(tone_mapping), &source, &out);
+
+                result.unwrap_or_else(|error| panic!("{what}: {error}: {:?}", error.detail()));
+                let tags = "stream=color_space,color_transfer,color_primaries";
+                let said = ffprobe_video(&out, &["-show_entries", tags]);
+                assert_eq!(said.trim(), "bt709,bt709,bt709", "{what}");
+                assert_eq!(playback(&probed(&out)), Playback::Direct, "{what}");
+                let [red, green, blue] = mean_color(&out);
+                let shown = format!("{what}: {red}, {green}, {blue}");
+                if color == "0x808080" {
+                    assert!((50..=220).contains(&green), "{shown}");
+                    assert!(red.abs_diff(green) < 12, "{shown}");
+                    assert!(blue.abs_diff(green) < 12, "{shown}");
+                } else {
+                    assert!(red > green.saturating_add(40), "{shown}");
+                    assert!(red > blue.saturating_add(40), "{shown}");
+                }
+                eprintln!("{shown}");
+            }
+        }
     }
 }
 

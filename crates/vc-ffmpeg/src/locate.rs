@@ -97,6 +97,23 @@ pub struct Toolchain {
     pub source: Source,
     pub ffmpeg: Tool,
     pub ffprobe: Tool,
+    /// Whether this FFmpeg can turn HDR video into normal video ([`TONE_MAPPING_FILTERS`]).
+    pub tone_mapping: bool,
+}
+
+/// The filters that turning HDR video into normal video takes. Not every FFmpeg has `zscale`:
+/// Homebrew's does not.
+const TONE_MAPPING_FILTERS: [&str; 2] = ["zscale", "tonemap"];
+
+/// Whether `ffmpeg -filters` printed all of [`TONE_MAPPING_FILTERS`]: one row per filter, which
+/// starts with some flags and the name.
+fn lists_tone_mapping(filters: &str) -> bool {
+    let listed = |wanted: &str| {
+        filters
+            .lines()
+            .any(|row| row.split_whitespace().nth(1) == Some(wanted))
+    };
+    TONE_MAPPING_FILTERS.into_iter().all(listed)
 }
 
 /// The path of `tool` in `dir`, if there is such a file.
@@ -222,10 +239,15 @@ pub fn locate(search: &SearchEnv, runner: &dyn Runner) -> Result<Toolchain, Ffmp
         });
     }
 
+    // Only the look of some previews depends on it, so an FFmpeg that does not say is no error.
+    let filters = ask(runner, &ffmpeg.path, &["-hide_banner", "-filters"]);
+    let tone_mapping = filters.is_ok_and(|filters| lists_tone_mapping(&filters));
+
     Ok(Toolchain {
         source,
         ffmpeg,
         ffprobe,
+        tone_mapping,
     })
 }
 
@@ -268,6 +290,9 @@ mod tests {
     //!     answers are kept whole: `reason`.
     //! 23. NotFound lists each folder once, the bundled one first, even when it is also on PATH:
     //!     `searched`.
+    //! 24. An FFmpeg with both filters that tone mapping takes can do it, one without either, or
+    //!     that only speaks of them elsewhere, cannot: `tone_mapping`.
+    //! 25. An FFmpeg that does not say which filters it has is used all the same: `tone_mapping`.
 
     use super::*;
     use crate::error::FfmpegError;
@@ -335,10 +360,12 @@ mod tests {
         encoders: Vec<&'static str>,
         /// Answers `-encoders` with this instead of listing `encoders`.
         encoders_reply: Option<Reply>,
+        /// What it answers `-filters`: at first a list without any.
+        filters_reply: Reply,
     }
 
-    /// Answers `-version` and `-hide_banner -encoders` for the programs registered with it, and
-    /// records every program it is asked to run. Any other program cannot be started.
+    /// Answers `-version`, `-hide_banner -encoders` and `-hide_banner -filters` for the programs
+    /// registered with it, and records every program it is asked to run. Any other program cannot be started.
     struct FakeRunner {
         programs: HashMap<PathBuf, FakeProgram>,
         calls: Mutex<Vec<PathBuf>>,
@@ -359,6 +386,7 @@ mod tests {
                 reply,
                 encoders,
                 encoders_reply: None,
+                filters_reply: Reply::Prints("Filters:\n"),
             };
             self.programs.insert(path, program);
             self
@@ -381,6 +409,13 @@ mod tests {
         fn encoders_reply(mut self, path: &Path, reply: Reply) -> Self {
             let program = self.programs.get_mut(path).expect("registered program");
             program.encoders_reply = Some(reply);
+            self
+        }
+
+        /// Makes an already registered program answer `-filters` with `reply`.
+        fn filters_reply(mut self, path: &Path, reply: Reply) -> Self {
+            let program = self.programs.get_mut(path).expect("registered program");
+            program.filters_reply = reply;
             self
         }
 
@@ -447,6 +482,7 @@ mod tests {
                     Some(reply) => answer(&tool, reply),
                     None => Ok(encoders_listed(&fake.encoders)),
                 },
+                ["-hide_banner", "-filters"] => answer(&tool, fake.filters_reply),
                 other => panic!("{program:?} run with unexpected arguments {other:?}"),
             }
         }
@@ -566,6 +602,7 @@ mod tests {
                     path: ffprobe_in(&only_ffprobe),
                     version: "7.1".to_owned(),
                 },
+                tone_mapping: false,
             }
         );
     }
@@ -876,8 +913,35 @@ mod tests {
                     path: ffprobe_in(&path),
                     version: "9.1".to_owned(),
                 },
+                tone_mapping: false,
             }
         );
+    }
+
+    #[test]
+    fn tone_mapping_takes_both_filters() {
+        let path = dir_with(&["ffmpeg", "ffprobe"]);
+        let env = search(None, None, &[&path]);
+        let without =
+            Reply::Prints("Filters:\n T.. tonemap V->V Like zscale.\n .S zscaler V->V X\n");
+        for (reply, expected) in [
+            (
+                Reply::Prints("Filters:\n .S tonemap    V->V   X\r\n TSC zscale     V->V   X\r\n"),
+                true,
+            ),
+            (without, false),
+            (Reply::Prints("Filters:\n .S zscale     V->V   X\n"), false),
+            (Reply::Fails, false),
+            (Reply::CannotStart, false),
+        ] {
+            let runner = FakeRunner::new()
+                .tools(&path, Reply::Version("9.1"))
+                .filters_reply(&ffmpeg_in(&path), reply);
+
+            let toolchain = locate(&env, &runner).unwrap();
+
+            assert_eq!(toolchain.tone_mapping, expected, "{reply:?}");
+        }
     }
 
     #[test]

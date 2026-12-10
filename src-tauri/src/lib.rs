@@ -468,7 +468,7 @@ fn build_proxy(
     let stamp = thumbnails::stamp_of(source)?;
     let toolchain = toolchain(app)?;
     Ok(vc_ffmpeg::proxy::build(
-        &toolchain.ffmpeg.path,
+        (&toolchain).into(),
         source,
         media,
         &out,
@@ -875,6 +875,7 @@ mod tests {
                 path: PathBuf::from("/usr/bin/ffprobe"),
                 version: "9.1".to_string(),
             },
+            tone_mapping: false,
         };
 
         let status = FfmpegStatus::from(toolchain);
@@ -985,6 +986,7 @@ mod tests {
                 path: dir.join("ffprobe"),
                 version: "9.1".to_string(),
             },
+            tone_mapping: false,
         }
     }
 

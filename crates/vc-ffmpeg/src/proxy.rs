@@ -6,14 +6,35 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use vc_core::media::MediaInfo;
+use vc_core::media::{MediaInfo, VideoProps};
 use vc_core::preview::{proxy_height, proxy_max_bytes, proxy_max_duration};
 
 use crate::cache;
 use crate::error::FfmpegError;
 use crate::job::{self, CancelToken, JobEnd, Priority};
+use crate::locate::Toolchain;
 use crate::progress;
 use crate::thumbnail::file_argument;
+
+/// The filters that turn HDR or wide-gamut video into normal video (BT.709), if it needs any:
+/// the 8 bits of a proxy hold neither, and not every webview shows them right.
+fn to_normal_colors(video: Option<&VideoProps>, tone_mapping: bool) -> Option<String> {
+    let video = video?;
+    match video.color_transfer.as_deref() {
+        // `tonemap` works on light and not on its encoded form, hence a step before it and one
+        // after. `zscale` is told what it gets, since it fails for a file that says only a part.
+        Some(transfer) if video.is_hdr() && tone_mapping => Some(format!(
+            "zscale=tin={transfer}:pin=bt2020:min=bt2020nc:t=linear:npl=100,format=gbrpf32le,\
+             zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+        )),
+        // The colours are right, but HDR stays flat: that takes `zscale`, which not every FFmpeg
+        // has.
+        _ if video.is_hdr() || video.has_wide_gamut() => Some(
+            "colorspace=all=bt709:ispace=bt2020ncl:iprimaries=bt2020:itrc=bt2020-10".to_owned(),
+        ),
+        _ => None,
+    }
+}
 
 /// How long after FFmpeg's zero the main video starts, in seconds, if it does. The player counts
 /// from the first picture, so the proxy has to as well.
@@ -35,10 +56,13 @@ fn video_lead(media: &MediaInfo) -> Option<f64> {
 ///
 /// Only the main video and the main audio are taken; subtitles, further tracks, cover art,
 /// tags and chapters stay behind, since the proxy is for looking, not for keeping.
+///
+/// `tone_mapping` says whether this FFmpeg can turn HDR video into normal video.
 pub fn proxy_args(
     source: &Path,
     media: &MediaInfo,
     out: &Path,
+    tone_mapping: bool,
 ) -> Result<Vec<String>, FfmpegError> {
     let source = file_argument(source)?;
     let out = file_argument(out)?;
@@ -69,6 +93,8 @@ pub fn proxy_args(
                 .map(|lead| format!("setpts=PTS-round({lead}/TB)"))
                 .into_iter()
                 .chain([scale])
+                // After the scaling: fewer pixels to convert.
+                .chain(to_normal_colors(video.video.as_ref(), tone_mapping))
                 .collect();
             add(&["-c:v", "libx264", "-preset", "veryfast", "-crf", "28"]);
             add(&["-vf", &filters.join(","), "-pix_fmt", "yuv420p"]);
@@ -103,6 +129,23 @@ pub fn proxy_args(
     Ok(args)
 }
 
+/// The FFmpeg that makes a proxy.
+#[derive(Debug, Clone, Copy)]
+pub struct Ffmpeg<'a> {
+    pub path: &'a Path,
+    /// See [`crate::locate::Toolchain::tone_mapping`].
+    pub tone_mapping: bool,
+}
+
+impl<'a> From<&'a Toolchain> for Ffmpeg<'a> {
+    fn from(toolchain: &'a Toolchain) -> Self {
+        Self {
+            path: &toolchain.ffmpeg.path,
+            tone_mapping: toolchain.tone_mapping,
+        }
+    }
+}
+
 /// The file that says which source the proxy `out` was made from. It is put there last, so it
 /// also says that the proxy is whole.
 fn mark_file(out: &Path) -> PathBuf {
@@ -126,7 +169,7 @@ pub fn is_cached(out: &Path, stamp: &str) -> bool {
 /// A file that turns out to hold far more than it says is a [`FfmpegError::JobFailed`]. The
 /// build ends itself then, through `cancel`.
 pub fn build(
-    ffmpeg: &Path,
+    ffmpeg: Ffmpeg,
     source: &Path,
     media: &MediaInfo,
     out: &Path,
@@ -141,7 +184,7 @@ pub fn build(
     // INVARIANT: one build per `out` at a time, since two would write the same part file. The
     // shell's proxy worker runs one piece after the other, which is what keeps this true.
     let part = out.with_added_extension("part");
-    let args = proxy_args(source, media, &part)?;
+    let args = proxy_args(source, media, &part, ffmpeg.tone_mapping)?;
     if let Some(folder) = out.parent() {
         // Its own: this folder, and the app's cache folder it lies in.
         cache::create_folder(folder, 2)
@@ -171,7 +214,7 @@ pub fn build(
             on_progress(fraction);
         }
     };
-    let end = job::run_with_output(ffmpeg, &args, Priority::Low, cancel, &mut on_line);
+    let end = job::run_with_output(ffmpeg.path, &args, Priority::Low, cancel, &mut on_line);
     let written = fs::metadata(&part).map_or(0, |file| file.len());
     let failed = |reason: &str| {
         Err(FfmpegError::JobFailed {
@@ -224,6 +267,10 @@ mod tests {
     //!     zero that is depends on the container: the values after `-vf` and `-af`.
     //! 26. A video that starts first, or of which that is not known, is not moved: the value
     //!     after `-vf`, no `-af`.
+    //! 27. PQ and HLG video is tone-mapped by an FFmpeg that can, and else gets normal colours
+    //!     only: the value after `-vf`.
+    //! 28. BT.2020 video that is not HDR gets normal colours; any other video is left as it is,
+    //!     whatever the FFmpeg can do: the value after `-vf`.
     //!
     //! `build` (fake ffmpeg)
     //! 9. FFmpeg is run once with `proxy_args` for `<out>.part`, into a folder that is created;
@@ -376,10 +423,16 @@ mod tests {
     }
 
     fn args_for(media: &MediaInfo) -> Vec<String> {
+        args_with(media, false)
+    }
+
+    /// The arguments for an FFmpeg that can do tone mapping, or one that cannot.
+    fn args_with(media: &MediaInfo, tone_mapping: bool) -> Vec<String> {
         proxy_args(
             &absolute("/videos/film.mkv"),
             media,
             &absolute("/cache/proxies/0123456789abcdef.mp4.part"),
+            tone_mapping,
         )
         .unwrap_or_else(|error| panic!("{error}"))
     }
@@ -408,7 +461,7 @@ mod tests {
         let source = absolute("/videos/film.mkv");
         let out = absolute("/cache/proxies/0123456789abcdef.mp4.part");
 
-        let args = proxy_args(&source, &film_1080p(), &out).unwrap();
+        let args = proxy_args(&source, &film_1080p(), &out, false).unwrap();
 
         let input = file_arg(&source);
         let output = file_arg(&out);
@@ -469,7 +522,7 @@ mod tests {
         let out = absolute("/cache/proxies/0123456789abcdef.mp4.part");
         let media = info(vec![video(0, 1080)]);
 
-        let args = proxy_args(&source, &media, &out).unwrap();
+        let args = proxy_args(&source, &media, &out, false).unwrap();
 
         let input = file_arg(&source);
         let output = file_arg(&out);
@@ -510,7 +563,7 @@ mod tests {
         // Cover art is no video: the song has none to convert.
         let media = info(vec![audio(0, "ac3"), cover(1)]);
 
-        let args = proxy_args(&source, &media, &out).unwrap();
+        let args = proxy_args(&source, &media, &out, false).unwrap();
 
         let input = file_arg(&source);
         let output = file_arg(&out);
@@ -617,12 +670,62 @@ mod tests {
         }
     }
 
+    /// A film whose video says this about its colours: transfer and primaries.
+    fn colored(transfer: Option<&str>, primaries: Option<&str>) -> MediaInfo {
+        let mut film = film_1080p();
+        let video = film.streams[0].video.as_mut().unwrap();
+        video.color_transfer = transfer.map(str::to_owned);
+        video.color_primaries = primaries.map(str::to_owned);
+        film
+    }
+
+    const PALE_BUT_RIGHT: &str =
+        "scale=-2:540,colorspace=all=bt709:ispace=bt2020ncl:iprimaries=bt2020:itrc=bt2020-10";
+
+    #[test]
+    fn hdr_is_tone_mapped_by_an_ffmpeg_that_can() {
+        for transfer in ["smpte2084", "arib-std-b67"] {
+            for primaries in [Some("bt2020"), None] {
+                let film = colored(Some(transfer), primaries);
+
+                assert_eq!(
+                    value_after(&args_with(&film, true), "-vf"),
+                    format!(
+                        "scale=-2:540,zscale=tin={transfer}:pin=bt2020:min=bt2020nc:t=linear:\
+                         npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,\
+                         zscale=t=bt709:m=bt709:r=tv"
+                    )
+                );
+                assert_eq!(value_after(&args_with(&film, false), "-vf"), PALE_BUT_RIGHT);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_gamut_becomes_normal_and_normal_stays_as_it_is() {
+        for tone_mapping in [true, false] {
+            for transfer in [Some("bt2020-10"), Some("bt709"), None] {
+                let film = colored(transfer, Some("bt2020"));
+                let args = args_with(&film, tone_mapping);
+                assert_eq!(value_after(&args, "-vf"), PALE_BUT_RIGHT, "{transfer:?}");
+            }
+            for film in [
+                colored(None, None),
+                colored(Some("bt709"), Some("bt709")),
+                colored(Some("smpte170m"), Some("smpte170m")),
+            ] {
+                let args = args_with(&film, tone_mapping);
+                assert_eq!(value_after(&args, "-vf"), "scale=-2:540", "{film:?}");
+            }
+        }
+    }
+
     #[test]
     fn names_that_look_like_options_are_still_files() {
         let source = absolute("/videos/-version.mkv");
         let out = absolute("/cache/-y.mp4.part");
 
-        let args = proxy_args(&source, &film_1080p(), &out).unwrap();
+        let args = proxy_args(&source, &film_1080p(), &out, false).unwrap();
 
         assert_eq!(value_after(&args, "-i"), file_arg(&source));
         assert_eq!(args.last(), Some(&file_arg(&out)));
@@ -635,9 +738,9 @@ mod tests {
             let relative = Path::new(name);
 
             let as_source =
-                proxy_args(relative, &film_1080p(), &good).expect_err("relative source");
+                proxy_args(relative, &film_1080p(), &good, false).expect_err("relative source");
             let as_output =
-                proxy_args(&good, &film_1080p(), relative).expect_err("relative output");
+                proxy_args(&good, &film_1080p(), relative, false).expect_err("relative output");
 
             for error in [as_source, as_output] {
                 assert!(
@@ -656,8 +759,8 @@ mod tests {
         let bad = Path::new(OsStr::from_bytes(b"/videos/\xFFfilm.mkv"));
         let good = Path::new("/cache/proxies/0123456789abcdef.mp4.part");
 
-        let as_source = proxy_args(bad, &film_1080p(), good).expect_err("non-UTF-8 source");
-        let as_output = proxy_args(good, &film_1080p(), bad).expect_err("non-UTF-8 output");
+        let as_source = proxy_args(bad, &film_1080p(), good, false).expect_err("non-UTF-8 source");
+        let as_output = proxy_args(good, &film_1080p(), bad, false).expect_err("non-UTF-8 output");
 
         for error in [as_source, as_output] {
             assert!(
@@ -805,6 +908,13 @@ echo '--end--' >> "$log"
             }
         }
 
+        fn ffmpeg(program: &Path) -> Ffmpeg<'_> {
+            Ffmpeg {
+                path: program,
+                tone_mapping: false,
+            }
+        }
+
         /// The arguments of every run the fake logged, in order.
         fn runs(fake: &Fake) -> Vec<Vec<String>> {
             let Ok(text) = fs::read_to_string(&fake.log) else {
@@ -828,7 +938,7 @@ echo '--end--' >> "$log"
         fn built(fake: &Fake, media: &MediaInfo) -> (Built, Vec<f64>) {
             let mut fractions = Vec::new();
             let result = build(
-                &fake.program,
+                ffmpeg(&fake.program),
                 &fake.source,
                 media,
                 &fake.out,
@@ -856,7 +966,7 @@ echo '--end--' >> "$log"
 
             let found = result.unwrap_or_else(|error| panic!("{error}: {:?}", error.detail()));
             assert_eq!(found, Some(fake.out.clone()));
-            let expected = proxy_args(&fake.source, &media, &fake.part()).unwrap();
+            let expected = proxy_args(&fake.source, &media, &fake.part(), false).unwrap();
             assert_eq!(runs(&fake), vec![expected]);
             assert_eq!(fs::read(&fake.out).unwrap(), FAKE_MP4);
             assert_eq!(fake.files(), FINISHED);
@@ -927,7 +1037,8 @@ echo '--end--' >> "$log"
             );
             thread::spawn(move || {
                 let media = film_1080p();
-                let result = build(&program, &source, &media, &out, STAMP, &token, &mut |_| {});
+                let ffmpeg = ffmpeg(&program);
+                let result = build(ffmpeg, &source, &media, &out, STAMP, &token, &mut |_| {});
                 let _ = sender.send(result);
             });
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -956,7 +1067,7 @@ echo '--end--' >> "$log"
             cancel.cancel();
 
             let result = build(
-                &fake.program,
+                ffmpeg(&fake.program),
                 &fake.source,
                 &film_1080p(),
                 &fake.out,

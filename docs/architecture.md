@@ -313,6 +313,10 @@ The Editor plays the file that was opened from the Library. Why it works this wa
   proxy's files is replaced, and a `proxies/` folder that is a link is refused. FFmpeg opens the
   part file itself, so a program that swaps that file for a link in the moment between is not
   covered either.
+- A proxy has normal colours (BT.709). HDR video (PQ or HLG) is tone-mapped if FFmpeg has the
+  filters `zscale` and `tonemap`, which is looked up with its version; Homebrew's has no `zscale`.
+  Without them, HDR gets the right colours but stays flat and dim, and BT.2020 video that is not
+  HDR needs no more than that.
 - A file may hold far more than it says. A proxy may take 4 MiB for every second of the file's
   length, at least 64 MiB and at most 4 GiB (`vc_core::preview::proxy_max_bytes`), and may be a
   tenth and five seconds longer than the file says (`proxy_max_duration`). One that goes past
