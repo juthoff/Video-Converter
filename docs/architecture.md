@@ -270,20 +270,23 @@ Nothing removes old thumbnails yet, and the `cacheLimitMb` setting is not enforc
 ## Cover files
 
 A cover can be inside the file, as a stream the probe marks as cover art, or beside it as a
-file of its own. For the second kind the UI asks `find_cover(path)` once for every file that
-was read.
+file of its own. For the second kind the UI asks `find_cover(path)` when a file was read, once
+for all files of a folder.
 
 - A cover file is named `cover` with the ending `jpg`, `jpeg`, `png` or `webp`, in the usual
   spellings (`cover.jpg`, `Cover.jpg`, `COVER.JPG`, …; `vc_core::media::cover_file_names`).
   With several, JPEG wins over PNG and PNG over WebP. It counts for every file in its folder.
-- The names are tried one by one. The folder is not listed: it may hold thousands of files,
-  and the question comes once per file.
-- The picture is only read, and shown as it is: the shell adds that one file to the asset
-  protocol's scope. The Library row shows it in place of the frame from the video, the
-  inspector under "File". A file named like a cover that is no picture fails to load, and the
-  row shows the frame again.
-- Not done yet: a large cover is loaded at full size for a small row and looked up once per
-  file (#107).
+- The names are tried one by one. The folder is not listed: it may hold thousands of files.
+- The inspector shows the picture as it is, under "File": the shell adds that one file to the
+  asset protocol's scope.
+- The Library row shows a small copy in place of the frame from the video, since a cover may
+  have megabytes. `small_cover(path)` makes it on the thumbnail worker, in the folder that the
+  cover's own key names (`<cache>/thumbs/<key>/cover.jpg`), at most 128 pixels wide and high.
+  Until it is made, and where the file named like a cover is no picture, the row shows the
+  frame.
+- Any file may be named like a cover. FFmpeg gets only one that starts like a JPEG, PNG or WebP
+  picture, is told which of them it is, and may open files only: a playlist by that name cannot
+  make it load something else.
 
 ## Preview
 

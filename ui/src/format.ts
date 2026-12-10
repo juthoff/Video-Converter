@@ -70,6 +70,11 @@ export function fileName(path: string): string {
   return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
 }
 
+/** The folder a path lies in, as the path spells it. */
+export function folderOf(path: string): string {
+  return path.slice(0, path.length - fileName(path).length);
+}
+
 /** The stream a player picks among `streams`: the one marked default, else the first. */
 function mainOf(streams: MediaStream[]): MediaStream | undefined {
   return streams.find((stream) => stream.dispositions.includes("default")) ?? streams[0];

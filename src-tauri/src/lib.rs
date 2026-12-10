@@ -5,6 +5,7 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -293,14 +294,36 @@ fn warn_kind(what: &'static str) -> impl Fn(&CommandError) {
     move |error| tracing::warn!(kind = error.kind.as_str(), "{what}")
 }
 
-/// The worker that makes thumbnails, one file at a time. Its payload is the file's duration.
-struct ThumbnailWorker(KeyedWorker<Option<f64>>);
+/// The worker that makes thumbnails and the small copies of covers, one file at a time.
+struct ThumbnailWorker(KeyedWorker<SmallPicture>);
+
+/// What the thumbnail worker is asked for.
+enum SmallPicture {
+    /// The thumbnails of the file that is the piece's key.
+    Thumbnails { duration: Option<f64> },
+    /// The small copy of `cover`. The path of the copy goes to `reply`, or nothing when there
+    /// is none.
+    Cover {
+        cover: PathBuf,
+        reply: tauri::async_runtime::Sender<Option<PathBuf>>,
+    },
+}
 
 /// Starts the thumbnail worker. It answers through events, since the work outlives the
 /// command that asked for it.
 fn start_thumbnail_worker(app: &tauri::App) {
     let handle = app.handle().clone();
-    let worker = KeyedWorker::start("thumbnails", move |path, duration, cancel| {
+    let worker = KeyedWorker::start("thumbnails", move |path, wanted, cancel| {
+        let duration = match wanted {
+            SmallPicture::Thumbnails { duration } => duration,
+            SmallPicture::Cover { cover, reply } => {
+                let made = make_small_cover(&handle, &cover, cancel)
+                    .inspect_err(warn_kind("A small cover could not be made"));
+                // Room for the one answer, so it fails only when nobody waits for it any more.
+                let _ = reply.try_send(made.unwrap_or_default());
+                return;
+            }
+        };
         let made = make_thumbnails(&handle, Path::new(path), duration, cancel);
         let sent = match made {
             // Cancelled: the UI no longer has the file and wants no answer.
@@ -350,6 +373,23 @@ fn make_thumbnails(
         duration,
         cancel,
     )
+}
+
+/// Makes or finds the small copy of `cover` in the app's cache directory, beside the
+/// thumbnails: in a folder of its own, named as those are.
+fn make_small_cover(
+    app: &tauri::AppHandle,
+    cover: &Path,
+    cancel: &CancelToken,
+) -> Result<Option<PathBuf>, CommandError> {
+    let toolchain = toolchain(app)?;
+    let dir = thumbnails::thumbs_dir(&cache_dir(app)?, cover)?;
+    Ok(vc_ffmpeg::cover::small_cover(
+        &toolchain.ffmpeg.path,
+        cover,
+        &dir,
+        cancel,
+    )?)
 }
 
 /// The app's cache directory, where thumbnails and proxies live.
@@ -497,6 +537,32 @@ async fn find_cover(app: tauri::AppHandle, path: String) -> Result<Option<String
     .await?
 }
 
+/// Makes a small copy of the cover picture beside the file at `path`, for the Library's rows,
+/// and returns its path: nothing when there is no cover, or it is no picture FFmpeg can read.
+///
+/// The answer comes when the thumbnail worker gets to it, which may take a while.
+#[tauri::command]
+async fn small_cover(app: tauri::AppHandle, path: String) -> Result<Option<String>, CommandError> {
+    /// Tells the pieces of the worker apart: each has an answer of its own to give.
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    app.state::<ChosenPaths>().check(&path)?;
+    let cover = blocking("The search for a cover", move || {
+        cover::find_cover(Path::new(&path))
+    });
+    let Some(cover) = cover.await? else {
+        return Ok(None);
+    };
+    let (reply, mut answer) = tauri::async_runtime::channel(1);
+    // No path, so it is no file's thumbnails.
+    let key = format!("cover {}", ASKED.fetch_add(1, Ordering::Relaxed));
+    app.state::<ThumbnailWorker>()
+        .0
+        .submit(key, SmallPicture::Cover { cover, reply });
+    // Nothing comes when the worker refuses the piece, or drops it as the app exits.
+    let copy = answer.recv().await.flatten();
+    Ok(copy.map(|copy| copy.to_string_lossy().into_owned()))
+}
+
 /// Says that the proxy of the file at `path` is no longer wanted. Work on it stops and
 /// nothing is left in the cache.
 #[tauri::command]
@@ -521,7 +587,7 @@ fn request_thumbnails(
     duration: Option<f64>,
 ) -> Result<(), CommandError> {
     chosen.check(&path)?;
-    worker.0.submit(path, duration);
+    worker.0.submit(path, SmallPicture::Thumbnails { duration });
     Ok(())
 }
 
@@ -713,7 +779,8 @@ pub fn run() {
             cancel_thumbnails,
             open_preview,
             cancel_preview,
-            find_cover
+            find_cover,
+            small_cover
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Video Converter")

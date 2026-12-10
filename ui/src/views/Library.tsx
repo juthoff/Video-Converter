@@ -93,9 +93,11 @@ const Row = memo(function Row({
   // A cover that could not be loaded is not tried again while the row is in the document. The
   // address is kept, not a flag, so that a different cover later still gets its try.
   const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
-  const cover = entry.cover?.url === brokenUrl ? null : entry.cover;
+  // Only the small copy: the cover itself may have megabytes, and every row would load it.
+  const smallUrl = entry.cover?.smallUrl ?? null;
+  const cover = smallUrl === brokenUrl ? null : smallUrl;
   // The cover beside the file wins over a frame taken from it: somebody chose it.
-  const picture = cover?.url ?? entry.thumbnails?.poster ?? null;
+  const picture = cover ?? entry.thumbnails?.poster ?? null;
   const text = contents(entry);
   return (
     <tr
@@ -122,9 +124,8 @@ const Row = memo(function Row({
             alt=""
             loading="lazy"
             decoding="async"
-            // Only the cover can be something else than a picture: any file may be named
-            // `cover.jpg`. The frames are made by the app.
-            onError={cover === null ? undefined : () => setBrokenUrl(cover.url)}
+            // The cache may have been emptied meanwhile. Then the frame is worth a try.
+            onError={cover === null ? undefined : () => setBrokenUrl(cover)}
           />
         )}
         {entry.name}

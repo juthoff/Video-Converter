@@ -107,10 +107,10 @@ pub fn frame_args(source: &Path, time: f64, height: u32) -> Result<Vec<String>, 
     Ok(args.map(str::to_owned).into())
 }
 
-/// What one attempt at a frame came to.
-enum Frame {
+/// What one attempt at a picture came to.
+pub(crate) enum Frame {
     Written,
-    /// FFmpeg found no picture there, for example because the time is past the real end.
+    /// FFmpeg found no picture, for example because the time is past the real end.
     Missing,
     Cancelled,
     /// FFmpeg was still at it after [`FRAME_TIME_LIMIT`] and was stopped.
@@ -124,7 +124,7 @@ enum Frame {
 const FRAME_TIME_LIMIT: Duration = Duration::from_secs(30);
 
 /// Whether `path` is there and is `kind` itself, not a link to one.
-fn is_real(path: &Path, kind: fn(&fs::Metadata) -> bool) -> bool {
+pub(crate) fn is_real(path: &Path, kind: fn(&fs::Metadata) -> bool) -> bool {
     fs::symlink_metadata(path).is_ok_and(|found| kind(&found))
 }
 
@@ -132,7 +132,7 @@ fn is_real(path: &Path, kind: fn(&fs::Metadata) -> bool) -> bool {
 ///
 /// Both are the app's own, so a link in the place of one was planted by somebody else, to make
 /// the app write where the link leads: an error.
-fn create_folder(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_folder(dir: &Path) -> io::Result<()> {
     let around = dir.parent().unwrap_or(dir);
     if let Some(cache) = around.parent() {
         fs::create_dir_all(cache)?;
@@ -186,10 +186,21 @@ fn write_frame(
     cancel: &CancelToken,
 ) -> Result<Frame, FfmpegError> {
     let args = frame_args(source, time, height)?;
+    make_picture(ffmpeg, &args, dir, name, cancel)
+}
+
+/// Makes one picture, which FFmpeg prints when given `args`, and stores it as `dir/name`.
+pub(crate) fn make_picture(
+    ffmpeg: &Path,
+    args: &[String],
+    dir: &Path,
+    name: &str,
+    cancel: &CancelToken,
+) -> Result<Frame, FfmpegError> {
     let mut picture = Vec::new();
     let end = job::run_within(
         ffmpeg,
-        &args,
+        args,
         Priority::Low,
         cancel,
         FRAME_TIME_LIMIT,

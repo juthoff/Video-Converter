@@ -361,7 +361,8 @@ const MINIMAL: MediaInfo = {
 };
 
 const MOVIE = "/Users/me/Movies/Big Buck Bunny (2008).mp4";
-const CLIP = "/Users/me/Movies/Clip.mkv";
+// In a folder of its own: the files of one folder share its cover.
+const CLIP = "/Users/me/Clips/Clip.mkv";
 const NOTES = "/Users/me/Movies/notes.txt";
 
 const UNREADABLE = {

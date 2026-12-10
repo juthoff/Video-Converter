@@ -128,9 +128,10 @@
  *     still the file name, and the column headers are unchanged: `src`, `alt`, class,
  *     `loading`, `decoding`, document position, accessible name, column header texts.
  *
- * Cover (`find_cover` answers a picture beside the file; 33 and 34 are the rows without one)
+ * Cover (`find_cover` answers a picture beside the file, `small_cover` its small copy; 33 and 34
+ * are the rows without one)
  * 39. A read file with a cover shows it before the name before any thumbnails arrived, as the
- *     cell's only `<img class="library-poster" alt="">`, with the cover's asset URL, loaded
+ *     cell's only `<img class="library-poster" alt="">`, with the small copy's asset URL, loaded
  *     lazily and decoded off the main thread; the row header's accessible name is still the file
  *     name: `src`, `alt`, class, `loading`, `decoding`, number of `.library-poster`, document
  *     position, accessible name.
@@ -142,6 +143,8 @@
  * 43. A cover that cannot be loaded, with no thumbnails yet, gives way to the placeholder, and
  *     thumbnails arriving later show their poster, never the cover again: tag name and
  *     `aria-hidden` of the only `.library-poster`, then its `src`.
+ * 65. Until the small copy is made the row shows what it would without a cover (issue #107), not
+ *     the cover at its full size: tag name, then `src` of the only `.library-poster`.
  * The row remembers which cover URL failed, so that a different cover would get its try; that is
  * not reachable from here: the provider finds a file's cover once per listing, and a file removed
  * and added again is a new row (rows are keyed by path, and `add` waits for `expand_paths`).
@@ -196,6 +199,8 @@ const backend = vi.hoisted(() => ({
     Promise.reject(new Error(`unexpected probe of ${path}`)),
   /** The cover found beside the file at `path`: none. */
   findCover: (() => Promise.resolve(null)) as (path: string) => Promise<unknown>,
+  /** The small copy of that cover. */
+  smallCover: () => Promise.resolve("/cache/thumbs/fedcba9876543210/cover.jpg") as Promise<unknown>,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -205,6 +210,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "expand_paths") return backend.expandPaths(args.paths as string[]);
     if (command === "probe_file") return backend.probeFile(args.path as string);
     if (command === "find_cover") return backend.findCover(args.path as string);
+    if (command === "small_cover") return backend.smallCover();
     // Thumbnails are asked for and cancelled without an answer; they arrive as events.
     if (command === "request_thumbnails" || command === "cancel_thumbnails") return null;
     throw new Error(`unexpected command ${command}`);
@@ -1287,7 +1293,8 @@ describe("Library poster", () => {
     const FILM_COVER = "/Users/me/Movies/cover.jpg";
     const SONG = "/Users/me/Music/Song.m4a";
     const SONG_COVER = "/Users/me/Music/cover.png";
-    const asset = (path: string) => `asset://localhost/${encodeURIComponent(path)}`;
+    const SMALL_COVER = "/cache/thumbs/fedcba9876543210/cover.jpg";
+    const asset =(path: string) => `asset://localhost/${encodeURIComponent(path)}`;
     const THUMBNAIL_POSTER = asset(`${THUMBS}/poster.jpg`);
 
     /** The cell's one picture or placeholder. */
@@ -1302,8 +1309,35 @@ describe("Library poster", () => {
       backend.findCover = (asked) => Promise.resolve(asked === path ? cover : null);
       renderLibrary();
       await addFiles([path]);
-      await waitFor(() => expect(posterOf(path)).toHaveAttribute("src", asset(cover)));
+      await waitFor(() => expect(posterOf(path)).toHaveAttribute("src", asset(SMALL_COVER)));
     }
+
+    it("loads the small copy and never the cover itself, with the thumbnail poster until then", async () => {
+      let resolve!: (path: string) => void;
+      const made = new Promise<string>((settle) => (resolve = settle));
+      const smallCover = backend.smallCover;
+      backend.smallCover = () => made;
+      backend.findCover = () => Promise.resolve(FILM_COVER);
+      try {
+        renderLibrary();
+        await addFiles([FILM]);
+        await act(async () => {
+          await new Promise((settle) => setTimeout(settle, 0));
+        });
+
+        expect(posterOf(FILM).tagName).not.toBe("IMG");
+
+        thumbnailsReady(FILM);
+
+        await waitFor(() => expect(posterOf(FILM)).toHaveAttribute("src", THUMBNAIL_POSTER));
+
+        resolve(SMALL_COVER);
+
+        await waitFor(() => expect(posterOf(FILM)).toHaveAttribute("src", asset(SMALL_COVER)));
+      } finally {
+        backend.smallCover = smallCover;
+      }
+    });
 
     it("shows the cover before the name before any thumbnails arrived, the name unchanged", async () => {
       await addWithCover(FILM, FILM_COVER);
@@ -1329,7 +1363,7 @@ describe("Library poster", () => {
 
       await addWithCover(SONG, SONG_COVER);
 
-      expect(posterOf(SONG)).toHaveAttribute("src", asset(SONG_COVER));
+      expect(posterOf(SONG)).toHaveAttribute("src", asset(SMALL_COVER));
     });
 
     it("keeps the cover when the thumbnails arrive", async () => {
@@ -1340,7 +1374,7 @@ describe("Library poster", () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
 
-      expect(posterOf(FILM)).toHaveAttribute("src", asset(FILM_COVER));
+      expect(posterOf(FILM)).toHaveAttribute("src", asset(SMALL_COVER));
     });
 
     it("shows the thumbnail poster instead when the cover cannot be loaded", async () => {

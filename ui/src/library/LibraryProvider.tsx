@@ -24,11 +24,12 @@ import {
   onThumbnails,
   probeFile,
   requestThumbnails,
+  smallCover,
   type Thumbnails,
   toBackendError,
 } from "../backend";
 import { useReportError } from "../errors";
-import { fileName, mainVideo } from "../format";
+import { fileName, folderOf, mainVideo } from "../format";
 
 /**
  * How many files are read at the same time. Each one is an ffprobe process: four keep a fast
@@ -52,10 +53,17 @@ export interface LibraryEntry {
   thumbnails: Thumbnails | null;
   /**
    * The cover picture that lies beside the file (`cover.jpg`), if there is one: a URL an
-   * `<img>` can load, and the picture's file name. A cover inside the file is a stream of
-   * `media` instead.
+   * `<img>` can load, the picture's file name, and the URL of a small copy once that is made.
+   * A cover inside the file is a stream of `media` instead.
    */
-  cover: { url: string; name: string } | null;
+  cover: { url: string; name: string; smallUrl?: string } | null;
+}
+
+/** The paths of a folder's cover and of its small copy, once they are known. */
+interface FolderCover {
+  full: Promise<string | null>;
+  /** Never rejects. */
+  small: Promise<string | null>;
 }
 
 export interface Library {
@@ -114,6 +122,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   // there is still something to cancel for.
   const awaited = useRef(new Set<string>());
 
+  // The covers asked for, by folder: all files of one share the answers. Forgotten when a file
+  // is removed, so that one added again sees what lies there by then.
+  const covers = useRef(new Map<string, FolderCover>());
+
   // What became known of entries since the last animation frame, and the frame that will show it.
   const changes = useRef(new Map<string, Partial<LibraryEntry>>());
   const frame = useRef<number | null>(null);
@@ -148,17 +160,41 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  /** The cover of the folder `path` lies in, asked for now if it was not before. */
+  const coverBeside = useCallback((path: string): FolderCover => {
+    const folder = folderOf(path);
+    const known = covers.current.get(folder);
+    if (known !== undefined) return known;
+    const full = findCover(path);
+    const asked: FolderCover = {
+      full,
+      // Without a small copy the row shows what it shows for a file without a cover. A failed
+      // lookup of the cover itself is reported where `full` is awaited.
+      small: full.then((found) => (found === null ? null : smallCover(path))).catch(() => null),
+    };
+    covers.current.set(folder, asked);
+    full.catch(() => {
+      if (covers.current.get(folder) === asked) covers.current.delete(folder);
+    });
+    return asked;
+  }, []);
+
   const finish = useCallback(
     (path: string, ticket: number, result: Pick<LibraryEntry, "status" | "media" | "error">) => {
       if (listed.current.get(path) !== ticket) return;
       change(path, result);
       if (result.media === null) return;
       // Every file that was read may have a cover beside it, music included.
-      findCover(path).then((found) => {
+      const { full, small } = coverBeside(path);
+      full.then(async (found) => {
         // As for the probe: an answer for a file removed meanwhile, or for an earlier listing
         // of it, has nowhere to go.
         if (found === null || listed.current.get(path) !== ticket) return;
-        change(path, { cover: { url: assetUrl(found), name: fileName(found) } });
+        const cover = { url: assetUrl(found), name: fileName(found) };
+        change(path, { cover });
+        const copy = await small;
+        if (copy === null || listed.current.get(path) !== ticket) return;
+        change(path, { cover: { ...cover, smallUrl: assetUrl(copy) } });
       }, (error: unknown) => {
         // A file removed meanwhile is no reason for a message.
         if (listed.current.get(path) === ticket) reportError(error);
@@ -171,7 +207,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         reportError(error);
       });
     },
-    [change, reportError],
+    [change, coverBeside, reportError],
   );
 
   useEffect(() => {
@@ -280,6 +316,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const remove = useCallback((path: string) => {
     listed.current.delete(path);
+    covers.current.delete(folderOf(path));
     // Added again before the frame, the path would get the old answer.
     changes.current.delete(path);
     // Also from the queue: added again before its turn, the path would be read twice.
@@ -304,6 +341,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const clear = useCallback(() => {
     listed.current.clear();
+    covers.current.clear();
     changes.current.clear();
     waiting.current = [];
     for (const path of [...awaited.current]) cancelAwaited(path);

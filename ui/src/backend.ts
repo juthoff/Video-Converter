@@ -347,6 +347,15 @@ export function findCover(path: string): Promise<string | null> {
   return call<string | null>("find_cover", { path });
 }
 
+/**
+ * Makes a small copy of the cover picture beside the file at `path`, for a row of the Library.
+ * Resolves with the copy's path, for `assetUrl`, or `null` when there is no cover or it is no
+ * picture. The answer waits for its turn among the thumbnails, which may take a while.
+ */
+export function smallCover(path: string): Promise<string | null> {
+  return call<string | null>("small_cover", { path });
+}
+
 /** The answer to `requestThumbnails`, for the file at `path`. */
 export type ThumbnailEvent =
   | { type: "ready"; path: string; thumbnails: Thumbnails }

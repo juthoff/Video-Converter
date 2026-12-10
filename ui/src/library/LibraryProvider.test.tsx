@@ -122,6 +122,16 @@
  * 52. A rejected lookup for a file removed meanwhile, and the old lookup's rejection for a file
  *     removed and added again, raise no error banner; the new listing's rejection still does:
  *     role `alert` after each rejection, and its text at the end.
+ * 53. `find_cover` and `small_cover` are asked once for all files of a folder, also of a later
+ *     import, and every file gets what was found; a folder below and a Windows path have their
+ *     own: arguments of the calls, every entry's `cover`.
+ * 54. A folder one of whose files was removed, or that was cleared, is asked about again:
+ *     arguments of the `find_cover` calls.
+ * 55. So is one whose lookup was rejected: arguments of the `find_cover` calls, the later
+ *     entry's `cover`.
+ * 56. An entry has its cover before the small copy is made; one whose copy is not made or is
+ *     rejected keeps the cover without one, and no error banner shows: every entry's `cover`,
+ *     role `alert`.
  * Without a backend nothing is invoked because nothing can be added: pinned by
  * `Library.test.tsx` (6) and `App.test.tsx` (7).
  */
@@ -181,6 +191,8 @@ const backend = vi.hoisted(() => {
     cancelThumbnails: accept as (args: Record<string, unknown>) => Promise<unknown>,
     /** No cover beside the file. */
     findCover: accept as (path: string) => Promise<unknown>,
+    /** No small copy of the cover. */
+    smallCover: accept as (path: string) => Promise<unknown>,
   };
 });
 
@@ -192,6 +204,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "request_thumbnails") return backend.requestThumbnails(args);
     if (command === "cancel_thumbnails") return backend.cancelThumbnails(args);
     if (command === "find_cover") return backend.findCover(args.path as string);
+    if (command === "small_cover") return backend.smallCover(args.path as string);
     throw new Error(`unexpected command ${command}`);
   }),
   // What Tauri does on macOS and Linux.
@@ -409,6 +422,7 @@ beforeEach(() => {
   backend.requestThumbnails = () => Promise.resolve(null);
   backend.cancelThumbnails = () => Promise.resolve(null);
   backend.findCover = () => Promise.resolve(null);
+  backend.smallCover = () => Promise.resolve(null);
   vi.mocked(invoke).mockClear();
   subscribed = new Map();
   vi.mocked(listen).mockReset();
@@ -1270,9 +1284,10 @@ describe("LibraryProvider cover", () => {
   const HOLIDAY = "/holiday/Holiday.mov";
   const HOLIDAY_COVER = "/holiday/cover.webp";
   const SONG = "/music/song.m4a";
-  const ALBUM = "/music/album.m4a";
+  const ALBUM = "/albums/album.m4a";
   const NOTES = "/videos/notes.txt";
   const THUMBS = "/cache/thumbs/0123456789abcdef";
+  const SMALL_COVER = "/cache/thumbs/fedcba9876543210/cover.jpg";
 
   function entry(path: string) {
     const found = library().entries.find((candidate) => candidate.path === path);
@@ -1369,6 +1384,86 @@ describe("LibraryProvider cover", () => {
 
     expect(entry(FILM).cover).toEqual({ url: asset(FILM_COVER), name: "cover.jpg" });
     expect(entry(HOLIDAY).cover).toBeNull();
+  });
+
+  it("asks once for all files of a folder, and every one gets the cover and its small copy", async () => {
+    const files = ["/videos/a.mkv", "/videos/b.mkv", "/videos/c.mkv"];
+    const below = "/videos/extras/d.mkv";
+    const windows = ["C:\\Videos\\e.mkv", "C:\\Videos\\f.mkv"];
+    const cover = { url: asset(FILM_COVER), name: "cover.jpg", smallUrl: asset(SMALL_COVER) };
+    backend.probeFile = () => Promise.resolve(film(60));
+    backend.findCover = (path) => Promise.resolve(path === files[0] ? FILM_COVER : null);
+    backend.smallCover = () => Promise.resolve(SMALL_COVER);
+    renderLibrary();
+
+    await add([...files, below, ...windows]);
+
+    expect(askedPaths()).toEqual([files[0], below, windows[0]]);
+    expect(calls("small_cover")).toEqual([["small_cover", { path: files[0] }]]);
+    expect(files.map((path) => entry(path).cover)).toEqual([cover, cover, cover]);
+
+    const later = "/videos/z.mkv";
+    await add([later]);
+
+    expect(askedPaths()).toHaveLength(3);
+    expect(entry(later).cover).toEqual(cover);
+  });
+
+  it("asks again for a folder whose file was removed, and for every folder after a clear", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    renderLibrary();
+    await add([FILM, HOLIDAY]);
+
+    act(() => library().remove(FILM));
+    await add([FILM]);
+
+    expect(askedPaths()).toEqual([FILM, HOLIDAY, FILM]);
+
+    act(() => library().clear());
+    await add([FILM, HOLIDAY]);
+
+    expect(askedPaths()).toEqual([FILM, HOLIDAY, FILM, FILM, HOLIDAY]);
+  });
+
+  it("asks again for a folder whose lookup was rejected", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    backend.findCover = () => Promise.reject({ kind: "io", message: "No.", detail: null });
+    renderLibrary();
+    await add([FILM]);
+    backend.findCover = () => Promise.resolve(FILM_COVER);
+
+    await add(["/videos/later.mkv"]);
+
+    expect(askedPaths()).toEqual([FILM, "/videos/later.mkv"]);
+    expect(entry("/videos/later.mkv").cover?.name).toBe("cover.jpg");
+  });
+
+  it("has the cover before its small copy, and keeps it when there is none", async () => {
+    const copies = { film: pending(), holiday: pending(), song: pending() };
+    const of: Record<string, Pending> = {
+      [FILM]: copies.film,
+      [HOLIDAY]: copies.holiday,
+      [SONG]: copies.song,
+    };
+    const cover = { url: asset(FILM_COVER), name: "cover.jpg" };
+    backend.probeFile = () => Promise.resolve(film(60));
+    backend.findCover = () => Promise.resolve(FILM_COVER);
+    backend.smallCover = (path) => of[path]!.promise;
+    renderLibrary();
+
+    await add([FILM, HOLIDAY, SONG]);
+
+    expect(entry(FILM).cover).toEqual(cover);
+
+    copies.film.resolve(SMALL_COVER);
+    copies.holiday.resolve(null);
+    copies.song.reject({ kind: "ffmpeg_failed", message: "No picture.", detail: null });
+    await settle();
+
+    expect(entry(FILM).cover).toEqual({ ...cover, smallUrl: asset(SMALL_COVER) });
+    expect(entry(HOLIDAY).cover).toEqual(cover);
+    expect(entry(SONG).cover).toEqual(cover);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("changes nothing for the cover of a file removed while it was looked for", async () => {

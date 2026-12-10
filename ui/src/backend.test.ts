@@ -92,8 +92,8 @@
  *
  * Cover
  * 46. `findCover` sends the path to `find_cover` and resolves with the cover's path as the
- *     backend sent it (not an asset URL), or with null when there is none: arguments passed to
- *     `invoke`, resolved value.
+ *     backend sent it (not an asset URL), or with null when there is none, and `smallCover` does
+ *     the same with `small_cover`: arguments passed to `invoke`, resolved value.
  * 47. A rejected `find_cover` rejects with the normalised error, a backend error as is:
  *     rejection value.
  *
@@ -132,6 +132,7 @@ import {
   pickFolders,
   probeFile,
   requestThumbnails,
+  smallCover,
   toBackendError,
   updateSettings,
 } from "./backend";
@@ -866,6 +867,18 @@ describe("onProxy", () => {
       detail: null,
     });
   });
+});
+
+describe("smallCover", () => {
+  it.each([["/cache/thumbs/0123456789abcdef/cover.jpg"], [null]])(
+    "sends the path to small_cover and resolves with %s",
+    async (answer) => {
+      vi.mocked(invoke).mockResolvedValueOnce(answer);
+
+      await expect(smallCover(FILM)).resolves.toBe(answer);
+      expect(vi.mocked(invoke).mock.lastCall).toEqual(["small_cover", { path: FILM }]);
+    },
+  );
 });
 
 describe("findCover", () => {
