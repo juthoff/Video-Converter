@@ -365,7 +365,8 @@ mod tests {
     }
 
     /// Answers `-version`, `-hide_banner -encoders` and `-hide_banner -filters` for the programs
-    /// registered with it, and records every program it is asked to run. Any other program cannot be started.
+    /// registered with it, and records every program it is asked to run. Any other program cannot
+    /// be started.
     struct FakeRunner {
         programs: HashMap<PathBuf, FakeProgram>,
         calls: Mutex<Vec<PathBuf>>,

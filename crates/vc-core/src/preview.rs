@@ -306,13 +306,9 @@ mod tests {
     fn a_proxy_may_be_a_tenth_and_5_seconds_longer_than_the_file() {
         assert_time(proxy_max_duration(Some(2.0)), 7.2, "2 s");
         assert_time(proxy_max_duration(Some(7200.0)), 7925.0, "2 h");
-        let endless = [None, Some(0.0), Some(-1.0), Some(f64::NAN), Some(1e300)];
-        for endless in endless {
-            assert_time(
-                proxy_max_duration(endless),
-                86_400.0,
-                &format!("{endless:?}"),
-            );
+        for seconds in [None, Some(0.0), Some(-1.0), Some(f64::NAN), Some(1e300)] {
+            let longest = proxy_max_duration(seconds);
+            assert_time(longest, 86_400.0, &format!("{seconds:?}"));
         }
     }
 

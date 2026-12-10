@@ -39,7 +39,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -67,9 +67,41 @@ fn probed(path: &Path) -> MediaInfo {
         .unwrap_or_else(|error| panic!("{path:?}: {error} ({:?})", error.detail()))
 }
 
-/// Builds the proxy of `source` into `out`, with a token nobody cancels.
-fn make(source: &Path, out: &Path) -> (Result<Option<PathBuf>, FfmpegError>, Vec<f64>) {
-    make_with(ffmpeg(false), source, out)
+/// Runs `command` to its end, which has to be a good one, and returns what it printed.
+fn run(command: &mut Command) -> Output {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("{command:?} could not be started: {error}"));
+    assert!(
+        output.status.success(),
+        "{command:?} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+/// Has FFmpeg write a clip to `path`, as `args` say.
+fn write_clip(path: &Path, args: &[&str]) {
+    run(Command::new(FFMPEG)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+        .args(args)
+        .arg(path));
+}
+
+/// What `ffprobe` with `args` prints about the stream `stream` of `path`, as bare values.
+fn ffprobe(path: &Path, stream: &str, args: &[&str]) -> String {
+    let output = run(Command::new(FFPROBE)
+        .args(["-v", "error", "-select_streams", stream])
+        .args(args)
+        .args(["-of", "csv=p=0"])
+        .arg(path));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Where the proxy of a test goes in `dir`; its folder does not exist yet.
+fn out_in(dir: &Path) -> PathBuf {
+    dir.join("proxies").join("0123456789abcdef.mp4")
 }
 
 /// The real FFmpeg, said to be able to do tone mapping or not.
@@ -80,7 +112,8 @@ fn ffmpeg(tone_mapping: bool) -> Ffmpeg<'static> {
     }
 }
 
-fn make_with(
+/// Builds the proxy of `source` into `out`, with a token nobody cancels.
+fn make(
     ffmpeg: Ffmpeg,
     source: &Path,
     out: &Path,
@@ -100,7 +133,7 @@ fn make_with(
 }
 
 fn made(source: &Path, out: &Path) -> (PathBuf, Vec<f64>) {
-    let (result, fractions) = make(source, out);
+    let (result, fractions) = make(ffmpeg(false), source, out);
     let path = result
         .unwrap_or_else(|error| panic!("{error}: {:?}", error.detail()))
         .expect("not cancelled");
@@ -118,28 +151,8 @@ fn entries(dir: &Path) -> Vec<String> {
 
 /// How many packets the first video stream of `path` has, as `ffprobe` counts them.
 fn video_packets(path: &Path) -> u64 {
-    let output = Command::new(FFPROBE)
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-count_packets",
-            "-show_entries",
-            "stream=nb_read_packets",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffprobe could not be started: {error}"));
-    assert!(
-        output.status.success(),
-        "ffprobe could not read {path:?}:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let text = String::from_utf8_lossy(&output.stdout);
+    let args = ["-count_packets", "-show_entries", "stream=nb_read_packets"];
+    let text = ffprobe(path, "v:0", &args);
     text.trim()
         .parse()
         .unwrap_or_else(|_| panic!("{path:?}: packet count {text:?}"))
@@ -168,7 +181,7 @@ fn streams(info: &MediaInfo) -> Vec<(StreamKind, Option<&str>, Option<&str>, Opt
 fn the_proxy_of_an_mkv_with_ac3_is_an_h264_aac_mp4_with_every_frame_that_plays_directly() {
     let source = vc_testkit::clip(Clip::MkvH264Ac3);
     let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+    let out = out_in(dir.path());
 
     let (path, _) = made(&source, &out);
 
@@ -220,7 +233,7 @@ fn the_proxy_of_an_mkv_with_ac3_is_an_h264_aac_mp4_with_every_frame_that_plays_d
 fn the_progress_lies_within_0_and_1_and_never_goes_back() {
     let source = vc_testkit::clip(Clip::MkvH264Ac3);
     let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+    let out = out_in(dir.path());
 
     let (_, fractions) = made(&source, &out);
 
@@ -241,7 +254,7 @@ fn the_progress_lies_within_0_and_1_and_never_goes_back() {
 fn a_quicktime_file_with_prores_and_pcm_gets_a_proxy_that_plays_directly() {
     let source = vc_testkit::clip(Clip::MovProresPcm);
     let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+    let out = out_in(dir.path());
     assert_ne!(
         playback(&probed(&source)),
         Playback::Direct,
@@ -271,7 +284,7 @@ fn the_source_file_is_left_as_it_was() {
     let source = vc_testkit::clip(Clip::MkvH264Ac3);
     let before = fs::metadata(&source).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+    let out = out_in(dir.path());
 
     made(&source, &out);
 
@@ -289,7 +302,6 @@ fn the_source_file_is_left_as_it_was() {
 fn write_long_film(path: &Path) {
     #[rustfmt::skip] // one option and its value per line
     let args = [
-        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-f", "lavfi", "-i", "testsrc2=duration=30:size=1280x720:rate=25",
         "-f", "lavfi", "-i", "sine=frequency=440:duration=30",
         "-c:v", "libx264",
@@ -298,17 +310,7 @@ fn write_long_film(path: &Path) {
         "-c:a", "ac3",
         "-f", "matroska",
     ];
-    let output = Command::new(FFMPEG)
-        .args(args)
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
-    assert!(
-        output.status.success(),
-        "ffmpeg could not write the film:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    write_clip(path, &args);
 }
 
 #[test]
@@ -351,28 +353,11 @@ fn a_token_cancelled_once_ffmpeg_writes_gives_no_proxy_and_leaves_no_file() {
     assert_eq!(entries(&folder), Vec::<String>::new());
 }
 
-/// Runs `ffprobe` on the first video stream of `path` with `args` and returns its output.
-fn ffprobe_video(path: &Path, args: &[&str]) -> String {
-    let output = Command::new(FFPROBE)
-        .args(["-v", "error", "-select_streams", "v:0"])
-        .args(args)
-        .args(["-of", "csv=p=0"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffprobe could not be started: {error}"));
-    assert!(
-        output.status.success(),
-        "ffprobe could not read {path:?}:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
 /// The times of the video frames of `path` in the order they are shown, in seconds, as the
 /// decoder hands them out.
 fn frame_times(path: &Path) -> Vec<f64> {
-    ffprobe_video(path, &["-show_entries", "frame=best_effort_timestamp_time"])
+    let args = ["-show_entries", "frame=best_effort_timestamp_time"];
+    ffprobe(path, "v:0", &args)
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
@@ -386,7 +371,7 @@ fn frame_times(path: &Path) -> Vec<f64> {
 
 /// How many B-frames the video of `path` has.
 fn b_frames(path: &Path) -> usize {
-    ffprobe_video(path, &["-show_entries", "frame=pict_type"])
+    ffprobe(path, "v:0", &["-show_entries", "frame=pict_type"])
         .lines()
         .filter(|line| line.trim().trim_end_matches(',') == "B")
         .count()
@@ -397,7 +382,6 @@ fn b_frames(path: &Path) -> usize {
 fn write_late_transport_stream(path: &Path) {
     #[rustfmt::skip] // one option and its value per line
     let args = [
-        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-f", "lavfi", "-i", "testsrc2=duration=2.4:size=320x180:rate=25",
         "-c:v", "libx264",
         "-preset", "veryfast",
@@ -406,17 +390,7 @@ fn write_late_transport_stream(path: &Path) {
         "-output_ts_offset", "10",
         "-f", "mpegts",
     ];
-    let output = Command::new(FFMPEG)
-        .args(args)
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
-    assert!(
-        output.status.success(),
-        "ffmpeg could not write the stream:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    write_clip(path, &args);
 }
 
 #[test]
@@ -430,7 +404,7 @@ fn a_source_that_starts_late_with_b_frames_gives_a_proxy_counted_from_zero() {
         .expect("premise: the source has frames");
     assert!(first >= 10.0, "premise: the source starts at {first} s");
     assert!(b_frames(&source) > 0, "premise: the source has B-frames");
-    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+    let out = out_in(dir.path());
 
     made(&source, &out);
 
@@ -461,11 +435,7 @@ fn assert_counted_from_zero(out: &Path, source: &Path) {
 
 /// Whether the FFmpeg on PATH has the filters that tone mapping takes.
 fn can_map_tones() -> bool {
-    let output = Command::new(FFMPEG)
-        .args(["-hide_banner", "-filters"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+    let output = run(Command::new(FFMPEG).args(["-hide_banner", "-filters"]));
     let filters = String::from_utf8_lossy(&output.stdout);
     [" zscale ", " tonemap "]
         .into_iter()
@@ -482,35 +452,21 @@ fn write_wide_color(path: &Path, color: &str, transfer: &str) {
     );
     #[rustfmt::skip] // one option and its value per line
     let args = [
-        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-f", "lavfi", "-i", &source,
         "-vf", &filters,
         "-c:v", "ffv1",
         "-f", "matroska",
     ];
-    let output = Command::new(FFMPEG)
-        .args(args)
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
-    assert!(
-        output.status.success(),
-        "ffmpeg could not write {path:?}:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    write_clip(path, &args);
 }
 
 /// The mean red, green and blue of the first frame of `path`, as a player shows it.
 fn mean_color(path: &Path) -> [u8; 3] {
-    let output = Command::new(FFMPEG)
+    let output = run(Command::new(FFMPEG)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-vf", "scale=1:1", "-pix_fmt", "rgb24"])
-        .args(["-f", "rawvideo", "pipe:1"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+        .args(["-f", "rawvideo", "pipe:1"]));
     output.stdout[..]
         .try_into()
         .unwrap_or_else(|_| panic!("{path:?}: {}", String::from_utf8_lossy(&output.stderr)))
@@ -521,7 +477,6 @@ fn mean_color(path: &Path) -> [u8; 3] {
 fn write_with_a_gap_in_the_sound(path: &Path) {
     #[rustfmt::skip] // one option and its value per line
     let args = [
-        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-f", "lavfi", "-i", "testsrc2=duration=6:size=320x180:rate=25",
         "-f", "lavfi", "-i", "aevalsrc='if(gte(t,4),0.5*sin(2*PI*440*t),0)':duration=6",
         "-af", "aselect='not(between(t,1,2))'",
@@ -531,29 +486,12 @@ fn write_with_a_gap_in_the_sound(path: &Path) {
         "-c:a", "ac3",
         "-f", "matroska",
     ];
-    let output = Command::new(FFMPEG)
-        .args(args)
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
-    assert!(
-        output.status.success(),
-        "ffmpeg could not write {path:?}:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    write_clip(path, &args);
 }
 
 /// The times of the audio packets of `path`, in seconds.
 fn sound_times(path: &Path) -> Vec<f64> {
-    let output = Command::new(FFPROBE)
-        .args(["-v", "error", "-select_streams", "a:0"])
-        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffprobe could not be started: {error}"));
-    String::from_utf8_lossy(&output.stdout)
+    ffprobe(path, "a:0", &["-show_entries", "packet=pts_time"])
         .lines()
         .filter_map(|line| line.trim().trim_end_matches(',').parse().ok())
         .collect()
@@ -574,7 +512,7 @@ fn a_gap_in_the_sound_is_filled_and_what_follows_stays_in_sync() {
     write_with_a_gap_in_the_sound(&source);
     let gap = longest_gap(&sound_times(&source));
     assert!(gap > 0.9, "premise: a gap, {gap} s");
-    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+    let out = out_in(dir.path());
 
     made(&source, &out);
 
@@ -590,7 +528,6 @@ fn a_file_longer_than_it_says_gets_no_proxy_also_when_its_sound_comes_late() {
     let source = dir.path().join("late.mkv");
     #[rustfmt::skip] // one option and its value per line
     let args = [
-        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-f", "lavfi", "-i", "testsrc2=duration=20:size=320x180:rate=25",
         "-itsoffset", "19",
         "-f", "lavfi", "-i", "sine=duration=1",
@@ -599,20 +536,10 @@ fn a_file_longer_than_it_says_gets_no_proxy_also_when_its_sound_comes_late() {
         "-c:a", "ac3",
         "-f", "matroska",
     ];
-    let output = Command::new(FFMPEG)
-        .args(args)
-        .arg(&source)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
-    assert!(
-        output.status.success(),
-        "ffmpeg could not write {source:?}:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    write_clip(&source, &args);
     let mut media = probed(&source);
     media.duration = Some(2.0);
-    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+    let out = out_in(dir.path());
 
     let result = build(
         ffmpeg(false),
@@ -647,7 +574,7 @@ fn hdr_and_wide_gamut_video_gets_a_proxy_in_normal_colors() {
                 let dir = tempfile::tempdir().unwrap();
                 let source = dir.path().join("wide.mkv");
                 write_wide_color(&source, color, transfer);
-                let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+                let out = out_in(dir.path());
                 let read = probed(&source);
                 let video = read.main_video().and_then(|stream| stream.video.as_ref());
                 assert!(
@@ -655,11 +582,11 @@ fn hdr_and_wide_gamut_video_gets_a_proxy_in_normal_colors() {
                     "premise: {what}: {video:?}"
                 );
 
-                let (result, _) = make_with(ffmpeg(tone_mapping), &source, &out);
+                let (result, _) = make(ffmpeg(tone_mapping), &source, &out);
 
                 result.unwrap_or_else(|error| panic!("{what}: {error}: {:?}", error.detail()));
                 let tags = "stream=color_space,color_transfer,color_primaries";
-                let said = ffprobe_video(&out, &["-show_entries", tags]);
+                let said = ffprobe(&out, "v:0", &["-show_entries", tags]);
                 assert_eq!(said.trim(), "bt709,bt709,bt709", "{what}");
                 assert_eq!(playback(&probed(&out)), Playback::Direct, "{what}");
                 let [red, green, blue] = mean_color(&out);
@@ -672,7 +599,6 @@ fn hdr_and_wide_gamut_video_gets_a_proxy_in_normal_colors() {
                     assert!(red > green.saturating_add(40), "{shown}");
                     assert!(red > blue.saturating_add(40), "{shown}");
                 }
-                eprintln!("{shown}");
             }
         }
     }
@@ -688,7 +614,6 @@ fn write_with_leading_sound(path: &Path, format: &str, lead: f64, earlier: bool)
     let tone = "aevalsrc='if(gte(t,1),0.5*sin(2*PI*440*t),0)':duration=3";
     #[rustfmt::skip] // one option and its value per line
     let mut args = vec![
-        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-itsoffset", &video_at,
         "-f", "lavfi", "-i", "testsrc2=duration=2.4:size=320x180:rate=25",
         "-itsoffset", &sound_at,
@@ -710,29 +635,16 @@ fn write_with_leading_sound(path: &Path, format: &str, lead: f64, earlier: bool)
         "-t", "4",
         "-f", format,
     ]);
-    let output = Command::new(FFMPEG)
-        .args(args)
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
-    assert!(
-        output.status.success(),
-        "ffmpeg could not write {path:?}:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    write_clip(path, &args);
 }
 
 /// When the sound of `path` is first more than silence, in seconds.
 fn sound_sets_in(path: &Path) -> f64 {
-    let output = Command::new(FFMPEG)
+    let output = run(Command::new(FFMPEG)
         .args(["-hide_banner", "-nostdin", "-nostats", "-i"])
         .arg(path)
         .args(["-map", "0:a:0", "-af", "silencedetect=noise=-30dB:d=0.1"])
-        .args(["-f", "null", "-"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+        .args(["-f", "null", "-"]));
     let said = String::from_utf8_lossy(&output.stderr);
     said.split("silence_end: ")
         .nth(1)
@@ -761,7 +673,7 @@ fn a_source_whose_sound_starts_before_the_video_gives_a_proxy_counted_from_zero(
             start(StreamKind::Audio) < start(StreamKind::Video),
             "premise: the sound of {name} starts first"
         );
-        let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+        let out = out_in(dir.path());
 
         made(&source, &out);
 

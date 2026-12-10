@@ -145,6 +145,12 @@ mod tests {
         ticket
     }
 
+    /// Lets one piece finish, after time for one that was cancelled to notice.
+    fn let_go(setup: &Setup) {
+        thread::sleep(Duration::from_millis(50));
+        setup.go.send(()).unwrap();
+    }
+
     #[test]
     fn the_only_ticket_cancels() {
         let setup = setup();
@@ -162,9 +168,7 @@ mod tests {
         setup.queue.request(FILM.to_owned(), ());
 
         setup.queue.cancel(FILM, left);
-        // Time for a piece that was cancelled to notice.
-        thread::sleep(Duration::from_millis(50));
-        setup.go.send(()).unwrap();
+        let_go(&setup);
 
         assert_eq!(next(&setup), Report::Finished(FILM.to_owned()));
     }
@@ -188,8 +192,7 @@ mod tests {
 
         setup.queue.cancel(FILM, other);
         setup.queue.cancel("/videos/unknown.mkv", ticket);
-        thread::sleep(Duration::from_millis(50));
-        setup.go.send(()).unwrap();
+        let_go(&setup);
 
         assert_eq!(next(&setup), Report::Finished(FILM.to_owned()));
         assert_eq!(next(&setup), Report::Started(HOLIDAY.to_owned()));
@@ -204,8 +207,7 @@ mod tests {
         let new = opened(&setup);
 
         setup.queue.cancel(FILM, old);
-        thread::sleep(Duration::from_millis(50));
-        setup.go.send(()).unwrap();
+        let_go(&setup);
 
         assert_ne!(new, old);
         assert_eq!(next(&setup), Report::Finished(FILM.to_owned()));

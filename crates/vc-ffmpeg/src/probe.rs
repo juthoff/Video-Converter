@@ -774,6 +774,10 @@ mod tests {
     //! 43. ffprobe that cannot be started is unusable, naming ffprobe: error variant, `path`.
     //! 44. ffprobe succeeding with output that is not media is unreadable media: error variant,
     //!     `path`.
+    //! 45. The start times of the file and of a stream are read, also before zero, and are absent
+    //!     when ffprobe says none: `start_time`.
+    //! 46. Transfer and primaries of a video are read by ffprobe's names: `color_transfer`,
+    //!     `color_primaries`.
 
     use super::*;
     use crate::error::FfmpegError;
