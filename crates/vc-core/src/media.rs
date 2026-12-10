@@ -28,6 +28,34 @@ pub fn has_video_extension(path: &Path) -> bool {
         })
 }
 
+/// The endings of a picture that can be a cover file, lower case and without the dot, in the
+/// order they are preferred when a folder has several.
+pub const COVER_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+
+/// The file names that make a picture beside a video its cover: `cover` with one of
+/// [`COVER_EXTENSIONS`], in the order they are looked for.
+///
+/// A fixed list of the usual spellings (`cover.jpg`, `Cover.jpg`, `COVER.JPG`, …) and not a
+/// search through the folder: a folder may hold ten thousand files, and the question is asked
+/// once for every video in it. On Windows and macOS the file system ignores the case anyway.
+pub fn cover_file_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for extension in COVER_EXTENSIONS {
+        let upper = extension.to_uppercase();
+        for stem in ["cover", "Cover", "COVER"] {
+            // The lower-case ending first, except for the all-capitals name.
+            let (first, second) = if stem == "COVER" {
+                (upper.as_str(), extension)
+            } else {
+                (extension, upper.as_str())
+            };
+            names.push(format!("{stem}.{first}"));
+            names.push(format!("{stem}.{second}"));
+        }
+    }
+    names
+}
+
 /// Everything the app knows about one media file. Mirrored in `ui/src/backend.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -673,6 +701,54 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), VIDEO_EXTENSIONS.len(), "listed twice");
+    }
+
+    #[test]
+    fn a_cover_file_is_named_cover_with_one_of_four_picture_endings() {
+        assert_eq!(COVER_EXTENSIONS, ["jpg", "jpeg", "png", "webp"]);
+        let names = cover_file_names();
+        // The spelling most libraries use comes first; every ending has its spellings.
+        assert_eq!(names[0], "cover.jpg");
+        for expected in [
+            "cover.jpg",
+            "Cover.jpg",
+            "COVER.JPG",
+            "cover.JPG",
+            "cover.jpeg",
+            "cover.png",
+            "Cover.PNG",
+            "cover.webp",
+            "COVER.WEBP",
+        ] {
+            assert!(names.iter().any(|name| name == expected), "{expected}");
+        }
+        assert_eq!(names.len(), 24, "three stems, two cases, four endings");
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "listed twice");
+    }
+
+    #[test]
+    fn cover_file_names_prefer_jpg_and_never_name_a_folder_or_another_file() {
+        let names = cover_file_names();
+        let at = |name: &str| names.iter().position(|listed| listed == name).unwrap();
+        assert!(at("cover.jpg") < at("cover.jpeg"));
+        assert!(at("COVER.JPG") < at("cover.png"));
+        assert!(at("cover.png") < at("cover.webp"));
+        for name in &names {
+            assert!(!name.contains(['/', '\\']), "{name:?} leaves the folder");
+            assert!(name.to_lowercase().starts_with("cover."), "{name:?}");
+        }
+        for other in [
+            "folder.jpg",
+            "poster.jpg",
+            "cover.gif",
+            "cover",
+            "cover.jpg.part",
+        ] {
+            assert!(!names.iter().any(|name| name == other), "{other}");
+        }
     }
 
     #[test]
