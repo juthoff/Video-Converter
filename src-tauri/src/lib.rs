@@ -208,13 +208,17 @@ async fn probe_file(app: tauri::AppHandle, path: String) -> Result<MediaInfo, Co
             &runner,
             Path::new(&path),
         )
-        .inspect_err(|error| {
-            // Not the path: it usually holds the account name, and logs get attached to bug
-            // reports. The detail is ffprobe's complaint, which names the file too.
-            tracing::warn!(kind = error.kind.as_str(), "A file could not be read");
-        })
+        .inspect_err(warn_kind("A file could not be read"))
     })
     .await?
+}
+
+/// Logs a failure as `what` with the kind of the error, and nothing else of it.
+///
+/// Not the path: it usually holds the account name, and logs get attached to bug reports. The
+/// message and the detail name the file too, so they stay out as well.
+fn warn_kind(what: &'static str) -> impl Fn(&CommandError) {
+    move |error| tracing::warn!(kind = error.kind.as_str(), "{what}")
 }
 
 /// The worker that makes thumbnails, one file at a time. Its payload is the file's duration.
@@ -401,6 +405,7 @@ async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSour
         Ok(found)
     })
     .await?
+    .inspect_err(warn_kind("A preview could not be opened"))
 }
 
 /// Looks for a cover picture beside the file at `path` (`cover.jpg` and the like) and returns
@@ -616,13 +621,23 @@ mod tests {
     //!    run: `kind`, `message`, programs run.
     //! 8. A file ffprobe cannot read comes back as `media_unreadable` with ffprobe's complaint as
     //!    detail: `kind`, `detail`.
+    //!
+    //! `warn_kind` (what `probe_file` and `open_preview` log when they fail; issue #102),
+    //! through the app's JSON log subscriber writing into memory
+    //! 9. A failure is logged as one WARN line with the error's kind by its wire name and the
+    //!    given message, for the kinds and messages of both commands: number of lines, `level`,
+    //!    `fields.kind`, `fields.message`.
+    //! 10. The log line carries no path: an error whose message and detail name
+    //!     `/Users/alice/Films/secret.mkv` logs a line that contains neither `alice` nor
+    //!     `secret.mkv`, nor the error's message or detail.
 
     use super::*;
     use crate::toolchain::ToolchainCache;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::fs;
     use std::io;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use tempfile::TempDir;
     use vc_core::error::ErrorKind;
     use vc_ffmpeg::locate::Source;
@@ -839,5 +854,88 @@ mod tests {
 
         assert_eq!(error.kind, ErrorKind::MediaUnreadable);
         assert_eq!(error.detail.as_deref(), Some("moov atom not found"));
+    }
+
+    // ----- warn_kind -----
+
+    /// What a subscriber wrote, shared with the test.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The lines that `log` writes through the app's log subscriber.
+    fn logged(log: impl FnOnce()) -> Vec<String> {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        tracing::subscriber::with_default(logging::subscriber(move || writer.clone()), log);
+        let bytes = captured.0.lock().unwrap().clone();
+        String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const SECRET_PATH: &str = "/Users/alice/Films/secret.mkv";
+
+    /// An error that names the user's file in its message and its detail, as ffprobe's do.
+    fn error_naming_the_file(kind: ErrorKind) -> CommandError {
+        CommandError::new(kind, format!("\"{SECRET_PATH}\" could not be read."))
+            .with_detail(format!("{SECRET_PATH}: moov atom not found"))
+    }
+
+    #[test]
+    fn a_failure_is_logged_as_one_warn_line_with_its_kind_and_the_given_message() {
+        let cases = [
+            (
+                ErrorKind::MediaUnreadable,
+                "media_unreadable",
+                "A preview could not be opened",
+            ),
+            (
+                ErrorKind::FfmpegNotFound,
+                "ffmpeg_not_found",
+                "A file could not be read",
+            ),
+        ];
+        for (kind, wire_name, message) in cases {
+            let error = error_naming_the_file(kind);
+
+            let lines = logged(|| warn_kind(message)(&error));
+
+            assert_eq!(lines.len(), 1, "{message}: {lines:?}");
+            let line: Value = serde_json::from_str(&lines[0]).unwrap();
+            assert_eq!(line["level"], json!("WARN"), "{line}");
+            assert_eq!(line["fields"]["kind"], json!(wire_name), "{line}");
+            assert_eq!(line["fields"]["message"], json!(message), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_log_line_of_a_failure_carries_no_path() {
+        let error = error_naming_the_file(ErrorKind::MediaUnreadable);
+
+        let lines = logged(|| warn_kind("A preview could not be opened")(&error));
+
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        for leak in [
+            "alice",
+            "secret.mkv",
+            "moov atom not found",
+            "could not be read.",
+        ] {
+            assert!(!line.contains(leak), "{leak:?} in {line}");
+        }
     }
 }
