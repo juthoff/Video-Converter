@@ -24,8 +24,9 @@
  *     for both answers of `isTauri()`.
  *
  * Library import
- * 15. `expandPaths` sends the paths to `expand_paths` and resolves with what the backend found:
- *     arguments passed to `invoke`, resolved value.
+ * 15. `expandPaths` sends the paths to `expand_paths` and resolves with what the backend found
+ *     (files, `leftOut`, `skippedDeep`, `maxFiles`, `maxDepth`): arguments passed to `invoke`,
+ *     resolved value.
  * 16. A rejected `expand_paths` rejects with the normalised error: rejection value.
  * 17. `probeFile` sends the path to `probe_file` and resolves with the media: arguments passed
  *     to `invoke`, resolved value.
@@ -357,7 +358,10 @@ describe("expandPaths", () => {
   it("sends the paths to expand_paths and resolves with what the backend found", async () => {
     const found: ExpandedPaths = {
       files: ["/Users/me/Movies/a.mp4", "/Users/me/Movies/b.mkv"],
-      truncated: false,
+      leftOut: "entries",
+      skippedDeep: true,
+      maxFiles: 10000,
+      maxDepth: 16,
     };
     vi.mocked(invoke).mockResolvedValueOnce(found);
 

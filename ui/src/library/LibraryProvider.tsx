@@ -19,6 +19,7 @@ import {
   cancelThumbnails,
   expandPaths,
   hasBackend,
+  type ImportLimits,
   type MediaInfo,
   onThumbnails,
   probeFile,
@@ -59,8 +60,11 @@ export interface LibraryEntry {
 
 export interface Library {
   entries: LibraryEntry[];
-  /** An import since the last `clear()` hit a limit and left files out. */
-  truncated: boolean;
+  /**
+   * What the imports since the last `clear()` left out or skipped, with the limits that say
+   * why. Nothing while every import took in all it found.
+   */
+  limits: ImportLimits | null;
   /** The path of the entry the inspector shows, if one is selected. */
   selected: string | null;
   /** Selects the entry with this path, or nothing. A path that is not listed changes nothing. */
@@ -90,7 +94,7 @@ export function useLibrary(): Library {
 export function LibraryProvider({ children }: { children: ReactNode }) {
   const reportError = useReportError();
   const [entries, setEntries] = useState<LibraryEntry[]>([]);
-  const [truncated, setTruncated] = useState(false);
+  const [limits, setLimits] = useState<ImportLimits | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [opened, setOpened] = useState<string | null>(null);
 
@@ -228,7 +232,17 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         });
       }
       if (added.length > 0) setEntries((current) => [...current, ...added]);
-      if (expanded.truncated) setTruncated(true);
+      const { leftOut, skippedDeep, maxFiles, maxDepth } = expanded;
+      // An import that took in all it found says nothing new: what an earlier one left out
+      // is still missing from the list.
+      if (leftOut !== null || skippedDeep) {
+        setLimits((earlier) => ({
+          leftOut: leftOut ?? earlier?.leftOut ?? null,
+          skippedDeep: skippedDeep || (earlier?.skippedDeep ?? false),
+          maxFiles,
+          maxDepth,
+        }));
+      }
       readNext();
     },
     [readNext, reportError],
@@ -262,14 +276,14 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     for (const path of [...awaited.current]) cancelAwaited(path);
     // `running` stays as it is: the reads under way still end and count themselves down.
     setEntries([]);
-    setTruncated(false);
+    setLimits(null);
     setSelected(null);
     setOpened(null);
   }, [cancelAwaited]);
 
   const library = useMemo(
-    () => ({ entries, truncated, selected, opened, add, remove, clear, select, open }),
-    [entries, truncated, selected, opened, add, remove, clear, select, open],
+    () => ({ entries, limits, selected, opened, add, remove, clear, select, open }),
+    [entries, limits, selected, opened, add, remove, clear, select, open],
   );
   return <LibraryContext value={library}>{children}</LibraryContext>;
 }

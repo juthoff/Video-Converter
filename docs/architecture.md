@@ -189,7 +189,10 @@ disk cannot run away:
 | the same file under two paths | listed once, under the path met first: files are compared by what they are on disk (links followed, `.` removed, case as stored) |
 | names that are not valid text | skipped, since they cannot be sent to the UI or to FFmpeg |
 
-When a limit cuts the result short the UI says so. Network paths are accepted here: films on
+When more files are found than one call returns, the first in the order of the list are kept.
+The answer says which limit cut it short (`leftOut`), whether folders below the depth limit were
+passed over (`skippedDeep`), and what the limits are, so that the UI can say what is missing
+without a copy of the numbers. Network paths are accepted here: films on
 a NAS are a normal source. The commands that take a file take any absolute path the UI sends;
 they do not yet check that the user dropped or picked it (#78).
 

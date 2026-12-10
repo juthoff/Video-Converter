@@ -1,7 +1,7 @@
 import { type KeyboardEvent, memo, useCallback, useState } from "react";
 import { showView } from "../route";
 import { Inspector } from "../library/Inspector";
-import { hasBackend, pickFiles, pickFolders } from "../backend";
+import { hasBackend, type ImportLimits, pickFiles, pickFolders } from "../backend";
 import { useReportError } from "../errors";
 import { formatDuration, mainCodecs } from "../format";
 import { type LibraryEntry, useLibrary } from "../library/LibraryProvider";
@@ -13,6 +13,27 @@ function summary(entries: LibraryEntry[]): string {
   const probing = entries.filter((entry) => entry.status === "probing").length;
   const files = `${entries.length} file${entries.length === 1 ? "" : "s"} in the library`;
   return probing > 0 ? `${files}, ${probing} still being read.` : `${files}.`;
+}
+
+/**
+ * What the imports did not take in, one sentence per reason. The numbers are the backend's
+ * limits (`src-tauri/src/import.rs`), not copies of them.
+ */
+export function limitNotes(limits: ImportLimits | null): string[] {
+  if (limits === null) return [];
+  const count = (value: number) => value.toLocaleString("en-US");
+  const notes: string[] = [];
+  if (limits.leftOut === "files") {
+    notes.push(`Only the first ${count(limits.maxFiles)} files were added.`);
+  } else if (limits.leftOut === "entries") {
+    notes.push(
+      "The search stopped early because the folders hold too many files. Not every video was added.",
+    );
+  }
+  if (limits.skippedDeep) {
+    notes.push(`Folders more than ${count(limits.maxDepth)} levels deep were not searched.`);
+  }
+  return notes;
 }
 
 /** What a row says about the file's contents: what it holds, or why that is not known. */
@@ -118,7 +139,8 @@ const Row = memo(function Row({
 /** Where files come in. See "Library" in `docs/design/ui.md`. */
 export function Library() {
   const reportError = useReportError();
-  const { entries, truncated, selected, add, remove, clear, select, open } = useLibrary();
+  const { entries, limits, selected, add, remove, clear, select, open } = useLibrary();
+  const notes = limitNotes(limits);
   // Read once: the backend does not come or go while the window is open.
   const [backend] = useState(hasBackend);
   const empty = entries.length === 0;
@@ -196,11 +218,16 @@ export function Library() {
         </button>
       </div>
       {/* Always there: a live region is announced when its content changes, not when it appears. */}
+      {/* The notes are said here too: mounted together with their text below, they are not
+          announced. */}
       <p className="visually-hidden" role="status">
-        {summary(entries)}
+        {[summary(entries), ...notes].filter((text) => text !== "").join(" ")}
       </p>
-      {/* 10,000 is `MAX_FILES` in `src-tauri/src/import.rs`; change the two together. */}
-      {truncated && <p className="library-note">Only the first 10,000 files were added.</p>}
+      {notes.map((note) => (
+        <p className="library-note" key={note}>
+          {note}
+        </p>
+      ))}
       {empty ? (
         <>
           <Placeholder view="library" />

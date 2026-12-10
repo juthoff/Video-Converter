@@ -33,7 +33,13 @@ const OVERLAY = "Drop to add to the Library";
 const backend = vi.hoisted(() => ({
   isTauri: true,
   expandPaths: (paths: string[]): Promise<unknown> =>
-    Promise.resolve({ files: paths, truncated: false }),
+    Promise.resolve({
+      files: paths,
+      leftOut: null,
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+    }),
   /** The cover found beside the file at `path`: none. Unasked while files stay "probing". */
   findCover: (() => Promise.resolve(null)) as (path: string) => Promise<unknown>,
 }));
@@ -146,7 +152,14 @@ function entryPaths() {
 
 beforeEach(() => {
   backend.isTauri = true;
-  backend.expandPaths = (paths) => Promise.resolve({ files: paths, truncated: false });
+  backend.expandPaths = (paths) =>
+    Promise.resolve({
+      files: paths,
+      leftOut: null,
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+    });
   backend.findCover = () => Promise.resolve(null);
   subscribed = new Set();
   unlistens = [];

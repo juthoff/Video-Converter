@@ -242,9 +242,22 @@ export interface MediaInfo {
 /** Mirrors `Expanded` in `src-tauri/src/import.rs`. */
 export interface ExpandedPaths {
   files: string[];
-  /** A limit was reached and files were left out. */
-  truncated: boolean;
+  /**
+   * Why files are missing from `files`, if any are: more were found than one call returns
+   * ("files"; the ones returned are the first), or the search looked at as many directory
+   * entries as it may and stopped ("entries").
+   */
+  leftOut: "files" | "entries" | null;
+  /** A folder below the depth limit was not searched. */
+  skippedDeep: boolean;
+  /** The most files one call returns. */
+  maxFiles: number;
+  /** How many folder levels below a given folder are searched. */
+  maxDepth: number;
 }
+
+/** What an import did not take in, and the limits that say why. */
+export type ImportLimits = Omit<ExpandedPaths, "files">;
 
 /**
  * Turns the files and folders the user dropped or picked into the files to read. Folders are

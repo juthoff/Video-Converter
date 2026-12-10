@@ -128,7 +128,13 @@ const backend = vi.hoisted(() => ({
   /** What the file dialog returns. */
   open: (): Promise<unknown> => Promise.resolve(null),
   expandPaths: (paths: string[]): Promise<unknown> =>
-    Promise.resolve({ files: paths, truncated: false }),
+    Promise.resolve({
+      files: paths,
+      leftOut: null,
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+    }),
   probeFile: (path: string): Promise<unknown> =>
     Promise.reject(new Error(`unexpected probe of ${path}`)),
   openPreview: (path: string): Promise<unknown> =>
@@ -288,7 +294,14 @@ beforeEach(() => {
   backend.appInfo = () => Promise.resolve(APP_INFO);
   backend.ffmpegStatus = () => Promise.resolve(FFMPEG_STATUS);
   backend.open = () => Promise.resolve(null);
-  backend.expandPaths = (paths) => Promise.resolve({ files: paths, truncated: false });
+  backend.expandPaths = (paths) =>
+    Promise.resolve({
+      files: paths,
+      leftOut: null,
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+    });
   backend.probeFile = () => Promise.resolve(NO_STREAMS);
   backend.openPreview = (path) => Promise.resolve({ kind: "direct", path, reason: null });
   backend.findCover = () => Promise.resolve(null);

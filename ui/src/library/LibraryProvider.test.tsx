@@ -21,9 +21,13 @@
  * 8. The limit holds across two overlapping `add` calls, and the second call's files wait for a
  *    free place: paths of the `probe_file` calls after each settle.
  *
- * Truncation
- * 9. `truncated` becomes true when an expansion reports it, stays true after a later complete
- *    one, and is false again after `clear()`: `truncated`.
+ * Limits (what an import left out or skipped)
+ * 9. `limits` is null at first and after an import that hit nothing; an import that left files
+ *    out sets it to what the backend said; a later import that hit nothing keeps it; `clear()`
+ *    makes it null again: `limits`.
+ * 9a. An import that only skipped deep folders sets `limits` with `leftOut` null: `limits`.
+ * 9b. A later report merges with the earlier one: the newer non-null `leftOut` wins, a null one
+ *     keeps the earlier, and `skippedDeep` stays true once it was: `limits` after each import.
  *
  * Removing and clearing
  * 10. `remove` drops one entry and keeps the others in order: entries.
@@ -124,7 +128,7 @@ import { listen } from "@tauri-apps/api/event";
 import { act, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { MediaInfo, MediaStream } from "../backend";
+import type { ExpandedPaths, MediaInfo, MediaStream } from "../backend";
 import { ErrorBanner, ErrorProvider } from "../errors";
 import { type Library, LibraryProvider, PROBE_CONCURRENCY, useLibrary } from "./LibraryProvider";
 
@@ -162,7 +166,13 @@ const backend = vi.hoisted(() => {
   return {
     isTauri: true,
     expandPaths: (paths: string[]): Promise<unknown> =>
-      Promise.resolve({ files: paths, truncated: false }),
+      Promise.resolve({
+        files: paths,
+        leftOut: null,
+        skippedDeep: false,
+        maxFiles: 10000,
+        maxDepth: 16,
+      }),
     probeFile: (path: string): Promise<unknown> =>
       Promise.reject(new Error(`no media for ${path}`)),
     requestThumbnails: accept as (args: Record<string, unknown>) => Promise<unknown>,
@@ -375,6 +385,14 @@ function holdProbes() {
   };
 }
 
+/**
+ * What `expand_paths` answers: `files`, and by default nothing left out or skipped under the
+ * limits of `expand_paths`.
+ */
+function found(files: string[], hit: Partial<Omit<ExpandedPaths, "files">> = {}): ExpandedPaths {
+  return { files, leftOut: null, skippedDeep: false, maxFiles: 10000, maxDepth: 16, ...hit };
+}
+
 /** `count` video paths in `/videos`, named so that their order is plain: 001.mp4, 002.mp4 … */
 function videos(count: number) {
   return Array.from(
@@ -386,7 +404,7 @@ function videos(count: number) {
 beforeEach(() => {
   latest = null;
   backend.isTauri = true;
-  backend.expandPaths = (paths) => Promise.resolve({ files: paths, truncated: false });
+  backend.expandPaths = (paths) => Promise.resolve(found(paths));
   backend.probeFile = (path) => Promise.reject(new Error(`no media for ${path}`));
   backend.requestThumbnails = () => Promise.resolve(null);
   backend.cancelThumbnails = () => Promise.resolve(null);
@@ -402,7 +420,7 @@ beforeEach(() => {
 describe("LibraryProvider adding", () => {
   it("lists the expanded files as probing in order, then ready with their media", async () => {
     backend.expandPaths = () =>
-      Promise.resolve({ files: ["/videos/b/Film (2020).mkv", "/videos/a.mp4"], truncated: false });
+      Promise.resolve(found(["/videos/b/Film (2020).mkv", "/videos/a.mp4"]));
     const probes = holdProbes();
     renderLibrary();
 
@@ -527,7 +545,7 @@ describe("LibraryProvider probing", () => {
   it("keeps at most 4 probes unsettled for 100 files, in list order, and all end ready", async () => {
     const files = videos(100);
     // `add` is given the folder; the fake expands it to the 100 files.
-    backend.expandPaths = () => Promise.resolve({ files, truncated: false });
+    backend.expandPaths = () => Promise.resolve(found(files));
     const probes = holdProbes();
     renderLibrary();
 
@@ -570,22 +588,80 @@ describe("LibraryProvider probing", () => {
   });
 });
 
-describe("LibraryProvider truncation", () => {
-  it("is truncated once an expansion says so, until the list is cleared", async () => {
+describe("LibraryProvider limits", () => {
+  it("holds what an import left out, through a later complete one, until the list is cleared", async () => {
     holdProbes();
     renderLibrary();
-    expect(library().truncated).toBe(false);
+    expect(library().limits).toBeNull();
 
-    backend.expandPaths = () => Promise.resolve({ files: ["/big/1.mp4"], truncated: true });
-    await add(["/big"]);
-    expect(library().truncated).toBe(true);
-
-    backend.expandPaths = () => Promise.resolve({ files: ["/small/1.mp4"], truncated: false });
     await add(["/small"]);
-    expect(library().truncated).toBe(true);
+    expect(library().limits).toBeNull();
+
+    backend.expandPaths = () =>
+      Promise.resolve(found(["/big/1.mp4"], { leftOut: "files", maxFiles: 2500 }));
+    await add(["/big"]);
+    expect(library().limits).toEqual({
+      leftOut: "files",
+      skippedDeep: false,
+      maxFiles: 2500,
+      maxDepth: 16,
+    });
+
+    backend.expandPaths = () => Promise.resolve(found(["/other/1.mp4"]));
+    await add(["/other"]);
+    expect(library().limits).toEqual({
+      leftOut: "files",
+      skippedDeep: false,
+      maxFiles: 2500,
+      maxDepth: 16,
+    });
 
     act(() => library().clear());
-    expect(library().truncated).toBe(false);
+    expect(library().limits).toBeNull();
+  });
+
+  it("reports deep folders that were skipped while no files were left out", async () => {
+    holdProbes();
+    renderLibrary();
+    backend.expandPaths = () =>
+      Promise.resolve(found(["/deep/1.mp4"], { skippedDeep: true, maxDepth: 5 }));
+
+    await add(["/deep"]);
+
+    expect(library().limits).toEqual({
+      leftOut: null,
+      skippedDeep: true,
+      maxFiles: 10000,
+      maxDepth: 5,
+    });
+  });
+
+  it("merges a later report: the newer leftOut wins unless it is null, skippedDeep stays", async () => {
+    holdProbes();
+    renderLibrary();
+
+    backend.expandPaths = () =>
+      Promise.resolve(found(["/one/1.mp4"], { leftOut: "files", skippedDeep: true }));
+    await add(["/one"]);
+    backend.expandPaths = () => Promise.resolve(found(["/two/1.mp4"], { leftOut: "entries" }));
+    await add(["/two"]);
+
+    expect(library().limits).toEqual({
+      leftOut: "entries",
+      skippedDeep: true,
+      maxFiles: 10000,
+      maxDepth: 16,
+    });
+
+    backend.expandPaths = () => Promise.resolve(found(["/three/1.mp4"], { skippedDeep: true }));
+    await add(["/three"]);
+
+    expect(library().limits).toEqual({
+      leftOut: "entries",
+      skippedDeep: true,
+      maxFiles: 10000,
+      maxDepth: 16,
+    });
   });
 });
 

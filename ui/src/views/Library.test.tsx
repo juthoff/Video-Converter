@@ -35,7 +35,27 @@
  * Status
  * 15. The status line counts the files and those still being read, in singular and plural,
  *     and is empty for an empty list: text of role `status`.
- * 16. A truncated expansion says that only the first 10,000 files were added: paragraph text.
+ * 16. An expansion that left files out says "Only the first 10,000 files were added." in a
+ *     visible note, and the status line says it after the summary, so that it is announced;
+ *     nothing is said before: text and class of the note paragraph, text of role `status`.
+ * 44. The number of files comes from the backend's `maxFiles`: 2500 says "2,500" and nowhere
+ *     "10,000": note text, text of role `status`.
+ * 45. An expansion stopped by the entry limit says the search stopped early and not every video
+ *     was added: note text and class, text of role `status`.
+ * 46. Folders skipped for their depth say "Folders more than 16 levels deep were not searched.",
+ *     the number taken from `maxDepth`: note text and class, text of role `status`.
+ * 47. Files left out and folders skipped are two notes, the files first, and the status line
+ *     says both in that order: document order of the notes, text of role `status`.
+ * 48. Clear takes the notes away and empties the status line: notes in the document, role
+ *     `status`.
+ *
+ * limitNotes (the pure function behind the notes)
+ * 49. No limits, and limits that hit nothing, give no notes: return value.
+ * 50. `leftOut` "files" gives the files note with `maxFiles` written in US English (10,000,
+ *     2,500): return value.
+ * 51. `leftOut` "entries" gives the note that the search stopped early: return value.
+ * 52. `skippedDeep` gives the depth note with `maxDepth`: return value.
+ * 53. A left-out note and the depth note come in that order: return value.
  *
  * Rows (`../format` is the real module, with `formatDuration` and `mainCodecs` wrapped in spies)
  * 17. Each Remove button is named "Remove <file name>" by `aria-label` and reads "Remove":
@@ -121,11 +141,11 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { MediaInfo, MediaStream } from "../backend";
+import type { ExpandedPaths, MediaInfo, MediaStream } from "../backend";
 import { ErrorBanner, ErrorProvider } from "../errors";
 import { formatDuration, mainCodecs } from "../format";
 import { type Library as LibraryState, LibraryProvider, useLibrary } from "../library/LibraryProvider";
-import { Library } from "./Library";
+import { Library, limitNotes } from "./Library";
 import { VIEWS } from "./views";
 
 /** A promise the test settles by hand, to observe what happens while a command runs. */
@@ -145,7 +165,13 @@ const backend = vi.hoisted(() => ({
   /** What the dialog returns. The options it was opened with are in `open`'s mock calls. */
   open: (): Promise<unknown> => Promise.resolve(null),
   expandPaths: (paths: string[]): Promise<unknown> =>
-    Promise.resolve({ files: paths, truncated: false }),
+    Promise.resolve({
+      files: paths,
+      leftOut: null,
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+    }),
   probeFile: (path: string): Promise<unknown> =>
     Promise.reject(new Error(`unexpected probe of ${path}`)),
   /** The cover found beside the file at `path`: none. */
@@ -270,6 +296,20 @@ const UNREADABLE = {
   detail: "Invalid data found when processing input",
 };
 
+/**
+ * What `expand_paths` answers: `files`, and by default nothing left out or skipped under the
+ * limits of `expand_paths`.
+ */
+function found(files: string[], hit: Partial<Omit<ExpandedPaths, "files">> = {}): ExpandedPaths {
+  return { files, leftOut: null, skippedDeep: false, maxFiles: 10000, maxDepth: 16, ...hit };
+}
+
+/** The notes the Library shows for what an import left out or skipped. */
+const FILES_NOTE = "Only the first 10,000 files were added.";
+const ENTRIES_NOTE =
+  "The search stopped early because the folders hold too many files. Not every video was added.";
+const DEEP_NOTE = "Folders more than 16 levels deep were not searched.";
+
 function renderLibrary() {
   render(
     <ErrorProvider>
@@ -338,7 +378,7 @@ async function addFiles(paths: string[]) {
 beforeEach(() => {
   backend.isTauri = true;
   backend.open = () => Promise.resolve(null);
-  backend.expandPaths = (paths) => Promise.resolve({ files: paths, truncated: false });
+  backend.expandPaths = (paths) => Promise.resolve(found(paths));
   backend.probeFile = (path) =>
     path in MEDIA ? Promise.resolve(MEDIA[path]) : Promise.reject(UNREADABLE);
   backend.findCover = () => Promise.resolve(null);
@@ -382,7 +422,7 @@ describe("Library toolbar", () => {
 
   it("adds what the folder picked with Add folder holds", async () => {
     backend.open = () => Promise.resolve(["/Users/me/Movies"]);
-    backend.expandPaths = () => Promise.resolve({ files: [FILM, HOLIDAY], truncated: false });
+    backend.expandPaths = () => Promise.resolve(found([FILM, HOLIDAY]));
     renderLibrary();
 
     await userEvent.click(toolbarButton("Add folder"));
@@ -597,16 +637,137 @@ describe("Library status", () => {
     expect(screen.getByRole("status")).toBeEmptyDOMElement();
   });
 
-  it("says that only the first 10,000 files were added when the expansion was cut short", async () => {
+  /** Adds the folder /Volumes/Archive, whose expansion is `answer`, with Add folder. */
+  async function addArchive(answer: ExpandedPaths) {
     backend.open = () => Promise.resolve(["/Volumes/Archive"]);
-    backend.expandPaths = () => Promise.resolve({ files: [FILM], truncated: true });
-    const truncated = "Only the first 10,000 files were added.";
-    renderLibrary();
-    expect(screen.queryByText(truncated)).not.toBeInTheDocument();
-
+    backend.expandPaths = () => Promise.resolve(answer);
     await userEvent.click(toolbarButton("Add folder"));
+  }
 
-    expect(await screen.findByText(truncated)).toBeInTheDocument();
+  /** Expects `text` shown as a visible note of its own, not only inside the status line. */
+  async function expectNote(text: string) {
+    const note = await screen.findByText(text);
+    expect(note.tagName).toBe("P");
+    expect(note).toHaveClass("library-note");
+    expect(note).not.toHaveAttribute("role");
+  }
+
+  it("says in a note and in the status line that only the first 10,000 files were added", async () => {
+    renderLibrary();
+    expect(screen.queryByText(FILES_NOTE)).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+
+    await addArchive(found([FILM], { leftOut: "files" }));
+
+    await expectNote(FILES_NOTE);
+    await waitFor(() => expect(statusText()).toBe(`1 file in the library. ${FILES_NOTE}`));
+  });
+
+  it("takes the number of files from the backend", async () => {
+    renderLibrary();
+
+    await addArchive(found([FILM], { leftOut: "files", maxFiles: 2500 }));
+
+    const note = "Only the first 2,500 files were added.";
+    await expectNote(note);
+    await waitFor(() => expect(statusText()).toBe(`1 file in the library. ${note}`));
+    expect(screen.queryByText(/10,000/)).not.toBeInTheDocument();
+  });
+
+  it("says that the search stopped early when it looked at too many entries", async () => {
+    renderLibrary();
+
+    await addArchive(found([FILM], { leftOut: "entries" }));
+
+    await expectNote(ENTRIES_NOTE);
+    await waitFor(() => expect(statusText()).toBe(`1 file in the library. ${ENTRIES_NOTE}`));
+    expect(screen.queryByText(FILES_NOTE)).not.toBeInTheDocument();
+  });
+
+  it("says how deep folders were searched when deeper ones were skipped, from the backend", async () => {
+    renderLibrary();
+
+    await addArchive(found([FILM], { skippedDeep: true }));
+
+    await expectNote(DEEP_NOTE);
+    await waitFor(() => expect(statusText()).toBe(`1 file in the library. ${DEEP_NOTE}`));
+    expect(screen.queryByText(FILES_NOTE)).not.toBeInTheDocument();
+    expect(screen.queryByText(ENTRIES_NOTE)).not.toBeInTheDocument();
+  });
+
+  it("takes the depth from the backend", async () => {
+    renderLibrary();
+
+    await addArchive(found([FILM], { skippedDeep: true, maxDepth: 5 }));
+
+    await expectNote("Folders more than 5 levels deep were not searched.");
+  });
+
+  it("shows files left out and folders skipped as two notes, files first, and says both", async () => {
+    renderLibrary();
+
+    await addArchive(found([FILM], { leftOut: "files", skippedDeep: true }));
+
+    await expectNote(FILES_NOTE);
+    await expectNote(DEEP_NOTE);
+    const files = screen.getByText(FILES_NOTE);
+    const deep = screen.getByText(DEEP_NOTE);
+    expect(files.compareDocumentPosition(deep) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await waitFor(() =>
+      expect(statusText()).toBe(`1 file in the library. ${FILES_NOTE} ${DEEP_NOTE}`),
+    );
+  });
+
+  it("takes the notes away with Clear", async () => {
+    renderLibrary();
+    await addArchive(found([FILM], { leftOut: "files", skippedDeep: true }));
+    await expectNote(FILES_NOTE);
+
+    await userEvent.click(toolbarButton("Clear"));
+
+    expect(screen.queryByText(FILES_NOTE)).not.toBeInTheDocument();
+    expect(screen.queryByText(DEEP_NOTE)).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+});
+
+describe("limitNotes", () => {
+  type Limits = NonNullable<LibraryState["limits"]>;
+
+  /** Limits that hit nothing under the limits of `expand_paths`, with `hit` on top. */
+  function limits(hit: Partial<Limits> = {}): Limits {
+    return { leftOut: null, skippedDeep: false, maxFiles: 10000, maxDepth: 16, ...hit };
+  }
+
+  it("gives no notes for no limits, nor for limits that hit nothing", () => {
+    expect(limitNotes(null)).toEqual([]);
+    expect(limitNotes(limits())).toEqual([]);
+  });
+
+  it.each([
+    [10000, "Only the first 10,000 files were added."],
+    [2500, "Only the first 2,500 files were added."],
+    [999, "Only the first 999 files were added."],
+  ])("says files were left out with maxFiles %d written in US English", (maxFiles, note) => {
+    expect(limitNotes(limits({ leftOut: "files", maxFiles }))).toEqual([note]);
+  });
+
+  it("says the search stopped early when entries were left out", () => {
+    expect(limitNotes(limits({ leftOut: "entries" }))).toEqual([ENTRIES_NOTE]);
+  });
+
+  it.each([
+    [16, DEEP_NOTE],
+    [5, "Folders more than 5 levels deep were not searched."],
+  ])("says folders more than %d levels deep were not searched", (maxDepth, note) => {
+    expect(limitNotes(limits({ skippedDeep: true, maxDepth }))).toEqual([note]);
+  });
+
+  it.each([
+    ["files", FILES_NOTE],
+    ["entries", ENTRIES_NOTE],
+  ] as const)("puts the %s note before the depth note", (leftOut, note) => {
+    expect(limitNotes(limits({ leftOut, skippedDeep: true }))).toEqual([note, DEEP_NOTE]);
   });
 });
 

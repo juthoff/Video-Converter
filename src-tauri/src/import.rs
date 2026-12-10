@@ -38,8 +38,25 @@ pub struct Limits {
 #[serde(rename_all = "camelCase")]
 pub struct Expanded {
     pub files: Vec<String>,
-    /// A limit was reached and files were left out.
-    pub truncated: bool,
+    /// Why files are missing from `files`, if any are.
+    pub left_out: Option<LeftOut>,
+    /// A folder below the depth limit was not searched.
+    pub skipped_deep: bool,
+    /// The limits in force, so that the UI can name them and holds no copy of the numbers.
+    pub max_files: usize,
+    pub max_depth: usize,
+}
+
+/// Which limit cut the result short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LeftOut {
+    /// More files were found than one call returns. The ones returned are the first, in the
+    /// order of the list.
+    Files,
+    /// The search looked at as many directory entries as it may and stopped: what else the
+    /// folders hold is not known.
+    Entries,
 }
 
 /// The state of one search: what was found, and how much of the limits is used.
@@ -49,7 +66,8 @@ struct Search {
     /// What the paths in `files` are (see [`identity`]), to keep each file only once.
     seen: HashSet<PathBuf>,
     entries: usize,
-    truncated: bool,
+    left_out: Option<LeftOut>,
+    skipped_deep: bool,
 }
 
 /// What `path` is on disk, whatever way it was spelled: with links followed, `.` and `..`
@@ -91,7 +109,8 @@ impl Search {
             return;
         }
         if self.files.len() >= self.limits.max_files {
-            self.truncated = true;
+            // An unfinished search says more than a full list: it stays the reason.
+            self.left_out.get_or_insert(LeftOut::Files);
             return;
         }
         self.seen.insert(identity);
@@ -114,7 +133,7 @@ impl Search {
             for entry in entries.flatten() {
                 self.entries += 1;
                 if self.entries > self.limits.max_entries {
-                    self.truncated = true;
+                    self.left_out = Some(LeftOut::Entries);
                     break 'search;
                 }
                 // Hidden by name. This also passes over the `._film.mp4` companions macOS writes
@@ -130,6 +149,8 @@ impl Search {
                 if kind.is_dir() {
                     if depth < self.limits.max_depth {
                         pending.push((path, depth + 1));
+                    } else {
+                        self.skipped_deep = true;
                     }
                     continue;
                 }
@@ -162,19 +183,19 @@ impl Search {
                     }
                     continue;
                 }
-                // Which files made it by now is the order the system lists them in, not the
-                // sorted one.
-                if self.files.len() + found.len() >= self.limits.max_files {
-                    self.truncated = true;
-                    break 'search;
-                }
+                // INVARIANT: the walk does not stop at the file limit. The files kept are the
+                // first in sorted order, and which those are is known only once all are found;
+                // the entry limit is what bounds the walk.
                 found.insert(identity, text.to_owned());
             }
         }
         let mut found: Vec<(PathBuf, String)> = found.into_iter().collect();
         found.sort_by_cached_key(|(_, path)| (path.to_lowercase(), path.clone()));
-        for (identity, file) in found {
-            // No limit to look at here: the walk stopped before it found more than fit.
+        let room = self.limits.max_files.saturating_sub(self.files.len());
+        if found.len() > room {
+            self.left_out.get_or_insert(LeftOut::Files);
+        }
+        for (identity, file) in found.into_iter().take(room) {
             self.seen.insert(identity);
             self.files.push(file);
         }
@@ -198,10 +219,11 @@ pub fn expand_with(paths: &[PathBuf], limits: &Limits) -> Result<Expanded, Comma
         files: Vec::new(),
         seen: HashSet::new(),
         entries: 0,
-        truncated: false,
+        left_out: None,
+        skipped_deep: false,
     };
     for path in paths {
-        if search.truncated {
+        if search.left_out.is_some() {
             break;
         }
         // `is_dir` follows links: a link to a folder that the user named is searched. Only the
@@ -215,7 +237,10 @@ pub fn expand_with(paths: &[PathBuf], limits: &Limits) -> Result<Expanded, Comma
     }
     Ok(Expanded {
         files: search.files,
-        truncated: search.truncated,
+        left_out: search.left_out,
+        skipped_deep: search.skipped_deep,
+        max_files: limits.max_files,
+        max_depth: limits.max_depth,
     })
 }
 
@@ -236,44 +261,49 @@ pub fn expand_paths(paths: &[PathBuf]) -> Result<Expanded, CommandError> {
 
 #[cfg(test)]
 mod tests {
-    //! Scenarios and the attributes they check (real files in temporary folders):
+    //! Scenarios and the attributes they check (real files in temporary folders). "The whole
+    //! result" is `files`, `left_out`, `skipped_deep`, `max_files` and `max_depth` together.
     //! 1. The limits are 16 folder levels, 10 000 files and 200 000 entries: `MAX_DEPTH`,
     //!    `MAX_FILES`, `MAX_ENTRIES`.
-    //! 2. `Expanded` reaches the UI as `files` and `truncated`: JSON value.
-    //! 3. Nothing given is nothing found: `files`, `truncated`.
+    //! 2. `Expanded` reaches the UI as `files`, `leftOut`, `skippedDeep`, `maxFiles` and
+    //!    `maxDepth`: JSON value (see also 43).
+    //! 3. Nothing given is nothing found, under the limits of `expand_paths`: the whole result.
     //! 4. A relative or empty path is an invalid argument naming it, also next to valid paths:
     //!    `kind`, `message`.
     //! 5. A given file is kept whatever its extension, and a given path that does not exist is
-    //!    kept too: `files`, `truncated`.
+    //!    kept too: the whole result.
     //! 6. A given folder is searched recursively for video files only, sorted by full path
-    //!    ignoring case: `files`, `truncated`.
+    //!    ignoring case: the whole result.
     //! 7. Hidden files and hidden folders (name starting with `.`) inside a folder are skipped:
     //!    `files`.
     //! 8. Given paths keep the order they were given in; each folder's files are sorted on their
     //!    own: `files`.
     //! 9. A path found twice is kept once, at its first place: `files`.
-    //! 10. Folders deeper than `max_depth` below a given folder are not entered: `files`.
-    //! 11. `expand_paths` searches 16 levels deep and no deeper: `files`.
-    //! 12. A symbolic link to a folder is not followed; one to a video file is kept (Unix only):
-    //!     `files`.
-    //! 13. An unreadable sub-folder is skipped silently (Unix only): `files`, `truncated`.
+    //! 10. Folders deeper than `max_depth` below a given folder are not entered, and that is
+    //!     said by `skipped_deep` alone: the whole result.
+    //! 11. `expand_paths` searches 16 levels deep and no deeper, and says it skipped a folder:
+    //!     `files`, `skipped_deep`, `max_depth`.
+    //! 12. A symbolic link to a folder is not followed, which is no folder skipped for depth;
+    //!     one to a video file is kept (Unix only): `files`, `skipped_deep`.
+    //! 13. An unreadable sub-folder is skipped silently (Unix only): the whole result.
     //! 14. A name found in a folder that is not UTF-8 is skipped (Unix only, where the file
     //!     system allows such names): `files`.
-    //! 15. Reaching `max_files` stops with what was found so far and says so: length of `files`,
-    //!     its members, `truncated`.
-    //! 16. `max_files` also counts given files: `files`, `truncated`.
-    //! 17. Reaching `max_entries` stops with what was found so far and says so: `files`
-    //!     (a subset of the videos), `truncated`.
+    //! 15. Reaching `max_files` keeps the first files in sorted order and says files were left
+    //!     out: the whole result.
+    //! 16. `max_files` also counts given files; a named file past the limit is left out: the
+    //!     whole result.
+    //! 17. Reaching `max_entries` stops with what was found so far and says the search was cut
+    //!     short: `files` (a subset of the videos), `left_out`.
     //! 18. A folder and a file inside it given together list the file once, at its first place,
-    //!     and are not truncated under the limits, in either order: `files`, `truncated`.
-    //! 19. Exactly `max_files` files, in a folder or given, are not truncated; one more is:
-    //!     `files`, `truncated`.
+    //!     and leave nothing out under the limits, in either order: the whole result.
+    //! 19. Exactly `max_files` files, in a folder or given, leave nothing out; one more is left
+    //!     out: the whole result.
     //! 20. A file given before its folder does not count twice against `max_files`: with
-    //!     `max_files` equal to the number of distinct files, all are kept and nothing is
-    //!     truncated: `files`, `truncated`.
+    //!     `max_files` equal to the number of distinct files, all are kept and nothing is left
+    //!     out: the whole result.
     //! 21. A given folder whose own name starts with `.` is searched (the user named it), still
     //!     skipping hidden entries inside it: `files`.
-    //! 22. A given hidden file is kept: `files`, `truncated`.
+    //! 22. A given hidden file is kept: the whole result.
     //!
     //! `.ts` files (issue #82): `.ts` is also TypeScript, so a folder search keeps a `.ts` file
     //! only if it looks like an MPEG transport stream (byte 0 is 0x47, and byte 188 is 0x47 or
@@ -282,8 +312,8 @@ mod tests {
     //!     start and an `.mp4` lists the stream, the short start and the `.mp4` only: `files`.
     //! 24. At the edges of the check, a 188-byte `.ts` starting with 0x47 is kept and a 189-byte
     //!     one whose byte 188 is not 0x47 is not: `files`.
-    //! 25. A `.ts` file the user names is kept whatever it holds (text, empty): `files`,
-    //!     `truncated`.
+    //! 25. A `.ts` file the user names is kept whatever it holds (text, empty): the whole
+    //!     result.
     //! 26. `.m2ts` and `.mts` files in a folder are kept whatever they hold: `files`.
     //!
     //! Duplicates by canonical path (issue #82), shown as first spelled:
@@ -294,15 +324,36 @@ mod tests {
     //! 29. A folder holding a file and a link to it lists one entry, the spelling that sorts
     //!     first (`alias.mp4`) (Unix only): `files`.
     //! 30. A folder given directly and again through a link to it lists its files once, spelled
-    //!     through the first (Unix only): `files`, `truncated`.
+    //!     through the first (Unix only): the whole result.
     //! 31. `film.mp4` and `FILM.MP4` given are one entry on a file system that ignores case
     //!     (nothing is asserted where it does not): `files`.
     //! 32. Paths that cannot be canonicalised (missing files) are compared by their text: two
     //!     different ones stay two, the same one given twice is one: `files`.
     //! 33. A file given in another spelling before its folder does not count twice against
-    //!     `max_files`: `files`, `truncated`.
+    //!     `max_files`: the whole result.
     //! 34. A link to a folder that the user names is searched, its files spelled through the
     //!     link (Unix only): `files`.
+    //!
+    //! What was left out (issue #81):
+    //! 35. A folder with more videos than fit keeps the first in sorted order (path without
+    //!     regard to case), not the first the system lists, whatever order they were created in:
+    //!     the whole result.
+    //! 36. A second folder fills the room the first left with its own first files in sorted
+    //!     order: the whole result.
+    //! (17 pins that more than `max_entries` entries say `Entries` although fewer than
+    //! `max_files` files were found.)
+    //! 37. Exactly `max_entries` entries leave nothing out; one more says `Entries`: the whole
+    //!     result, then `left_out`, `skipped_deep`, `files` (videos only).
+    //! 38. Where both limits are hit, `Entries` wins (the search was incomplete): `left_out`,
+    //!     length and members of `files`.
+    //! 39. A tree exactly `max_depth` deep skips nothing: the whole result.
+    //! 40. An empty folder below `max_depth` is also a folder not entered: `skipped_deep`,
+    //!     `left_out`, `files`.
+    //! 41. `expand_with` reports the `max_files` and `max_depth` it was given: `max_files`,
+    //!     `max_depth`, the whole result.
+    //! 42. `expand_paths` reports 10 000 files and 16 levels: `max_files`, `max_depth`.
+    //! 43. In JSON `leftOut` is null, `"files"` or `"entries"`, and there are no other keys than
+    //!     the five: JSON value for each.
 
     use super::*;
     use std::fs;
@@ -369,36 +420,67 @@ mod tests {
         }
     }
 
+    /// What a search under `limits` returns: `files`, what was left out, and the limits in force.
+    fn outcome(
+        limits: &Limits,
+        files: Vec<String>,
+        left_out: Option<LeftOut>,
+        skipped_deep: bool,
+    ) -> Expanded {
+        Expanded {
+            files,
+            left_out,
+            skipped_deep,
+            max_files: limits.max_files,
+            max_depth: limits.max_depth,
+        }
+    }
+
+    /// What `expand_paths` returns when it found `files` and no limit was hit. The limits are
+    /// written out, not taken from the constants: they are what the UI is told.
+    fn complete(files: Vec<String>) -> Expanded {
+        Expanded {
+            files,
+            left_out: None,
+            skipped_deep: false,
+            max_files: 10_000,
+            max_depth: 16,
+        }
+    }
+
     #[test]
     fn the_limits_are_16_levels_10_000_files_and_200_000_entries() {
-        // The UI says "Only the first 10,000 files were added." when `truncated` is set.
+        // The UI shows the numbers it is sent in `maxFiles` and `maxDepth` (see 42).
         assert_eq!(MAX_DEPTH, 16);
         assert_eq!(MAX_FILES, 10_000);
         assert_eq!(MAX_ENTRIES, 200_000);
     }
 
     #[test]
-    fn expanded_reaches_the_ui_as_files_and_truncated() {
+    fn expanded_reaches_the_ui_as_files_left_out_skipped_deep_and_the_limits() {
         let value = Expanded {
             files: vec!["/videos/a.mp4".to_owned(), "/videos/b.mkv".to_owned()],
-            truncated: true,
+            left_out: Some(LeftOut::Files),
+            skipped_deep: true,
+            max_files: 10_000,
+            max_depth: 16,
         };
 
         assert_eq!(
             serde_json::to_value(&value).unwrap(),
-            serde_json::json!({ "files": ["/videos/a.mp4", "/videos/b.mkv"], "truncated": true })
+            serde_json::json!({
+                "files": ["/videos/a.mp4", "/videos/b.mkv"],
+                "leftOut": "files",
+                "skippedDeep": true,
+                "maxFiles": 10_000,
+                "maxDepth": 16,
+            })
         );
     }
 
     #[test]
     fn nothing_given_is_nothing_found() {
-        assert_eq!(
-            expanded(&[]),
-            Expanded {
-                files: Vec::new(),
-                truncated: false
-            }
-        );
+        assert_eq!(expanded(&[]), complete(Vec::new()));
     }
 
     #[test]
@@ -429,13 +511,7 @@ mod tests {
 
         let result = expanded(&given);
 
-        assert_eq!(
-            result,
-            Expanded {
-                files: texts(&given),
-                truncated: false
-            }
-        );
+        assert_eq!(result, complete(texts(&given)));
     }
 
     #[test]
@@ -456,13 +532,7 @@ mod tests {
 
         // Lower-cased: "a.mov" < "b.mp4" < "c.mkv" < "c/a.webm" ('.' sorts before '/') <
         // "season 1/…".
-        assert_eq!(
-            result,
-            Expanded {
-                files: texts(&[a, b, c_mkv, nested, deep]),
-                truncated: false
-            }
-        );
+        assert_eq!(result, complete(texts(&[a, b, c_mkv, nested, deep])));
     }
 
     #[test]
@@ -512,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn folders_deeper_than_max_depth_are_not_entered() {
+    fn folders_deeper_than_max_depth_are_not_entered_and_that_is_said() {
         let root = folder();
         let r = root.path();
         let level0 = touch(r, "0.mp4");
@@ -520,15 +590,14 @@ mod tests {
         let level2 = touch(r, "d1/d2/2.mp4");
         touch(r, "d1/d2/d3/3.mp4");
         touch(r, "d1/d2/d3/d4/4.mp4");
+        let shallow = limits(2, 100, 1000);
 
-        let result = expand_with(&[r.to_owned()], &limits(2, 100, 1000)).unwrap();
+        let result = expand_with(&[r.to_owned()], &shallow).unwrap();
 
+        // Files were not left out by a limit on files or entries: only a folder was skipped.
         assert_eq!(
             result,
-            Expanded {
-                files: texts(&[level0, level1, level2]),
-                truncated: false
-            }
+            outcome(&shallow, texts(&[level0, level1, level2]), None, true)
         );
     }
 
@@ -542,6 +611,8 @@ mod tests {
         let result = expanded(&[root.path().to_owned()]);
 
         assert_eq!(result.files, texts(&[deepest_searched]));
+        assert!(result.skipped_deep, "{result:?}");
+        assert_eq!(result.max_depth, 16);
     }
 
     #[cfg(unix)]
@@ -559,6 +630,8 @@ mod tests {
         let result = expanded(&[root.path().to_owned()]);
 
         assert_eq!(result.files, texts(&[linked_video, own]));
+        // Not following a link is no folder left out for its depth.
+        assert!(!result.skipped_deep, "{result:?}");
     }
 
     /// Gives a folder its permissions back, so that the temporary folder can be removed even
@@ -592,13 +665,7 @@ mod tests {
 
         let result = expanded(&[root.path().to_owned()]);
 
-        assert_eq!(
-            result,
-            Expanded {
-                files: texts(&[readable, after]),
-                truncated: false
-            }
-        );
+        assert_eq!(result, complete(texts(&[readable, after])));
     }
 
     #[cfg(unix)]
@@ -617,41 +684,39 @@ mod tests {
     }
 
     #[test]
-    fn reaching_max_files_stops_with_what_was_found_and_says_so() {
+    fn reaching_max_files_keeps_the_first_files_in_sorted_order_and_says_files_were_left_out() {
         let root = folder();
-        let videos: Vec<String> = (1..=5)
-            .map(|n| text(&touch(root.path(), &format!("{n}.mp4"))))
-            .collect();
-
-        let result = expand_with(&[root.path().to_owned()], &limits(16, 3, 1000)).unwrap();
-
-        assert_eq!(result.files.len(), 3, "{:?}", result.files);
-        for file in &result.files {
-            assert!(videos.contains(file), "{file:?} was not in the folder");
-        }
-        assert!(result.truncated);
-    }
-
-    #[test]
-    fn max_files_also_counts_given_files() {
-        let root = folder();
-        let given: Vec<PathBuf> = (1..=4)
+        let videos: Vec<PathBuf> = (1..=5)
             .map(|n| touch(root.path(), &format!("{n}.mp4")))
             .collect();
+        let three = limits(16, 3, 1000);
 
-        let result = expand_with(&given, &limits(16, 3, 1000)).unwrap();
+        let result = expand_with(&[root.path().to_owned()], &three).unwrap();
 
         assert_eq!(
             result,
-            Expanded {
-                files: texts(&given[..3]),
-                truncated: true
-            }
+            outcome(&three, texts(&videos[..3]), Some(LeftOut::Files), false)
         );
     }
 
     #[test]
-    fn reaching_max_entries_stops_with_what_was_found_and_says_so() {
+    fn max_files_also_counts_given_files_and_a_named_file_past_it_is_left_out() {
+        let root = folder();
+        let given: Vec<PathBuf> = (1..=4)
+            .map(|n| touch(root.path(), &format!("{n}.mp4")))
+            .collect();
+        let three = limits(16, 3, 1000);
+
+        let result = expand_with(&given, &three).unwrap();
+
+        assert_eq!(
+            result,
+            outcome(&three, texts(&given[..3]), Some(LeftOut::Files), false)
+        );
+    }
+
+    #[test]
+    fn reaching_max_entries_stops_with_what_was_found_and_says_the_search_was_cut_short() {
         let root = folder();
         let videos: Vec<String> = ["a.mp4", "b.mp4"]
             .iter()
@@ -663,7 +728,7 @@ mod tests {
 
         let result = expand_with(&[root.path().to_owned()], &limits(16, 100, 3)).unwrap();
 
-        assert!(result.truncated, "{result:?}");
+        assert_eq!(result.left_out, Some(LeftOut::Entries), "{result:?}");
         for file in &result.files {
             assert!(
                 videos.contains(file),
@@ -685,65 +750,45 @@ mod tests {
 
         assert_eq!(
             folder_first,
-            Expanded {
-                files: texts(&[a.clone(), b.clone(), c.clone()]),
-                truncated: false
-            }
+            complete(texts(&[a.clone(), b.clone(), c.clone()]))
         );
-        assert_eq!(
-            file_first,
-            Expanded {
-                files: texts(&[b, a, c]),
-                truncated: false
-            }
-        );
+        assert_eq!(file_first, complete(texts(&[b, a, c])));
     }
 
     #[test]
-    fn exactly_max_files_in_a_folder_is_not_truncated_and_one_more_is() {
+    fn exactly_max_files_in_a_folder_leaves_nothing_out_and_one_more_is_left_out() {
         let root = folder();
         let three: Vec<PathBuf> = (1..=3)
             .map(|n| touch(root.path(), &format!("{n}.mp4")))
             .collect();
+        let room = limits(16, 3, 1000);
 
-        let exactly = expand_with(&[root.path().to_owned()], &limits(16, 3, 1000)).unwrap();
+        let exactly = expand_with(&[root.path().to_owned()], &room).unwrap();
         touch(root.path(), "4.mp4");
-        let one_more = expand_with(&[root.path().to_owned()], &limits(16, 3, 1000)).unwrap();
+        let one_more = expand_with(&[root.path().to_owned()], &room).unwrap();
 
+        assert_eq!(exactly, outcome(&room, texts(&three), None, false));
         assert_eq!(
-            exactly,
-            Expanded {
-                files: texts(&three),
-                truncated: false
-            }
+            one_more,
+            outcome(&room, texts(&three), Some(LeftOut::Files), false)
         );
-        assert_eq!(one_more.files.len(), 3, "{:?}", one_more.files);
-        assert!(one_more.truncated);
     }
 
     #[test]
-    fn exactly_max_files_given_is_not_truncated_and_one_more_is() {
+    fn exactly_max_files_given_leaves_nothing_out_and_one_more_is_left_out() {
         let root = folder();
         let four: Vec<PathBuf> = (1..=4)
             .map(|n| touch(root.path(), &format!("{n}.mp4")))
             .collect();
+        let room = limits(16, 3, 1000);
 
-        let exactly = expand_with(&four[..3], &limits(16, 3, 1000)).unwrap();
-        let one_more = expand_with(&four, &limits(16, 3, 1000)).unwrap();
+        let exactly = expand_with(&four[..3], &room).unwrap();
+        let one_more = expand_with(&four, &room).unwrap();
 
-        assert_eq!(
-            exactly,
-            Expanded {
-                files: texts(&four[..3]),
-                truncated: false
-            }
-        );
+        assert_eq!(exactly, outcome(&room, texts(&four[..3]), None, false));
         assert_eq!(
             one_more,
-            Expanded {
-                files: texts(&four[..3]),
-                truncated: true
-            }
+            outcome(&room, texts(&four[..3]), Some(LeftOut::Files), false)
         );
     }
 
@@ -752,18 +797,12 @@ mod tests {
         let root = folder();
         let a = touch(root.path(), "a.mp4");
         let b = touch(root.path(), "b.mp4");
-
         // Two distinct files and room for two.
-        let result =
-            expand_with(&[a.clone(), root.path().to_owned()], &limits(16, 2, 1000)).unwrap();
+        let room = limits(16, 2, 1000);
 
-        assert_eq!(
-            result,
-            Expanded {
-                files: texts(&[a, b]),
-                truncated: false
-            }
-        );
+        let result = expand_with(&[a.clone(), root.path().to_owned()], &room).unwrap();
+
+        assert_eq!(result, outcome(&room, texts(&[a, b]), None, false));
     }
 
     #[test]
@@ -786,13 +825,7 @@ mod tests {
 
         let result = expanded(std::slice::from_ref(&hidden));
 
-        assert_eq!(
-            result,
-            Expanded {
-                files: texts(&[hidden]),
-                truncated: false
-            }
-        );
+        assert_eq!(result, complete(texts(&[hidden])));
     }
 
     // ----- .ts files (issue #82) -----
@@ -836,13 +869,7 @@ mod tests {
 
         let result = expanded(&given);
 
-        assert_eq!(
-            result,
-            Expanded {
-                files: texts(&given),
-                truncated: false
-            }
-        );
+        assert_eq!(result, complete(texts(&given)));
     }
 
     #[test]
@@ -912,13 +939,7 @@ mod tests {
 
         let result = expanded(&[root.path().to_owned(), link]);
 
-        assert_eq!(
-            result,
-            Expanded {
-                files: texts(&[a, b]),
-                truncated: false
-            }
-        );
+        assert_eq!(result, complete(texts(&[a, b])));
     }
 
     #[test]
@@ -955,19 +976,11 @@ mod tests {
         let dotted_a = root.path().join(".").join("a.mp4");
 
         // Two distinct files and room for two.
-        let result = expand_with(
-            &[dotted_a.clone(), root.path().to_owned()],
-            &limits(16, 2, 1000),
-        )
-        .unwrap();
+        let room = limits(16, 2, 1000);
 
-        assert_eq!(
-            result,
-            Expanded {
-                files: texts(&[dotted_a, b]),
-                truncated: false
-            }
-        );
+        let result = expand_with(&[dotted_a.clone(), root.path().to_owned()], &room).unwrap();
+
+        assert_eq!(result, outcome(&room, texts(&[dotted_a, b]), None, false));
     }
 
     #[cfg(unix)]
@@ -987,5 +1000,188 @@ mod tests {
             result.files,
             texts(&[link.join("film.mp4"), link.join("season").join("clip.mkv")])
         );
+    }
+
+    // ----- what was left out (issue #81) -----
+
+    #[test]
+    fn a_folder_with_more_videos_than_fit_keeps_the_first_in_sorted_order() {
+        let root = folder();
+        // Created out of order and in mixed case, so that neither the order of creation nor the
+        // order the system lists them in can pass for the sorted one.
+        for name in [
+            "z.mp4", "M.mp4", "y.mkv", "k.mov", "b.mp4", "Q.mp4", "x.mp4", "a.mp4", "e.mp4",
+            "C.mp4", "w.mp4", "f.mp4",
+        ] {
+            touch(root.path(), name);
+        }
+        let three = limits(16, 3, 1000);
+
+        let result = expand_with(&[root.path().to_owned()], &three).unwrap();
+
+        let first = ["a.mp4", "b.mp4", "C.mp4"].map(|name| root.path().join(name));
+        assert_eq!(
+            result,
+            outcome(&three, texts(&first), Some(LeftOut::Files), false)
+        );
+    }
+
+    #[test]
+    fn a_second_folder_fills_the_room_left_with_its_first_files_in_sorted_order() {
+        let first = folder();
+        let only = touch(first.path(), "only.mp4");
+        let second = folder();
+        for name in ["z.mp4", "m.mp4", "a.mp4", "b.mp4", "y.mp4"] {
+            touch(second.path(), name);
+        }
+        let three = limits(16, 3, 1000);
+
+        let result =
+            expand_with(&[first.path().to_owned(), second.path().to_owned()], &three).unwrap();
+
+        let kept = [
+            only,
+            second.path().join("a.mp4"),
+            second.path().join("b.mp4"),
+        ];
+        assert_eq!(
+            result,
+            outcome(&three, texts(&kept), Some(LeftOut::Files), false)
+        );
+    }
+
+    #[test]
+    fn exactly_max_entries_leaves_nothing_out_and_one_more_stops_the_search() {
+        let root = folder();
+        let videos: Vec<String> = ["a.mp4", "b.mp4", "c.mp4"]
+            .iter()
+            .map(|name| text(&touch(root.path(), name)))
+            .collect();
+        let three_entries = limits(16, 100, 3);
+
+        let exactly = expand_with(&[root.path().to_owned()], &three_entries).unwrap();
+        touch(root.path(), "notes.txt");
+        let one_more = expand_with(&[root.path().to_owned()], &three_entries).unwrap();
+
+        assert_eq!(
+            exactly,
+            outcome(&three_entries, videos.clone(), None, false)
+        );
+        assert_eq!(one_more.left_out, Some(LeftOut::Entries), "{one_more:?}");
+        assert!(!one_more.skipped_deep, "{one_more:?}");
+        for file in &one_more.files {
+            assert!(
+                videos.contains(file),
+                "{file:?} is not a video of the folder"
+            );
+        }
+    }
+
+    #[test]
+    fn where_both_limits_are_hit_entries_wins_because_the_search_was_incomplete() {
+        let root = folder();
+        let videos: Vec<String> = (1..=10)
+            .map(|n| text(&touch(root.path(), &format!("{n:02}.mp4"))))
+            .collect();
+
+        // Five entries looked at, all of them videos: more than the two that fit.
+        let result = expand_with(&[root.path().to_owned()], &limits(16, 2, 5)).unwrap();
+
+        assert_eq!(result.left_out, Some(LeftOut::Entries), "{result:?}");
+        assert_eq!(result.files.len(), 2, "{:?}", result.files);
+        for file in &result.files {
+            assert!(
+                videos.contains(file),
+                "{file:?} is not a video of the folder"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tree_exactly_max_depth_deep_skips_nothing() {
+        let root = folder();
+        let r = root.path();
+        let level0 = touch(r, "0.mp4");
+        let level1 = touch(r, "d1/1.mp4");
+        let level2 = touch(r, "d1/d2/2.mp4");
+        let two_levels = limits(2, 100, 1000);
+
+        let result = expand_with(&[r.to_owned()], &two_levels).unwrap();
+
+        assert_eq!(
+            result,
+            outcome(&two_levels, texts(&[level0, level1, level2]), None, false)
+        );
+    }
+
+    #[test]
+    fn an_empty_folder_below_max_depth_is_also_a_folder_not_entered() {
+        let root = folder();
+        let r = root.path();
+        let level2 = touch(r, "d1/d2/2.mp4");
+        fs::create_dir_all(r.join("d1").join("d2").join("d3")).unwrap();
+
+        let result = expand_with(&[r.to_owned()], &limits(2, 100, 1000)).unwrap();
+
+        assert_eq!(result.files, texts(&[level2]));
+        assert!(result.skipped_deep, "{result:?}");
+        assert_eq!(result.left_out, None);
+    }
+
+    #[test]
+    fn expand_with_reports_the_limits_it_was_given() {
+        let root = folder();
+        let film = touch(root.path(), "film.mp4");
+        let given = limits(5, 7, 100);
+
+        let result = expand_with(&[root.path().to_owned()], &given).unwrap();
+
+        assert_eq!(result.max_files, 7);
+        assert_eq!(result.max_depth, 5);
+        assert_eq!(result, outcome(&given, texts(&[film]), None, false));
+    }
+
+    #[test]
+    fn expand_paths_reports_10_000_files_and_16_levels() {
+        let root = folder();
+        touch(root.path(), "film.mp4");
+
+        let result = expanded(&[root.path().to_owned()]);
+
+        assert_eq!(result.max_files, 10_000);
+        assert_eq!(result.max_depth, 16);
+    }
+
+    #[test]
+    fn in_json_left_out_is_null_files_or_entries_and_there_are_only_the_five_keys() {
+        for (label, left_out, json) in [
+            ("None", None, serde_json::Value::Null),
+            ("Files", Some(LeftOut::Files), serde_json::json!("files")),
+            (
+                "Entries",
+                Some(LeftOut::Entries),
+                serde_json::json!("entries"),
+            ),
+        ] {
+            let value = Expanded {
+                files: Vec::new(),
+                left_out,
+                skipped_deep: false,
+                max_files: 2_500,
+                max_depth: 5,
+            };
+
+            assert_eq!(
+                serde_json::to_value(&value).unwrap(),
+                serde_json::json!({
+                    "files": [],
+                    "leftOut": json,
+                    "skippedDeep": false,
+                    "maxFiles": 2_500,
+                    "maxDepth": 5,
+                }),
+                "{label}"
+            );
+        }
     }
 }
