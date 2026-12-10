@@ -44,6 +44,15 @@ pub fn cache_key(path: &str, size: u64, modified_ms: u64) -> String {
     format!("{hash:016x}")
 }
 
+/// One line that says which file the previews in a cache folder are of.
+///
+/// [`cache_key`] names the folder, but it is a short hash: a file name can be made up that has
+/// the key of another file. The stamp tells the two apart.
+pub fn source_stamp(path: &str, size: u64, modified_ms: u64) -> String {
+    // As Rust writes a string in its source, which leaves no line break as it is.
+    format!("{size} {modified_ms} {path:?}")
+}
+
 /// A duration that can be divided up: known, finite and above zero.
 fn usable(duration: Option<f64>) -> Option<f64> {
     duration.filter(|seconds| seconds.is_finite() && *seconds > 0.0)
@@ -161,6 +170,12 @@ mod tests {
     //! 4. The same input gives the same key: `cache_key()` twice.
     //! 5. A change of the path, the size or the modification time alone gives another key:
     //!    `cache_key()`.
+    //!
+    //! `source_stamp` (issue #91)
+    //! 12. A change of the path, the size or the modification time alone gives another stamp:
+    //!     `source_stamp()`.
+    //! 13. It is one line whatever the path holds, and does not mix up a path with the numbers
+    //!     before it: `source_stamp()`.
     //!
     //! `poster_time`
     //! 6. A tenth of the duration, at most 60 seconds: return value for 20, 0.5, 599, 600, 601
@@ -328,6 +343,41 @@ mod tests {
         ] {
             assert_ne!(other, base, "{what}");
         }
+    }
+
+    #[test]
+    fn a_change_of_path_size_or_time_alone_gives_another_stamp() {
+        let base = source_stamp("/videos/film.mkv", 1_000, 2_000);
+
+        assert_eq!(source_stamp("/videos/film.mkv", 1_000, 2_000), base);
+        for other in [
+            source_stamp("/videos/film2.mkv", 1_000, 2_000),
+            source_stamp("/videos/film.mkv", 1_001, 2_000),
+            source_stamp("/videos/film.mkv", 1_000, 2_001),
+            source_stamp("/videos/film.mkv", 2_000, 1_000),
+        ] {
+            assert_ne!(other, base);
+        }
+    }
+
+    #[test]
+    fn a_stamp_is_one_line_whatever_the_path_holds() {
+        for path in [
+            "",
+            "/a\nb.mkv",
+            "/a\r\nb.mkv",
+            "/a\\nb.mkv",
+            "/ü \"x\".mkv",
+            "2 /x",
+        ] {
+            let stamp = source_stamp(path, 1, 2);
+            assert_eq!(stamp.lines().collect::<Vec<_>>(), [&stamp], "{path:?}");
+        }
+        assert_ne!(
+            source_stamp("/a\nb.mkv", 1, 2),
+            source_stamp("/a\\nb.mkv", 1, 2)
+        );
+        assert_ne!(source_stamp("2 x", 1, 2), source_stamp("x", 1, 22));
     }
 
     // ----- poster_time -----

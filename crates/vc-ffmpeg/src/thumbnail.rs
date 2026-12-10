@@ -25,8 +25,9 @@ pub struct Thumbnails {
 /// The poster's file name in a cache folder.
 const POSTER_NAME: &str = "poster.jpg";
 
-/// The file that marks a cache folder as finished. It lists the strip's file names, one per
-/// line; a folder without it holds the leftovers of a run that was interrupted.
+/// The file that marks a cache folder as finished. Its first line says which file the pictures
+/// are of, the others list the strip's file names; a folder without it holds the leftovers of a
+/// run that was interrupted.
 const COMPLETE_NAME: &str = "complete";
 
 /// The file name of strip frame `index`.
@@ -206,12 +207,14 @@ fn write_frame(
 /// other. `Ok(None)` means it was cancelled; the folder is then not marked as finished.
 ///
 /// `duration` is the length of the file in seconds, if known; it decides where the frames are
-/// taken.
+/// taken. `stamp` is one line that says which file it is
+/// ([`vc_core::preview::source_stamp`]), for [`cached`].
 pub fn generate(
     ffmpeg: &Path,
     source: &Path,
     duration: Option<f64>,
     dir: &Path,
+    stamp: &str,
     cancel: &CancelToken,
 ) -> Result<Option<Thumbnails>, FfmpegError> {
     create_folder(dir).map_err(|source| FfmpegError::Io {
@@ -275,25 +278,32 @@ pub fn generate(
         }
     }
 
-    store(dir, COMPLETE_NAME, names.join("\n").as_bytes())?;
+    let complete: Vec<&str> = [stamp]
+        .into_iter()
+        .chain(names.iter().map(String::as_str))
+        .collect();
+    store(dir, COMPLETE_NAME, complete.join("\n").as_bytes())?;
     Ok(Some(Thumbnails {
         poster: dir.join(POSTER_NAME),
         strip: names.iter().map(|name| dir.join(name)).collect(),
     }))
 }
 
-/// The pictures in `dir`, if an earlier [`generate`] finished there and they are all still
-/// in place, the files themselves and not links to some.
-pub fn cached(dir: &Path) -> Option<Thumbnails> {
+/// The pictures in `dir`, if an earlier [`generate`] finished there for the file that `stamp`
+/// says, and they are all still in place, the files themselves and not links to some.
+pub fn cached(dir: &Path, stamp: &str) -> Option<Thumbnails> {
     let is_file = |path: &Path| is_real(path, fs::Metadata::is_file);
     let complete = dir.join(COMPLETE_NAME);
     let poster = dir.join(POSTER_NAME);
     if !is_real(dir, fs::Metadata::is_dir) || !is_file(&complete) || !is_file(&poster) {
         return None;
     }
-    let listed = fs::read_to_string(complete).ok()?;
-    let strip: Vec<PathBuf> = listed
-        .lines()
+    let complete = fs::read_to_string(complete).ok()?;
+    let mut lines = complete.lines();
+    if lines.next() != Some(stamp) {
+        return None;
+    }
+    let strip: Vec<PathBuf> = lines
         // INVARIANT: only names of strip frames are joined to the folder. The file could have
         // been changed by anyone, and a name like `../x` must not lead out of the folder.
         .filter(|name| is_strip_name(name))
@@ -333,11 +343,13 @@ mod tests {
     //!     the folder: `strip` of the returned `Thumbnails`.
     //! 12. A `complete` that lists no frame is an entry with an empty strip: returned
     //!     `Thumbnails`.
+    //! 28. An entry that is of another file is none, and neither is one that says nothing about
+    //!     its file, as they were written once (issue #91): `None`.
     //!
     //! `generate` (fake ffmpeg)
     //! 13. A poster and 20 strip frames are made one after another and leave no `.part` file,
     //!     each with `frame_args` at `poster_time` / `strip_times` and the poster or strip
-    //!     height, into a folder that is created; `complete` lists the strip files; `cached`
+    //!     height, into a folder that is created; `complete` says which file it is and lists the strip files; `cached`
     //!     then returns the same: returned `Thumbnails`, arguments of every run in order, runs
     //!     that overlapped, file contents, lines of `complete`, `.part` files left, `cached()`.
     //! 14. Every run is niced by 10 (low priority): niceness each run reports.
@@ -432,11 +444,16 @@ mod tests {
             .collect()
     }
 
-    /// The lines of `dir/complete`, or `None` when there is no such file.
+    /// What the tests call the file the pictures are of.
+    const STAMP: &str = "12 34 \"/videos/film.mkv\"";
+
+    /// The names in `dir/complete`, or `None` when there is no such file.
     #[cfg(unix)]
     fn complete_lines(dir: &Path) -> Option<Vec<String>> {
         let text = fs::read_to_string(dir.join("complete")).ok()?;
-        Some(text.lines().map(str::to_owned).collect())
+        let mut lines = text.lines().map(str::to_owned);
+        assert_eq!(lines.next().as_deref(), Some(STAMP));
+        Some(lines.collect())
     }
 
     /// The names of the `.part` files in `dir`; none when there is no `dir`.
@@ -587,7 +604,7 @@ mod tests {
         for name in strips {
             fs::write(dir.path().join(name), b"frame").unwrap();
         }
-        fs::write(dir.path().join("complete"), listed).unwrap();
+        fs::write(dir.path().join("complete"), format!("{STAMP}\n{listed}")).unwrap();
         dir
     }
 
@@ -599,7 +616,7 @@ mod tests {
         );
         let at = dir.path();
 
-        let found = cached(at);
+        let found = cached(at, STAMP);
 
         assert_eq!(
             found,
@@ -626,15 +643,15 @@ mod tests {
         let listed_missing = cache_entry(&strips, "strip-00.jpg\nstrip-01.jpg\nstrip-02.jpg\n");
         let gone = tempfile::tempdir().unwrap();
 
-        assert_eq!(cached(no_complete.path()), None, "no complete");
-        assert_eq!(cached(no_poster.path()), None, "no poster");
+        assert_eq!(cached(no_complete.path(), STAMP), None, "no complete");
+        assert_eq!(cached(no_poster.path(), STAMP), None, "no poster");
         assert_eq!(
-            cached(listed_missing.path()),
+            cached(listed_missing.path(), STAMP),
             None,
             "strip-02.jpg is missing"
         );
         assert_eq!(
-            cached(&gone.path().join("thumbs").join("0123456789abcdef")),
+            cached(&gone.path().join("thumbs").join("0123456789abcdef"), STAMP),
             None
         );
     }
@@ -676,9 +693,10 @@ mod tests {
             ]
             .map(str::to_owned),
         );
+        listed.insert(0, STAMP.to_owned());
         fs::write(entry.join("complete"), listed.join("\n")).unwrap();
 
-        let found = cached(&entry).expect("an entry: the odd names do not count");
+        let found = cached(&entry, STAMP).expect("an entry: the odd names do not count");
 
         assert_eq!(found.poster, entry.join("poster.jpg"));
         assert_eq!(found.strip, vec![entry.join("strip-00.jpg")]);
@@ -688,7 +706,7 @@ mod tests {
     fn a_complete_entry_without_frames_has_an_empty_strip() {
         let dir = cache_entry(&[], "");
 
-        let found = cached(dir.path());
+        let found = cached(dir.path(), STAMP);
 
         assert_eq!(
             found,
@@ -697,6 +715,18 @@ mod tests {
                 strip: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn an_entry_of_another_file_is_none() {
+        let dir = cache_entry(&["strip-00.jpg"], "strip-00.jpg");
+        assert!(cached(dir.path(), STAMP).is_some(), "premise: an entry");
+
+        assert_eq!(cached(dir.path(), "12 34 \"/videos/other.mkv\""), None);
+        for nothing_said in ["strip-00.jpg", ""] {
+            fs::write(dir.path().join("complete"), nothing_said).unwrap();
+            assert_eq!(cached(dir.path(), STAMP), None, "{nothing_said:?}");
+        }
     }
 
     // ----- generate, with a fake ffmpeg -----
@@ -876,6 +906,7 @@ printf '\377\330\377\340fake'
                 &fake.source,
                 duration,
                 &fake.out,
+                STAMP,
                 &CancelToken::default(),
             )
             .unwrap_or_else(|error| panic!("{error}: {:?}", error.detail()))
@@ -915,7 +946,7 @@ printf '\377\330\377\340fake'
             }
             assert_eq!(complete_lines(&fake.out), Some(names));
             assert_eq!(part_files(&fake.out), Vec::<String>::new());
-            assert_eq!(cached(&fake.out), found);
+            assert_eq!(cached(&fake.out, STAMP), found);
         }
 
         #[test]
@@ -951,6 +982,7 @@ printf '\377\330\377\340fake'
                 &fake.source,
                 Some(7200.0),
                 &fake.out,
+                STAMP,
                 &CancelToken::default(),
             );
 
@@ -989,6 +1021,7 @@ printf '\377\330\377\340fake'
                 &fake.source,
                 Some(7200.0),
                 &fake.out,
+                STAMP,
                 &cancel,
             );
 
@@ -1010,7 +1043,14 @@ printf '\377\330\377\340fake'
                 cancel.clone(),
             );
             thread::spawn(move || {
-                let _ = sender.send(generate(&program, &source, Some(7200.0), &out, &token));
+                let _ = sender.send(generate(
+                    &program,
+                    &source,
+                    Some(7200.0),
+                    &out,
+                    STAMP,
+                    &token,
+                ));
             });
             // The poster and strip-00 to strip-02 are done; strip-03 hangs.
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -1031,7 +1071,7 @@ printf '\377\330\377\340fake'
             assert_eq!(runs(&fake).len(), 5, "a frame was made after the cancel");
             assert_eq!(part_files(&fake.out), Vec::<String>::new());
             assert_eq!(complete_lines(&fake.out), None);
-            assert_eq!(cached(&fake.out), None);
+            assert_eq!(cached(&fake.out, STAMP), None);
         }
 
         // ----- generate, poster retry -----
@@ -1043,6 +1083,7 @@ printf '\377\330\377\340fake'
                 &fake.source,
                 duration,
                 &fake.out,
+                STAMP,
                 &CancelToken::default(),
             )
         }
@@ -1124,7 +1165,14 @@ printf '\377\330\377\340fake'
                 cancel.clone(),
             );
             thread::spawn(move || {
-                let _ = sender.send(generate(&program, &source, Some(7200.0), &out, &token));
+                let _ = sender.send(generate(
+                    &program,
+                    &source,
+                    Some(7200.0),
+                    &out,
+                    STAMP,
+                    &token,
+                ));
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             while runs(&fake).is_empty() {
@@ -1173,7 +1221,7 @@ printf '\377\330\377\340fake'
                     let entry = entry.unwrap();
                     assert!(entry.file_type().unwrap().is_file(), "{link}: {entry:?}");
                 }
-                assert_eq!(cached(&fake.out), found, "{link}");
+                assert_eq!(cached(&fake.out, STAMP), found, "{link}");
             }
         }
 
@@ -1203,7 +1251,7 @@ printf '\377\330\377\340fake'
             for link in ["", "poster.jpg", "strip-00.jpg", "complete"] {
                 let fake = fake(&[]);
                 generated(&fake, None).expect("not cancelled");
-                assert!(cached(&fake.out).is_some(), "premise: an entry");
+                assert!(cached(&fake.out, STAMP).is_some(), "premise: an entry");
                 let at = match link {
                     "" => fake.out.clone(),
                     name => fake.out.join(name),
@@ -1212,7 +1260,7 @@ printf '\377\330\377\340fake'
                 fs::rename(&at, &moved).unwrap();
                 symlink(&moved, &at).unwrap();
 
-                assert_eq!(cached(&fake.out), None, "{link:?}");
+                assert_eq!(cached(&fake.out, STAMP), None, "{link:?}");
             }
         }
     }

@@ -41,6 +41,9 @@ use vc_testkit::Clip;
 const FFMPEG: &str = "ffmpeg";
 const FFPROBE: &str = "ffprobe";
 
+/// What the tests call the file the pictures are of.
+const STAMP: &str = "stamp";
+
 /// Writes ten seconds of 320 × 180 test picture at 25 frames per second with a keyframe every
 /// second as an MP4 to `path`, with a 64 × 64 cover picture when `cover` is set.
 fn write_film(path: &Path, cover: bool) {
@@ -114,7 +117,7 @@ fn make(
     out: &Path,
     cancel: &CancelToken,
 ) -> Result<Option<Thumbnails>, FfmpegError> {
-    generate(Path::new(FFMPEG), source, duration, out, cancel)
+    generate(Path::new(FFMPEG), source, duration, out, STAMP, cancel)
 }
 
 /// Width and height from the start-of-frame segment of a JPEG, or `None` when `bytes` is not
@@ -199,6 +202,7 @@ fn an_mp4_with_h264_gives_a_poster_and_a_strip_of_small_jpegs() {
     let listed: Vec<String> = fs::read_to_string(setup.out.join("complete"))
         .expect("a complete file")
         .lines()
+        .skip(1) // the stamp
         .map(str::to_owned)
         .collect();
     let strip_names: Vec<String> = thumbnails
@@ -214,7 +218,7 @@ fn an_mp4_with_h264_gives_a_poster_and_a_strip_of_small_jpegs() {
         "{:?}",
         entries(&setup.out)
     );
-    assert_eq!(cached(&setup.out), Some(thumbnails));
+    assert_eq!(cached(&setup.out, STAMP), Some(thumbnails));
 }
 
 #[test]

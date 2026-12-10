@@ -250,14 +250,14 @@ film runs for two minutes or two hours.
 | never slows an export or the window | one worker thread for all thumbnails (`KeyedWorker` in the shell), one FFmpeg at a time, at low priority (`nice` on macOS and Linux, by its full path and left out where there is none; a priority class on Windows), one decoder thread |
 | can be cancelled | `cancel_thumbnails` drops a waiting file and stops the FFmpeg of the one in work; removing a file from the Library does that, and so does the exit of the app, which waits up to two seconds for it |
 | a flood stays cheap | at most 10,000 files wait, as many as one import takes in; a request past that is dropped, and its file keeps the placeholder |
-| made once | the pictures live in `<cache>/thumbs/<key>/`, the key a hash of the file's path, size and modification time; a `complete` file marks a folder as finished |
+| made once | the pictures live in `<cache>/thumbs/<key>/`, the key a hash of the file's path, size and modification time; a `complete` file marks a folder as finished and names the file, so that one with the same hash does not get its pictures |
 | never half a picture | the app writes `<name>.part`, which is renamed when it is whole |
 | never written through a planted link | FFmpeg prints the picture (at most 8 MiB) and is given no file to write. The app makes `<name>.part` as a new file, which fails where something is in its place, and the renaming replaces a link. A `thumbs/` or key folder that is a link is refused, and so is a cache entry with links in it. Not covered: another program that swaps a folder for a link between that check and the write |
 
 `request_thumbnails` returns at once. The answer is an event, `thumbnails://ready` with the
 paths of the picture files or `thumbnails://failed` with the error, and the UI loads the files
 through Tauri's asset protocol. The protocol serves only what is in its
-scope: `$APPCACHE/thumbs/**`, `$APPCACHE/proxies/**`, the single covers and videos the shell adds,
+scope: `$APPCACHE/thumbs/*/*.jpg`, `$APPCACHE/proxies/**`, the single covers and videos the shell adds,
 and whatever the user drops on the window, which Tauri adds by itself, a folder with all it holds
 (#119).
 

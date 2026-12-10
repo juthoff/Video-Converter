@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
-use vc_core::preview::cache_key;
+use vc_core::preview::{cache_key, source_stamp};
 use vc_ffmpeg::job::CancelToken;
 use vc_ffmpeg::thumbnail::{cached, generate, Thumbnails};
 
@@ -52,6 +52,14 @@ pub fn thumbs_dir(cache_dir: &Path, source: &Path) -> Result<PathBuf, CommandErr
 
 /// The name everything cached for `source` goes by: its `vc_core::preview::cache_key`.
 pub(crate) fn source_key(source: &Path) -> Result<String, CommandError> {
+    identify(source, cache_key)
+}
+
+/// What `name` makes of the path, size and modification time (in milliseconds) of `source`.
+fn identify(
+    source: &Path,
+    name: impl Fn(&str, u64, u64) -> String,
+) -> Result<String, CommandError> {
     let file = fs::metadata(source)?;
     let modified_ms = file
         .modified()
@@ -61,11 +69,7 @@ pub(crate) fn source_key(source: &Path) -> Result<String, CommandError> {
         .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
-    Ok(cache_key(
-        &source.to_string_lossy(),
-        file.len(),
-        modified_ms,
-    ))
+    Ok(name(&source.to_string_lossy(), file.len(), modified_ms))
 }
 
 /// The thumbnails of `source`: from the cache when they are there, otherwise made now with
@@ -78,10 +82,11 @@ pub fn make(
     cancel: &CancelToken,
 ) -> Result<Option<Thumbnails>, CommandError> {
     let dir = thumbs_dir(cache_dir, source)?;
-    if let Some(found) = cached(&dir) {
+    let stamp = identify(source, source_stamp)?;
+    if let Some(found) = cached(&dir, &stamp) {
         return Ok(Some(found));
     }
-    Ok(generate(ffmpeg, source, duration, &dir, cancel)?)
+    Ok(generate(ffmpeg, source, duration, &dir, &stamp, cancel)?)
 }
 
 #[cfg(test)]
@@ -110,6 +115,8 @@ mod tests {
     //!    complete: `Err`, `complete` exists.
     //! 9. Without a cache entry and with a cancelled token there are no thumbnails: `Ok(None)`.
     //! 10. A missing source is an I/O error: `kind`.
+    //! 11. A cache entry that says it is of another file is not used (issue #91): `Err`, since
+    //!     FFmpeg does not exist.
 
     use super::*;
     use crate::error::CommandError;
@@ -257,7 +264,13 @@ mod tests {
         for name in ["poster.jpg", "strip-00.jpg", "strip-01.jpg"] {
             fs::write(dir.join(name), b"\xFF\xD8").unwrap();
         }
-        fs::write(dir.join("complete"), "strip-00.jpg\nstrip-01.jpg\n").unwrap();
+        let stamp = source_stamp(
+            setup.source.to_str().unwrap(),
+            6,
+            modified_ms(&setup.source),
+        );
+        let listed = format!("{stamp}\nstrip-00.jpg\nstrip-01.jpg\n");
+        fs::write(dir.join("complete"), listed).unwrap();
 
         let found = make(
             &setup.cache,
@@ -274,6 +287,26 @@ mod tests {
                 strip: vec![dir.join("strip-00.jpg"), dir.join("strip-01.jpg")],
             }))
         );
+    }
+
+    #[test]
+    fn a_cache_entry_of_another_file_is_not_used() {
+        let setup = setup(b"a film");
+        let dir = dir_of(&setup);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("poster.jpg"), b"\xFF\xD8").unwrap();
+        let stamp = source_stamp("/videos/other.mkv", 6, modified_ms(&setup.source));
+        fs::write(dir.join("complete"), stamp).unwrap();
+
+        let result = make(
+            &setup.cache,
+            &setup.no_ffmpeg,
+            &setup.source,
+            Some(10.0),
+            &CancelToken::default(),
+        );
+
+        assert!(result.is_err(), "{result:?}");
     }
 
     #[test]

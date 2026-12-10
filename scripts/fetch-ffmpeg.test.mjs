@@ -99,9 +99,9 @@
  *     ui/src/backend.ts, `@tauri-apps/plugin-dialog` in package.json.
  * 47. src-tauri/Cargo.toml enables tauri's `protocol-asset` feature, which thumbnails reach the
  *     UI through: `features` of the `tauri` dependency.
- * 48. src-tauri/tauri.conf.json turns the asset protocol on for the thumbnail and the proxy
- *     cache only (`$APPCACHE/thumbs/**`, `$APPCACHE/proxies/**`):
- *     `app.security.assetProtocol.enable` and `scope`.
+ * 48. src-tauri/tauri.conf.json turns the asset protocol on for the pictures of the thumbnail
+ *     cache and for the proxy cache only (what Tauri makes of the patterns is tested in
+ *     src-tauri/tests/asset_scope.rs): `app.security.assetProtocol.enable` and `scope`.
  * 49. The CSP still lets images come from the asset protocol (`asset:` and
  *     `http://asset.localhost`): tokens of the `img-src` directive. (The capability list stays
  *     as it is: scenario 45.)
@@ -1132,7 +1132,7 @@ describe("the repository's files", () => {
 
     const assetProtocol = config.app.security.assetProtocol;
     assert.equal(assetProtocol?.enable, true, `assetProtocol: ${JSON.stringify(assetProtocol) ?? "absent"}`);
-    assert.deepEqual(assetProtocol.scope, ["$APPCACHE/thumbs/**", "$APPCACHE/proxies/**"]);
+    assert.deepEqual(assetProtocol.scope, ["$APPCACHE/thumbs/*/*.jpg", "$APPCACHE/proxies/**"]);
   });
 
   it("the CSP still lets images come from the asset protocol", async () => {
