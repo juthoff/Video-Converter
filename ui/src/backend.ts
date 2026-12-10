@@ -12,7 +12,8 @@ export type ErrorKind =
   | "ffmpeg_not_found"
   | "ffmpeg_too_old"
   | "ffmpeg_missing_encoder"
-  | "ffmpeg_unusable";
+  | "ffmpeg_unusable"
+  | "media_unreadable";
 
 /**
  * What every function of this module rejects with. Mirrors `CommandError` in

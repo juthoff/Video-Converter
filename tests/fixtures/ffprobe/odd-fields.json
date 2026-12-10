@@ -1,0 +1,68 @@
+{
+    "streams": [
+        {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "codec_tag_string": "",
+            "width": 640,
+            "height": 360,
+            "pix_fmt": "yuv420p10le",
+            "r_frame_rate": "0/0",
+            "avg_frame_rate": "0/0",
+            "duration": "N/A",
+            "bit_rate": "N/A",
+            "bits_per_raw_sample": "N/A",
+            "disposition": {
+                "default": 0,
+                "original": 1,
+                "comment": 1,
+                "attached_pic": 0
+            }
+        },
+        {
+            "index": 1,
+            "codec_type": "audio",
+            "codec_tag_string": "[0][0][0][0]",
+            "sample_rate": "N/A",
+            "r_frame_rate": "0/0",
+            "avg_frame_rate": "0/0",
+            "tags": {
+                "language": "und",
+                "title": "Commentary"
+            }
+        },
+        {
+            "index": 2,
+            "codec_name": "mpeg2video",
+            "codec_type": "video",
+            "codec_tag_string": "[0][0][0][0]",
+            "width": 720,
+            "height": 576,
+            "pix_fmt": "nv12",
+            "r_frame_rate": "24000/1001",
+            "avg_frame_rate": "0/0",
+            "bits_per_raw_sample": "0",
+            "disposition": {
+                "default": 1
+            }
+        },
+        {
+            "index": 3,
+            "codec_name": "ttf",
+            "codec_type": "attachment",
+            "codec_tag_string": "[0][0][0][0]",
+            "tags": {
+                "filename": "font.ttf",
+                "mimetype": "font/ttf"
+            }
+        }
+    ],
+    "format": {
+        "filename": "odd-fields.mkv",
+        "nb_streams": 4,
+        "format_name": "matroska,webm",
+        "duration": "N/A",
+        "size": "N/A"
+    }
+}

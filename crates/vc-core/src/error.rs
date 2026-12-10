@@ -28,13 +28,15 @@ pub enum ErrorKind {
     FfmpegMissingEncoder,
     /// A file named like FFmpeg was found but does not run as FFmpeg.
     FfmpegUnusable,
+    /// The file is not media the app can read.
+    MediaUnreadable,
 }
 
 impl ErrorKind {
     /// Every kind, for tests and documentation that must cover all of them.
     // Not compiler-checked: a new variant must be added here by hand, and to the `ErrorKind`
     // union in `ui/src/backend.ts`.
-    pub const ALL: [ErrorKind; 7] = [
+    pub const ALL: [ErrorKind; 8] = [
         ErrorKind::InvalidArgument,
         ErrorKind::Io,
         ErrorKind::Internal,
@@ -42,6 +44,7 @@ impl ErrorKind {
         ErrorKind::FfmpegTooOld,
         ErrorKind::FfmpegMissingEncoder,
         ErrorKind::FfmpegUnusable,
+        ErrorKind::MediaUnreadable,
     ];
 
     /// The name this kind has on the wire and in logs.
@@ -54,6 +57,7 @@ impl ErrorKind {
             ErrorKind::FfmpegTooOld => "ffmpeg_too_old",
             ErrorKind::FfmpegMissingEncoder => "ffmpeg_missing_encoder",
             ErrorKind::FfmpegUnusable => "ffmpeg_unusable",
+            ErrorKind::MediaUnreadable => "media_unreadable",
         }
     }
 }
@@ -88,13 +92,13 @@ mod tests {
     //! 3. Wire names are unique: `as_str()` over `ErrorKind::ALL`.
     //! 4. A kind displays as its wire name: `to_string()`.
     //! 5. An invalid argument keeps its message: `CoreError::kind()`, `to_string()`.
-    //! 6. `ALL` lists every kind, the FFmpeg kinds included: length and members of
-    //!    `ErrorKind::ALL`.
+    //! 6. `ALL` lists every kind, the FFmpeg kinds and `media_unreadable` included: length and
+    //!    members of `ErrorKind::ALL`.
 
     use super::*;
     use std::collections::HashSet;
 
-    const WIRE_NAMES: [(ErrorKind, &str); 7] = [
+    const WIRE_NAMES: [(ErrorKind, &str); 8] = [
         (ErrorKind::InvalidArgument, "invalid_argument"),
         (ErrorKind::Io, "io"),
         (ErrorKind::Internal, "internal"),
@@ -102,6 +106,7 @@ mod tests {
         (ErrorKind::FfmpegTooOld, "ffmpeg_too_old"),
         (ErrorKind::FfmpegMissingEncoder, "ffmpeg_missing_encoder"),
         (ErrorKind::FfmpegUnusable, "ffmpeg_unusable"),
+        (ErrorKind::MediaUnreadable, "media_unreadable"),
     ];
 
     #[test]

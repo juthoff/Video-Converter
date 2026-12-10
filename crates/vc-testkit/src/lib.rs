@@ -8,7 +8,7 @@
 //! let source = vc_testkit::clip(vc_testkit::Clip::MkvH264Ac3);
 //! ```
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -44,6 +44,60 @@ pub enum Clip {
     M4aAac,
     /// MP4, H.264 only, faststart: no audio stream.
     Mp4H264NoAudio,
+    /// MP4, faststart, with everything a real film file carries: H.264, two AAC tracks
+    /// (`eng`, the default, and `deu`), a `mov_text` subtitle (`eng`), the container tags
+    /// `title` = "Rich clip" and `artist` = "vc-testkit", the chapters "Opening" (0–1 s) and
+    /// "Ending" (1–2 s), and an MJPEG cover picture (disposition `attached_pic`). The chapters
+    /// make the MP4 muxer add a chapter text track, which ffprobe lists as a `bin_data` stream.
+    Mp4Rich,
+    /// MP4, H.264 + AAC, written as fragments (`frag_keyframe+empty_moov+default_base_moof`):
+    /// an empty `moov` with `mvex` up front, then `moof`/`mdat` pairs and an `mfra` at the end.
+    Mp4Fragmented,
+}
+
+/// The streams [`Clip::Mp4Rich`] has besides its main video and audio.
+const RICH_OTHER_STREAMS: [(&str, &str); 4] = [
+    ("video", "mjpeg"),
+    ("audio", "aac"),
+    ("subtitle", "mov_text"),
+    ("data", "bin_data"),
+];
+
+/// Container tags and chapters of [`Clip::Mp4Rich`], in FFmpeg's metadata file format.
+const RICH_METADATA: &str = ";FFMETADATA1
+title=Rich clip
+artist=vc-testkit
+
+[CHAPTER]
+TIMEBASE=1/1000
+START=0
+END=1000
+title=Opening
+
+[CHAPTER]
+TIMEBASE=1/1000
+START=1000
+END=2000
+title=Ending
+";
+
+/// The subtitles of [`Clip::Mp4Rich`].
+const RICH_SUBTITLES: &str = "1
+00:00:00,000 --> 00:00:01,000
+Hello
+
+2
+00:00:01,000 --> 00:00:02,000
+Goodbye
+";
+
+/// A text file a recipe reads besides FFmpeg's test sources. [`generate`] writes it next to the
+/// clip under a `.part` name and removes it when FFmpeg is done.
+#[derive(Debug, Clone, Copy)]
+struct SideInput {
+    /// The FFmpeg demuxer that reads it; named explicitly because the file ends in `.part`.
+    demuxer: &'static str,
+    contents: &'static str,
 }
 
 /// What a clip contains, in the words `ffprobe` uses.
@@ -55,12 +109,19 @@ pub struct ClipSpec {
     /// Codec name of the audio stream, if there is one.
     pub audio: Option<&'static str>,
     /// For MP4-family files: whether the index (`moov`) comes before the media data. `None`
-    /// for containers where the question does not arise.
+    /// for containers where the question does not arise. A fragmented file counts as
+    /// faststart: its (empty) `moov` comes before the first `mdat`.
     pub faststart: Option<bool>,
+    /// Whether the file is written as fragments: `moof` boxes at the top level and an `mvex`
+    /// box in `moov`. Only ever `true` for MP4-family files.
+    pub fragmented: bool,
+    /// The streams besides the main video and audio, as `(codec_type, codec_name)` in the words
+    /// `ffprobe` uses, in no particular order. Empty for most clips.
+    pub other_streams: &'static [(&'static str, &'static str)],
 }
 
 impl Clip {
-    pub const ALL: [Clip; 8] = [
+    pub const ALL: [Clip; 10] = [
         Clip::Mp4H264Aac,
         Clip::Mp4H264AacNoFaststart,
         Clip::M4vH264Aac,
@@ -69,6 +130,8 @@ impl Clip {
         Clip::AviMpeg4Mp2,
         Clip::M4aAac,
         Clip::Mp4H264NoAudio,
+        Clip::Mp4Rich,
+        Clip::Mp4Fragmented,
     ];
 
     pub fn spec(self) -> ClipSpec {
@@ -81,12 +144,20 @@ impl Clip {
             Clip::AviMpeg4Mp2 => ("avi", Some("mpeg4"), Some("mp2"), None),
             Clip::M4aAac => ("m4a", None, Some("aac"), Some(true)),
             Clip::Mp4H264NoAudio => ("mp4", Some("h264"), None, Some(true)),
+            Clip::Mp4Rich => ("mp4", Some("h264"), Some("aac"), Some(true)),
+            Clip::Mp4Fragmented => ("mp4", Some("h264"), Some("aac"), Some(true)),
+        };
+        let other_streams: &'static [(&'static str, &'static str)] = match self {
+            Clip::Mp4Rich => &RICH_OTHER_STREAMS,
+            _ => &[],
         };
         ClipSpec {
             extension,
             video,
             audio,
             faststart,
+            fragmented: self == Clip::Mp4Fragmented,
+            other_streams,
         }
     }
 
@@ -101,18 +172,41 @@ impl Clip {
             Clip::AviMpeg4Mp2 => "avi-mpeg4-mp2",
             Clip::M4aAac => "m4a-aac",
             Clip::Mp4H264NoAudio => "mp4-h264-no-audio",
+            Clip::Mp4Rich => "mp4-rich",
+            Clip::Mp4Fragmented => "mp4-fragmented",
         };
         format!("{name}.v{RECIPE_VERSION}.{}", self.spec().extension)
     }
 
-    /// The FFmpeg arguments that produce this clip, without the output file.
+    /// The text files the recipe reads, in the order [`Clip::recipe`] expects their paths.
+    fn side_inputs(self) -> &'static [SideInput] {
+        match self {
+            Clip::Mp4Rich => &[
+                SideInput {
+                    demuxer: "ffmetadata",
+                    contents: RICH_METADATA,
+                },
+                SideInput {
+                    demuxer: "srt",
+                    contents: RICH_SUBTITLES,
+                },
+            ],
+            _ => &[],
+        }
+    }
+
+    /// The FFmpeg arguments that produce this clip, without the output file. `side_inputs`
+    /// are the paths of the files [`Clip::side_inputs`] lists, already written.
     ///
     /// Only encoders every GPL build of FFmpeg has are used. The muxer is named explicitly
     /// because the output is first written under a temporary name without the extension.
-    fn recipe(self) -> Vec<String> {
+    fn recipe(self, side_inputs: &[PathBuf]) -> Vec<OsString> {
+        if self == Clip::Mp4Rich {
+            return rich_recipe(&side_inputs[0], &side_inputs[1]);
+        }
         let spec = self.spec();
-        let mut args: Vec<String> = Vec::new();
-        let mut add = |words: &[&str]| args.extend(words.iter().map(|word| (*word).to_owned()));
+        let mut args: Vec<OsString> = Vec::new();
+        let mut add = |words: &[&str]| args.extend(words.iter().map(OsString::from));
 
         if spec.video.is_some() {
             let source = format!("testsrc2=duration={DURATION_SECONDS}:size=320x180:rate=25");
@@ -148,7 +242,9 @@ impl Clip {
         if let Some(codec) = spec.audio {
             add(&["-c:a", codec]);
         }
-        if spec.faststart == Some(true) {
+        if spec.fragmented {
+            add(&["-movflags", "frag_keyframe+empty_moov+default_base_moof"]);
+        } else if spec.faststart == Some(true) {
             add(&["-movflags", "+faststart"]);
         }
         let muxer = match spec.extension {
@@ -164,6 +260,55 @@ impl Clip {
         add(&["-f", muxer]);
         args
     }
+}
+
+/// The FFmpeg arguments of [`Clip::Mp4Rich`], reading its tags and chapters from `metadata`
+/// and its subtitles from `subtitles`.
+fn rich_recipe(metadata: &Path, subtitles: &Path) -> Vec<OsString> {
+    let words = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+    let mut args = Vec::new();
+
+    // Inputs 0 to 3: the picture, the English and the German sound, and the cover, which is a
+    // single frame.
+    let video = format!("testsrc2=duration={DURATION_SECONDS}:size=320x180:rate=25");
+    let english = format!("sine=frequency=440:duration={DURATION_SECONDS}");
+    let german = format!("sine=frequency=660:duration={DURATION_SECONDS}");
+    let cover = "color=c=blue:size=64x64:duration=0.04:rate=25";
+    for source in [video.as_str(), &english, &german, cover] {
+        args.extend(words(&["-f", "lavfi", "-i", source]));
+    }
+    // Input 4: tags and chapters. Input 5: the subtitles.
+    args.extend(words(&["-f", "ffmetadata", "-i"]));
+    args.push(metadata.as_os_str().to_owned());
+    args.extend(words(&["-f", "srt", "-i"]));
+    args.push(subtitles.as_os_str().to_owned());
+
+    #[rustfmt::skip] // one option and its value per line
+    let options = [
+        "-map", "0:v",
+        "-map", "3:v",
+        "-map", "1:a",
+        "-map", "2:a",
+        "-map", "5:s",
+        "-map_metadata", "4",
+        "-map_chapters", "4",
+        "-c:v:0", "libx264",
+        "-preset:v:0", "ultrafast",
+        "-pix_fmt:v:0", "yuv420p",
+        "-c:v:1", "mjpeg",
+        "-disposition:v:1", "attached_pic",
+        "-c:a", "aac",
+        "-c:s", "mov_text",
+        "-metadata:s:a:0", "language=eng",
+        "-metadata:s:a:1", "language=deu",
+        "-metadata:s:s:0", "language=eng",
+        "-disposition:a:0", "default",
+        "-disposition:a:1", "0",
+        "-movflags", "+faststart",
+        "-f", "mp4",
+    ];
+    args.extend(words(&options));
+    args
 }
 
 /// Why a clip could not be generated.
@@ -228,6 +373,8 @@ pub fn clip(clip: Clip) -> PathBuf {
 ///
 /// A clip that is already there is returned as it is. A new one is written under a temporary
 /// name and renamed when complete, so tests running at the same time never see half a file.
+/// The text files some recipes read are written next to it under temporary names too, and
+/// removed afterwards whatever happened.
 pub fn generate(dir: &Path, clip: Clip, ffmpeg: &OsStr) -> Result<PathBuf, ClipError> {
     let file_name = clip.file_name();
     let path = dir.join(&file_name);
@@ -236,10 +383,37 @@ pub fn generate(dir: &Path, clip: Clip, ffmpeg: &OsStr) -> Result<PathBuf, ClipE
     }
 
     fs::create_dir_all(dir).map_err(ClipError::Io)?;
+    let side_inputs: Vec<PathBuf> = clip
+        .side_inputs()
+        .iter()
+        .map(|input| dir.join(part_file_name(&format!("{file_name}.{}", input.demuxer))))
+        .collect();
+    let written = side_inputs
+        .iter()
+        .zip(clip.side_inputs())
+        .try_for_each(|(side, input)| fs::write(side, input.contents))
+        .map_err(ClipError::Io);
+    let generated = written.and_then(|()| run_recipe(dir, clip, ffmpeg, &path, &side_inputs));
+    for side in &side_inputs {
+        // A side file that was never written is not there to remove; that is fine.
+        let _ = fs::remove_file(side);
+    }
+    generated
+}
+
+/// Runs the recipe of `clip` into a temporary file and renames that to `path` when complete.
+fn run_recipe(
+    dir: &Path,
+    clip: Clip,
+    ffmpeg: &OsStr,
+    path: &Path,
+    side_inputs: &[PathBuf],
+) -> Result<PathBuf, ClipError> {
+    let file_name = clip.file_name();
     let part = dir.join(part_file_name(&file_name));
     let output = Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
-        .args(clip.recipe())
+        .args(clip.recipe(side_inputs))
         .arg(&part)
         .stdin(Stdio::null())
         .output()
@@ -249,7 +423,7 @@ pub fn generate(dir: &Path, clip: Clip, ffmpeg: &OsStr) -> Result<PathBuf, ClipE
         })?;
 
     let finished = if output.status.success() {
-        fs::rename(&part, &path).or_else(|error| {
+        fs::rename(&part, path).or_else(|error| {
             // Another test may have put the same clip in place first; on Windows the rename
             // then fails while that file is open. The clip is there, which is all that counts.
             if path.is_file() {
@@ -266,7 +440,7 @@ pub fn generate(dir: &Path, clip: Clip, ffmpeg: &OsStr) -> Result<PathBuf, ClipE
     };
     // After a successful rename there is nothing left to remove, so the result does not matter.
     let _ = fs::remove_file(&part);
-    finished.map(|()| path)
+    finished.map(|()| path.to_owned())
 }
 
 /// A name no other thread or process uses for its unfinished copy of `file_name`.
@@ -297,6 +471,10 @@ mod tests {
     //!    `to_string()`, entries in the target dir.
     //! 5. A clip that is already there is returned untouched, without starting FFmpeg: returned
     //!    path, file contents.
+    //! 6. Only the fragmented clip is fragmented, and only the rich clip has streams besides its
+    //!    main video and audio: `spec()` fragmented and other_streams over `Clip::ALL`.
+    //! 7. A clip whose recipe reads side files leaves none of them behind when FFmpeg is
+    //!    missing: error variant, entries in the target dir.
 
     use super::*;
     use std::collections::HashSet;
@@ -356,6 +534,8 @@ mod tests {
             (Clip::AviMpeg4Mp2, "avi", Some("mpeg4"), Some("mp2"), None),
             (Clip::M4aAac, "m4a", None, Some("aac"), Some(true)),
             (Clip::Mp4H264NoAudio, "mp4", Some("h264"), None, Some(true)),
+            (Clip::Mp4Rich, "mp4", Some("h264"), Some("aac"), Some(true)),
+            (Clip::Mp4Fragmented, "mp4", Some("h264"), Some("aac"), Some(true)),
         ];
         for (clip, extension, video, audio, faststart) in recipes {
             let spec = clip.spec();
@@ -423,5 +603,39 @@ mod tests {
         assert_eq!(path, existing);
         assert_eq!(fs::read_to_string(&path).unwrap(), "generated earlier");
         assert_eq!(entries(dir.path()), vec![existing]);
+    }
+
+    #[test]
+    fn only_the_fragmented_clip_is_fragmented_and_only_the_rich_clip_has_other_streams() {
+        for clip in Clip::ALL {
+            let spec = clip.spec();
+
+            assert_eq!(spec.fragmented, clip == Clip::Mp4Fragmented, "{clip:?}");
+            let expected: &[(&str, &str)] = if clip == Clip::Mp4Rich {
+                &[
+                    ("video", "mjpeg"),
+                    ("audio", "aac"),
+                    ("subtitle", "mov_text"),
+                    ("data", "bin_data"),
+                ]
+            } else {
+                &[]
+            };
+            assert_eq!(spec.other_streams, expected, "{clip:?}");
+        }
+    }
+
+    #[test]
+    fn a_clip_with_side_files_leaves_none_behind_when_ffmpeg_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let error = generate(dir.path(), Clip::Mp4Rich, OsStr::new(MISSING_FFMPEG))
+            .expect_err("a program that does not exist cannot generate a clip");
+
+        assert!(
+            matches!(&error, ClipError::FfmpegMissing { .. }),
+            "{error:?}"
+        );
+        assert_eq!(entries(dir.path()), Vec::<PathBuf>::new());
     }
 }
