@@ -4,7 +4,6 @@
 //! Every picture is one short FFmpeg run that seeks to a keyframe and decodes that single
 //! frame, so a strip costs the same for a two-hour film as for a clip.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,7 +27,7 @@ const POSTER_NAME: &str = "poster.jpg";
 /// The file that marks a cache folder as finished. Its first line says which file the pictures
 /// are of, the others list the strip's file names; a folder without it holds the leftovers of a
 /// run that was interrupted.
-pub(crate) const COMPLETE_NAME: &str = "complete";
+const COMPLETE_NAME: &str = "complete";
 
 /// The file name of strip frame `index`.
 // INVARIANT: two digits, which is all `is_strip_name` accepts: `cached` drops any other name
@@ -126,33 +125,13 @@ const FRAME_TIME_LIMIT: Duration = Duration::from_secs(30);
 /// Gets `dir`, a folder in the folder of all thumbnails, ready for new pictures: creates both
 /// unless they are there, and takes away the mark that the ones in it are finished.
 pub(crate) fn prepare(dir: &Path) -> Result<(), FfmpegError> {
-    let prepared = || {
-        let thumbs = dir.parent().unwrap_or(dir);
-        if let Some(cache) = thumbs.parent() {
-            fs::create_dir_all(cache)?;
-        }
-        cache::create_folder(thumbs)?;
-        cache::create_folder(dir)?;
-        cache::remove(&dir.join(COMPLETE_NAME))
-    };
-    prepared().map_err(|source| FfmpegError::Io {
-        context: format!("Could not create the preview folder {}", dir.display()),
-        source,
-    })
-}
-
-/// Makes one frame and stores it as `dir/name`.
-fn write_frame(
-    ffmpeg: &Path,
-    source: &Path,
-    time: f64,
-    height: u32,
-    dir: &Path,
-    name: &str,
-    cancel: &CancelToken,
-) -> Result<Frame, FfmpegError> {
-    let args = frame_args(source, time, height)?;
-    make_picture(ffmpeg, &args, dir, name, cancel)
+    // Its own: this folder, the one of all thumbnails, and the app's cache folder around it.
+    cache::create_folder(dir, 3)
+        .and_then(|()| cache::remove(&dir.join(COMPLETE_NAME)))
+        .map_err(|source| FfmpegError::Io {
+            context: format!("Could not create the preview folder {}", dir.display()),
+            source,
+        })
 }
 
 /// Makes one picture, which FFmpeg prints when given `args`, and stores it as `dir/name`.
@@ -196,16 +175,13 @@ pub fn generate(
 ) -> Result<Option<Thumbnails>, FfmpegError> {
     prepare(dir)?;
 
+    let write_frame = |time: f64, height: u32, name: &str| {
+        let args = frame_args(source, time, height)?;
+        make_picture(ffmpeg, &args, dir, name, cancel)
+    };
+
     let poster_at = poster_time(duration);
-    let mut poster = write_frame(
-        ffmpeg,
-        source,
-        poster_at,
-        POSTER_HEIGHT,
-        dir,
-        POSTER_NAME,
-        cancel,
-    );
+    let mut poster = write_frame(poster_at, POSTER_HEIGHT, POSTER_NAME);
     // A keyframe seek gives the first keyframe from the time on, and FFmpeg fails when there is
     // none: a clip whose only keyframe is at its start has no picture a tenth in. The first
     // frame is a poster too.
@@ -217,7 +193,7 @@ pub fn generate(
             Ok(Frame::Missing) | Err(FfmpegError::JobFailed { .. })
         )
     {
-        poster = write_frame(ffmpeg, source, 0.0, POSTER_HEIGHT, dir, POSTER_NAME, cancel);
+        poster = write_frame(0.0, POSTER_HEIGHT, POSTER_NAME);
     }
     match poster? {
         Frame::Written => {}
@@ -242,7 +218,7 @@ pub fn generate(
     for (index, time) in strip_times(duration, STRIP_FRAMES).into_iter().enumerate() {
         let name = strip_name(index);
         // One frame that cannot be made is no reason to lose the others.
-        match write_frame(ffmpeg, source, time, STRIP_HEIGHT, dir, &name, cancel) {
+        match write_frame(time, STRIP_HEIGHT, &name) {
             Ok(Frame::Written) => names.push(name),
             Ok(Frame::Missing) | Err(FfmpegError::JobFailed { .. }) => {}
             // The frames after a slow one would be as slow. The strip ends here.
@@ -252,10 +228,8 @@ pub fn generate(
         }
     }
 
-    let complete: Vec<&str> = [stamp]
-        .into_iter()
-        .chain(names.iter().map(String::as_str))
-        .collect();
+    let mut complete = vec![stamp];
+    complete.extend(names.iter().map(String::as_str));
     cache::store(&dir.join(COMPLETE_NAME), complete.join("\n").as_bytes())?;
     Ok(Some(Thumbnails {
         poster: dir.join(POSTER_NAME),
@@ -1200,7 +1174,7 @@ printf '\377\330\377\340fake'
 
         #[test]
         fn nothing_is_made_where_the_folder_or_the_one_around_it_is_a_link() {
-            for depth in 0..2 {
+            for depth in 0..3 {
                 let fake = fake(&[]);
                 let elsewhere = fake.source.with_file_name("elsewhere");
                 fs::create_dir(&elsewhere).unwrap();

@@ -5,10 +5,9 @@
 //! to. So nothing here follows a link. (Not covered: a folder that is swapped for a link between
 //! the check and the write.)
 
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::FfmpegError;
 
@@ -22,16 +21,27 @@ pub(crate) fn is_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|found| found.is_file())
 }
 
-/// Creates `folder` unless it is there. A link in its place is an error.
-pub(crate) fn create_folder(folder: &Path) -> io::Result<()> {
-    match fs::create_dir(folder) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
-        _ if is_folder(folder) => Ok(()),
-        _ => Err(io::Error::new(
-            io::ErrorKind::NotADirectory,
-            format!("{} is not a folder", folder.display()),
-        )),
+/// Creates `folder`, with what it lies in, unless it is there. The last `own` folders of the
+/// path are the app's own: a link in the place of one is an error.
+pub(crate) fn create_folder(folder: &Path, own: usize) -> io::Result<()> {
+    let mut folders: Vec<&Path> = folder.ancestors().take(own).collect();
+    folders.reverse();
+    if let Some(around) = folders.first().and_then(|first| first.parent()) {
+        fs::create_dir_all(around)?;
     }
+    for folder in folders {
+        match fs::create_dir(folder) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ if is_folder(folder) => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{} is not a folder", folder.display()),
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Removes the file or link `path`, if it is there.
@@ -48,17 +58,10 @@ pub(crate) fn new_file(path: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-/// `path` with `ending` added to its name.
-pub(crate) fn with_ending(path: &Path, ending: &str) -> PathBuf {
-    let mut name = OsString::from(path);
-    name.push(ending);
-    PathBuf::from(name)
-}
-
 /// Writes the file `path`, through one that ends in `.part` so that it is always whole. A file
 /// or link that has either name is replaced, not followed.
 pub(crate) fn store(path: &Path, contents: &[u8]) -> Result<(), FfmpegError> {
-    let part = with_ending(path, ".part");
+    let part = path.with_added_extension("part");
     let written = new_file(&part)
         .and_then(|mut file| file.write_all(contents))
         .and_then(|()| fs::rename(&part, path));

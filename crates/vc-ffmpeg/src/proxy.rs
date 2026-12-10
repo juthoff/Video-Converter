@@ -29,7 +29,7 @@ pub fn proxy_args(
     let video = media.main_video();
     let audio = media.main_audio();
 
-    // `-y`: a part file left behind when the app was killed is written over without a question.
+    // `-y`: `build` has created the file already, which FFmpeg writes over without a question.
     let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error", "-y", "-i"]
         .map(str::to_owned)
         .into();
@@ -74,14 +74,14 @@ pub fn proxy_args(
 /// The file that says which source the proxy `out` was made from. It is put there last, so it
 /// also says that the proxy is whole.
 fn mark_file(out: &Path) -> PathBuf {
-    cache::with_ending(out, ".source")
+    out.with_added_extension("source")
 }
 
 /// Whether `out` is a proxy that an earlier [`build`] made from the file that `stamp` says.
 pub fn is_cached(out: &Path, stamp: &str) -> bool {
     out.parent().is_some_and(cache::is_folder)
         && cache::is_file(out)
-        && cache::read_text(&mark_file(out)).is_some_and(|marked| marked == stamp)
+        && cache::read_text(&mark_file(out)).as_deref() == Some(stamp)
 }
 
 /// Makes the proxy of `source` at `out` and returns `out`, or `None` when `cancel` was set.
@@ -105,13 +105,11 @@ pub fn build(
     let io_error = |context: String| move |source: io::Error| FfmpegError::Io { context, source };
     // INVARIANT: one build per `out` at a time, since two would write the same part file. The
     // shell's proxy worker runs one piece after the other, which is what keeps this true.
-    let part = cache::with_ending(out, ".part");
+    let part = out.with_added_extension("part");
     let args = proxy_args(source, media, &part)?;
     if let Some(folder) = out.parent() {
-        folder
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| cache::create_folder(folder))
+        // Its own: this folder, and the app's cache folder it lies in.
+        cache::create_folder(folder, 2)
             .map_err(io_error(format!("Could not create {}", folder.display())))?;
     }
     // FFmpeg has to open the file by itself: an MP4 is not written from start to end. It gets
@@ -197,8 +195,8 @@ mod tests {
     //!     received.
     //! 18. A link in the place of the proxy, of its part file or of its mark is replaced, and
     //!     what it leads to is left alone: contents of that file, kinds of the entries.
-    //! 19. A folder for proxies that is a link is refused before FFmpeg starts: error variant,
-    //!     runs, what is in the linked folder.
+    //! 19. A folder for proxies that is a link is refused before FFmpeg starts, and so is the
+    //!     folder around it: error variant, runs, what is in the linked folder.
     //!
     //! `is_cached` (fake ffmpeg)
     //! 20. A proxy is there for the file it was made from, and for no other one, not before it
@@ -837,12 +835,11 @@ echo '--end--' >> "$log"
 
         #[test]
         fn an_existing_out_is_kept_when_the_build_fails_and_replaced_when_it_succeeds() {
-            for (act, expected) in [
-                (Act::Fail, (&b"an older proxy"[..], &FINISHED[..1])),
-                (Act::NoFile, (&b"an older proxy"[..], &FINISHED[..1])),
-                (Act::Write, (FAKE_MP4, &FINISHED[..])),
+            for (act, expected, files) in [
+                (Act::Fail, &b"an older proxy"[..], &FINISHED[..1]),
+                (Act::NoFile, &b"an older proxy"[..], &FINISHED[..1]),
+                (Act::Write, FAKE_MP4, &FINISHED[..]),
             ] {
-                let (expected, files) = expected;
                 let fake = fake(act);
                 fs::create_dir_all(fake.out.parent().unwrap()).unwrap();
                 fs::write(&fake.out, b"an older proxy").unwrap();
@@ -885,19 +882,24 @@ echo '--end--' >> "$log"
         }
 
         #[test]
-        fn nothing_is_made_where_the_folder_is_a_link() {
-            let fake = fake(Act::Write);
-            let elsewhere = fake.source.with_file_name("elsewhere");
-            fs::create_dir(&elsewhere).unwrap();
-            let folder = fake.out.parent().unwrap();
-            fs::create_dir_all(folder.parent().unwrap()).unwrap();
-            symlink(&elsewhere, folder).unwrap();
+        fn nothing_is_made_where_the_folder_or_the_cache_is_a_link() {
+            for depth in 1..3 {
+                let fake = fake(Act::Write);
+                let elsewhere = fake.source.with_file_name("elsewhere");
+                fs::create_dir(&elsewhere).unwrap();
+                let link = fake.out.ancestors().nth(depth).unwrap();
+                fs::create_dir_all(link.parent().unwrap()).unwrap();
+                symlink(&elsewhere, link).unwrap();
 
-            let (result, _) = built(&fake, &film_1080p());
+                let (result, _) = built(&fake, &film_1080p());
 
-            assert!(matches!(result, Err(FfmpegError::Io { .. })), "{result:?}");
-            assert_eq!(runs(&fake), Vec::<Vec<String>>::new(), "ffmpeg ran");
-            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+                assert!(
+                    matches!(result, Err(FfmpegError::Io { .. })),
+                    "{link:?}: {result:?}"
+                );
+                assert_eq!(runs(&fake), Vec::<Vec<String>>::new(), "{link:?}");
+                assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "{link:?}");
+            }
         }
 
         #[test]

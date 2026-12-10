@@ -173,7 +173,7 @@ fn run_until(
     priority: Priority,
     cancel: &CancelToken,
     deadline: Option<Instant>,
-    mut stdout: Stdout<'_>,
+    stdout: Stdout<'_>,
 ) -> Result<JobEnd, FfmpegError> {
     if cancel.is_cancelled() {
         return Ok(JobEnd::Cancelled);
@@ -197,13 +197,17 @@ fn run_until(
 
     // Read while the job runs: one that fills the pipe would otherwise wait for ever.
     let stderr = read_in_background(child.stderr.take(), MAX_STDERR_BYTES);
-    let (lines, printed) = match stdout {
+    let (mut lines, printed) = match stdout {
         Stdout::Dropped => (None, None),
-        Stdout::Lines(_) => (Some(lines_in_background(child.stdout.take())), None),
-        Stdout::Kept(_) => {
+        Stdout::Lines(on_line) => (
+            Some((lines_in_background(child.stdout.take()), on_line)),
+            None,
+        ),
+        Stdout::Kept(kept) => {
             // One more than allowed, which shows that there was more.
             let limit = MAX_PRINTED_BYTES as u64 + 1;
-            (None, Some(read_in_background(child.stdout.take(), limit)))
+            let printed = read_in_background(child.stdout.take(), limit);
+            (None, Some((printed, kept)))
         }
     };
     let end = |child: &mut Child| {
@@ -215,7 +219,7 @@ fn run_until(
         }
     };
     let status = loop {
-        if let (Some(lines), Stdout::Lines(on_line)) = (&lines, &mut stdout) {
+        if let Some((lines, on_line)) = &mut lines {
             // Only what is there already, and not more than the channel holds: the checks below
             // must come round even when the job prints faster than `on_line` takes lines.
             for line in lines.try_iter().take(WAITING_LINES) {
@@ -241,7 +245,7 @@ fn run_until(
             }
         }
     };
-    if let (Some(lines), Stdout::Lines(on_line)) = (&lines, &mut stdout) {
+    if let Some((lines, on_line)) = &mut lines {
         // What the job printed last, up to the closing of its pipe. Like the error output
         // below, a pipe kept open by a process the job left behind is not waited for long:
         // one grace in total, however many lines such a process keeps printing.
@@ -261,7 +265,7 @@ fn run_until(
         }
     }
     if status.success() {
-        if let (Some(printed), Stdout::Kept(kept)) = (&printed, stdout) {
+        if let Some((printed, kept)) = printed {
             let Ok(whole) = printed.recv_timeout(OUTPUT_GRACE) else {
                 return Err(FfmpegError::JobFailed {
                     reason: "What it printed could not be read to the end.".to_owned(),

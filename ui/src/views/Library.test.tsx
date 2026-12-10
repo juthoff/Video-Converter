@@ -146,7 +146,7 @@
  * 65. Until the small copy is made the row shows what it would without a cover (issue #107), not
  *     the cover at its full size: tag name, then `src` of the only `.library-poster`.
  * The row remembers which cover URL failed, so that a different cover would get its try; that is
- * not reachable from here: the provider finds a file's cover once per listing, and a file removed
+ * not reachable from here: the provider finds a cover once per folder, and a file removed
  * and added again is a new row (rows are keyed by path, and `add` waits for `expand_paths`).
  *
  * Opening (a probe component next to the view reads `useLibrary()`; that the Editor is then
@@ -257,6 +257,8 @@ const HINT = "Drop files or folders onto the window, or use Add files.";
 const FILM = "/Users/me/Movies/Film (2020).mkv";
 const HOLIDAY = "/Users/me/Movies/Holiday.mov";
 const NOTES = "/Users/me/Movies/notes.txt";
+/** The small copy of every cover. */
+const SMALL_COVER = "/cache/thumbs/fedcba9876543210/cover.jpg";
 
 function stream(index: number, kind: MediaStream["kind"], codec: string): MediaStream {
   return {
@@ -409,6 +411,7 @@ beforeEach(() => {
   backend.probeFile = (path) =>
     path in MEDIA ? Promise.resolve(MEDIA[path]) : Promise.reject(UNREADABLE);
   backend.findCover = () => Promise.resolve(null);
+  backend.smallCover = () => Promise.resolve(SMALL_COVER);
   vi.mocked(invoke).mockClear();
   vi.mocked(listen).mockClear();
   events.handlers.clear();
@@ -1293,8 +1296,7 @@ describe("Library poster", () => {
     const FILM_COVER = "/Users/me/Movies/cover.jpg";
     const SONG = "/Users/me/Music/Song.m4a";
     const SONG_COVER = "/Users/me/Music/cover.png";
-    const SMALL_COVER = "/cache/thumbs/fedcba9876543210/cover.jpg";
-    const asset =(path: string) => `asset://localhost/${encodeURIComponent(path)}`;
+    const asset = (path: string) => `asset://localhost/${encodeURIComponent(path)}`;
     const THUMBNAIL_POSTER = asset(`${THUMBS}/poster.jpg`);
 
     /** The cell's one picture or placeholder. */
@@ -1315,28 +1317,23 @@ describe("Library poster", () => {
     it("loads the small copy and never the cover itself, with the thumbnail poster until then", async () => {
       let resolve!: (path: string) => void;
       const made = new Promise<string>((settle) => (resolve = settle));
-      const smallCover = backend.smallCover;
       backend.smallCover = () => made;
       backend.findCover = () => Promise.resolve(FILM_COVER);
-      try {
-        renderLibrary();
-        await addFiles([FILM]);
-        await act(async () => {
-          await new Promise((settle) => setTimeout(settle, 0));
-        });
+      renderLibrary();
+      await addFiles([FILM]);
+      await act(async () => {
+        await new Promise((settle) => setTimeout(settle, 0));
+      });
 
-        expect(posterOf(FILM).tagName).not.toBe("IMG");
+      expect(posterOf(FILM).tagName).not.toBe("IMG");
 
-        thumbnailsReady(FILM);
+      thumbnailsReady(FILM);
 
-        await waitFor(() => expect(posterOf(FILM)).toHaveAttribute("src", THUMBNAIL_POSTER));
+      await waitFor(() => expect(posterOf(FILM)).toHaveAttribute("src", THUMBNAIL_POSTER));
 
-        resolve(SMALL_COVER);
+      resolve(SMALL_COVER);
 
-        await waitFor(() => expect(posterOf(FILM)).toHaveAttribute("src", asset(SMALL_COVER)));
-      } finally {
-        backend.smallCover = smallCover;
-      }
+      await waitFor(() => expect(posterOf(FILM)).toHaveAttribute("src", asset(SMALL_COVER)));
     });
 
     it("shows the cover before the name before any thumbnails arrived, the name unchanged", async () => {

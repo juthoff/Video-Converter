@@ -12,7 +12,7 @@ use crate::thumbnail::{file_argument, make_picture, prepare, Frame};
 
 /// The copy fits into a square of this many pixels: twice what a row shows, for screens with
 /// twice the pixels.
-pub const SMALL_COVER_SIZE: u32 = 128;
+const SMALL_COVER_SIZE: u32 = 128;
 
 /// The file name of the copy in its cache folder.
 const SMALL_COVER_NAME: &str = "cover.jpg";

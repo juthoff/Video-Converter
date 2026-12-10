@@ -14,7 +14,7 @@ pub fn find_cover(source: &Path) -> Option<PathBuf> {
     // And a folder the user chose says nothing about the one around it, which they did not.
     let folder = source
         .parent()
-        .filter(|_| source.is_absolute() && !source.is_dir())?;
+        .filter(|_| source.is_absolute() && source.is_file())?;
     cover_file_names()
         .into_iter()
         .map(|name| folder.join(name))
@@ -35,7 +35,8 @@ mod tests {
     //!    returned paths.
     //! 7. A source without a folder (a bare name, the root) has no cover and does not panic:
     //!    `None`.
-    //! 8. A folder has no cover, neither the one in it nor the one beside it: `None`.
+    //! 8. A folder has no cover, neither the one in it nor the one beside it, and neither has
+    //!    what is not there any more: `None`.
 
     use super::*;
     use std::fs;
@@ -135,6 +136,7 @@ mod tests {
         touch(&dir.path().join("cover.jpg"));
 
         assert_eq!(find_cover(&films), None);
+        assert_eq!(find_cover(&dir.path().join("gone")), None);
     }
 
     #[test]
