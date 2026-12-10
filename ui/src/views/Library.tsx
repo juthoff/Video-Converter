@@ -37,7 +37,7 @@ export function limitNotes(limits: ImportLimits | null): string[] {
 }
 
 /** What a row says about the file's contents: what it holds, or why that is not known. */
-function Contents({ entry }: { entry: LibraryEntry }) {
+function Contents({ entry, tabStop }: { entry: LibraryEntry; tabStop: boolean }) {
   const [detailShown, setDetailShown] = useState(false);
   if (entry.status === "probing") return "Reading…";
   if (entry.media !== null) return mainCodecs(entry.media);
@@ -50,6 +50,7 @@ function Contents({ entry }: { entry: LibraryEntry }) {
       {detail !== null && (
         <button
           type="button"
+          tabIndex={tabStop ? 0 : -1}
           aria-expanded={detailShown}
           onClick={() => setDetailShown((shown) => !shown)}
         >
@@ -67,6 +68,7 @@ function Contents({ entry }: { entry: LibraryEntry }) {
  */
 const Row = memo(function Row({
   entry,
+  rowIndex,
   selected,
   tabStop,
   onSelect,
@@ -74,8 +76,14 @@ const Row = memo(function Row({
   onRemove,
 }: {
   entry: LibraryEntry;
+  /** The row's place in the grid, counted from 1, which is the header. */
+  rowIndex: number;
   selected: boolean;
-  /** This row is the one the Tab key reaches; the arrow keys go on from it. */
+  /**
+   * This row is the one the Tab key reaches, and then its buttons; the arrow keys go on from
+   * it. The buttons of the other rows are for the mouse: thousands of them in the tab order
+   * would lock the keyboard into the list.
+   */
   tabStop: boolean;
   onSelect: (path: string) => void;
   onOpen: (entry: LibraryEntry) => void;
@@ -89,6 +97,7 @@ const Row = memo(function Row({
   const picture = cover?.url ?? entry.thumbnails?.poster ?? null;
   return (
     <tr
+      aria-rowindex={rowIndex}
       aria-selected={selected}
       tabIndex={tabStop ? 0 : -1}
       onDoubleClick={(event) => {
@@ -120,12 +129,13 @@ const Row = memo(function Row({
       </th>
       <td>{formatDuration(entry.media?.duration ?? null)}</td>
       <td>
-        <Contents entry={entry} />
+        <Contents entry={entry} tabStop={tabStop} />
       </td>
       <td>
         {/* Every row has this button; the label says which file it removes. */}
         <button
           type="button"
+          tabIndex={tabStop ? 0 : -1}
           aria-label={`Remove ${entry.name}`}
           onClick={() => onRemove(entry.path)}
         >
@@ -141,6 +151,8 @@ export function Library() {
   const reportError = useReportError();
   const { entries, limits, selected, add, remove, clear, select, open } = useLibrary();
   const notes = limitNotes(limits);
+  const status = [summary(entries), ...notes].filter((text) => text !== "").join(" ");
+  const current = entries.find((entry) => entry.path === selected);
   // Read once: the backend does not come or go while the window is open.
   const [backend] = useState(hasBackend);
   const empty = entries.length === 0;
@@ -177,11 +189,11 @@ export function Library() {
     // Space selects the focused row, as a click does. Enter opens it, as a double-click does,
     // and only selects a row that cannot be opened.
     if (event.key === "Enter" || event.key === " ") {
-      const current = entries[from];
-      if (current === undefined) return;
+      const focused = entries[from];
+      if (focused === undefined) return;
       event.preventDefault();
-      if (event.key === "Enter") openInEditor(current);
-      else select(current.path);
+      if (event.key === "Enter") openInEditor(focused);
+      else select(focused.path);
       return;
     }
     const steps = new Map([
@@ -221,8 +233,11 @@ export function Library() {
       </div>
       {/* Always there: a live region is announced when its content changes, not when it appears.
           The notes below appear with their text, so they are said here too. */}
-      <p className="visually-hidden" role="status">
-        {[summary(entries), ...notes].filter((text) => text !== "").join(" ")}
+      {/* Not atomic, and the selection in an element of its own: the arrow keys change only that
+          part, and only what changed is read out. */}
+      <p className="visually-hidden" role="status" aria-atomic="false">
+        {status !== "" && <span>{status}</span>}
+        {current !== undefined && <span>{` ${current.name} selected.`}</span>}
       </p>
       {notes.map((note) => (
         <p className="library-note" key={note}>
@@ -236,9 +251,15 @@ export function Library() {
         </>
       ) : (
         <div className="library-split">
-          <table className="library-table" aria-label="Files">
+          {/* A grid and not a plain table: only there may a row be selected. */}
+          <table
+            className="library-table"
+            role="grid"
+            aria-label="Files"
+            aria-rowcount={entries.length + 1}
+          >
             <thead>
-              <tr>
+              <tr aria-rowindex={1}>
                 <th scope="col">Name</th>
                 <th scope="col">Duration</th>
                 <th scope="col">Contents</th>
@@ -250,6 +271,7 @@ export function Library() {
                 <Row
                   key={entry.path}
                   entry={entry}
+                  rowIndex={index + 2}
                   selected={entry.path === selected}
                   // One row is in the tab order: the selected one, or the first while none is.
                   tabStop={selected === null ? index === 0 : entry.path === selected}

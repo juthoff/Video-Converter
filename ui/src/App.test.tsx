@@ -80,10 +80,10 @@
  *     that would raise an alert: calls to `ffmpeg_status`, role `alert`, sidebar text.
  *
  * Library (shared by all views)
- * 39. The list survives switching views, without reading the files again: rows of table
+ * 39. The list survives switching views, without reading the files again: rows of grid
  *     "Files" after Queue and back, calls to `probe_file`.
  * 40. Files dropped while another view is shown are added and the Library view is shown:
- *     heading, `aria-current`, arguments of `expand_paths`, rows of table "Files".
+ *     heading, `aria-current`, arguments of `expand_paths`, rows of grid "Files".
  * 41. The drop zone's status and the Library's status are both there, each with its own text,
  *     during a drag: number of role `status` elements, their texts in document order.
  *
@@ -98,7 +98,7 @@
  * 45. A file still being read is not opened by a double-click; once read, it is: level-1
  *     heading, calls to `open_preview`.
  * 46. The opened file is still open after a switch to the Library and back: level-1 headings,
- *     table "Files", level-2 heading.
+ *     grid "Files", level-2 heading.
  * 47. Opening a file writes the Editor's hash: `window.location.hash`.
  *
  * Routing from outside the sidebar (`showView` in `route.ts`)
@@ -225,9 +225,9 @@ function probeFileCalls() {
   return vi.mocked(invoke).mock.calls.filter(([command]) => command === "probe_file").length;
 }
 
-/** The full paths of the rows in the Library's table "Files", in order. */
+/** The full paths of the rows in the Library's grid "Files", in order. */
 function libraryRows() {
-  return within(screen.getByRole("table", { name: "Files" }))
+  return within(screen.getByRole("grid", { name: "Files" }))
     .getAllByTitle(/^\//)
     .map((element) => element.getAttribute("title"));
 }
@@ -884,7 +884,7 @@ describe("App library", () => {
 
     await userEvent.click(navButton("Queue"));
     expect(heading("Queue")).toBeInTheDocument();
-    expect(screen.queryByRole("table", { name: "Files" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("grid", { name: "Files" })).not.toBeInTheDocument();
     await userEvent.click(navButton("Library"));
 
     expect(libraryRows()).toEqual([FILM, HOLIDAY]);
@@ -934,9 +934,9 @@ describe("App opening a file in the Editor", () => {
     return vi.mocked(invoke).mock.calls.filter(([command]) => command === "open_preview");
   }
 
-  /** The row of the file at `path` in the Library's table "Files". */
+  /** The row of the file at `path` in the Library's grid "Files". */
   function row(path: string) {
-    const found = within(screen.getByRole("table", { name: "Files" }))
+    const found = within(screen.getByRole("grid", { name: "Files" }))
       .getByTitle(path)
       .closest("tr");
     if (found === null) throw new Error(`no row for ${path}`);
@@ -1024,7 +1024,7 @@ describe("App opening a file in the Editor", () => {
     await userEvent.click(navButton("Library"));
 
     expect(heading("Library")).toBeInTheDocument();
-    expect(screen.getByRole("table", { name: "Files" })).toBeInTheDocument();
+    expect(screen.getByRole("grid", { name: "Files" })).toBeInTheDocument();
 
     await userEvent.click(navButton("Editor"));
 
@@ -1055,7 +1055,7 @@ describe("App cover", () => {
     await userEvent.click(main.getByRole("button", { name: "Add files" }));
     await waitFor(() => expect(libraryRows()).toEqual([video]));
 
-    const name = within(screen.getByRole("table", { name: "Files" })).getByTitle(video);
+    const name = within(screen.getByRole("grid", { name: "Files" })).getByTitle(video);
     await waitFor(() =>
       expect(name.querySelector(".library-poster")).toHaveAttribute("src", cover),
     );

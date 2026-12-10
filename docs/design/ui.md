@@ -106,7 +106,10 @@ file that needs work with the default profile, for the common case of "just make
 The inspector sits beside the list, or below it in a narrow window. A row is selected with a
 click, or with the keyboard: Tab reaches the list, Space selects the row, and Up, Down, Home and
 End move the selection. Enter opens the row's file in the Editor, as a double-click does; a file
-that is still being read or could not be read is only selected.
+that is still being read or could not be read is only selected. Tab goes on to the buttons of the
+selected row only. To a screen reader the list is a grid, and the status line says which file was
+selected.
+
 The inspector shows the file, each stream, the tags and the chapters. A technical value is
 shown as the file has it, with what it means in plain words next to it, for example
 `ac3 (Dolby Digital)` or `5.1(side) (Surround 5.1)`. For a file that could not be read it shows

@@ -11,16 +11,23 @@
  * 3. Add folder asks the backend for folders once and adds what the folder holds: the picking
  *    commands run, arguments of `expand_paths`, rows.
  * 4. A cancelled dialog adds nothing and runs no `expand_paths`, for both buttons: names of all
- *    commands run, table.
+ *    commands run, role `grid`.
  * 5. A dialog that fails shows its error in the banner: role `alert` and its text.
  * 6. Without a backend the three buttons are marked disabled and call nothing:
  *    `aria-disabled`, calls to `invoke`.
  *
  * The list
- * 7. An empty list shows the Library's summary and the drop hint, and no table: texts, role
- *    `table`.
- * 8. The table "Files" has the columns Name, Duration, Contents and an unnamed one for actions:
- *    role `table` and its name, column header texts.
+ * 7. An empty list shows the Library's summary and the drop hint, and no list: texts, role
+ *    `grid`.
+ * 8. The grid "Files" has the columns Name, Duration, Contents and an unnamed one for actions:
+ *    role `grid` and its name, column header texts.
+ * 56. The list is a grid and no table: every body row starts with a row header, the file's name,
+ *     has grid cells after it and says whether it is selected: roles `grid`, `table`,
+ *     `columnheader`, `rowheader` and their names, the `td` elements and their explicit role,
+ *     `aria-selected`.
+ * 57. The grid says how many rows it has, the header row included, and every row its place, from
+ *     1 for the header row on, also after a file was removed: `aria-rowcount`, `aria-rowindex` of
+ *     every row.
  * 9. A row shows the file name (full path on hover), and "–" and "Reading…" while the file is
  *    read, then its duration and main codecs: cell texts, `title`.
  * 10. A failed row shows the error message, with the detail in a `<pre>` behind "Details":
@@ -29,7 +36,7 @@
  * 12. Message and detail of a failure are shown as text, never as markup: row text, number of
  *     `img` elements.
  * 13. "Remove <name>" removes that row only: rows.
- * 14. Clear empties the list and brings the empty view back: rows, table, summary,
+ * 14. Clear empties the list and brings the empty view back: rows, role `grid`, summary,
  *     `aria-disabled`.
  *
  * Status
@@ -49,9 +56,17 @@
  * 48. Clear takes the notes away and empties the status line: notes in the document, role
  *     `status`.
  * 54. A search that stopped early without finding a video shows its note over the empty list,
- *     and the status line holds that note alone, without a leading space: role `table`, text of
+ *     and the status line holds that note alone, without a leading space: role `grid`, text of
  *     role `status`, visibility and class of the note paragraph.
  * 55. Clear takes such a note away although no file is listed: text of role `status`, the note.
+ * 61. The status line says "<file name> selected." after the summary while a file is selected,
+ *     whichever it is, and nothing about it otherwise: text of role `status`.
+ * 62. It says so after the notes, too: text of role `status`.
+ * 63. Removing the selected file takes that away and Clear empties the line, while removing
+ *     another file leaves it: text of role `status`.
+ * 64. The status line is not read as a whole when a part of it changes (`aria-atomic` "false"),
+ *     and selecting a file changes only the part about the selection: `aria-atomic`, the texts
+ *     that came or changed inside role `status`.
  *
  * limitNotes (the pure function behind the notes)
  * 49. No limits, and limits that hit nothing, give no notes: return value.
@@ -95,9 +110,14 @@
  *     `tabindex` of every body row.
  * 32. A row selected while it is read stays selected, the tab stop and focused once its probe
  *     answers: `aria-selected`, `tabindex`, focus, cell texts.
+ * 58. Of all Remove buttons only the one in the tab stop's row is in the tab order: the first
+ *     row's while none is selected, then the selected row's: `tabIndex` of every Remove button.
+ * 59. The same holds for a Details button: its `tabIndex`.
+ * 60. Tab goes from the toolbar to the one row, to its Remove button and then out of the grid,
+ *     and Shift+Tab the same way back: focus.
  *
  * Inspector
- * 26. There is no inspector while the list is empty; with files there is one after the table,
+ * 26. There is no inspector while the list is empty; with files there is one after the grid,
  *     which shows the row clicked, and it goes with Clear: region "Inspector", its document
  *     position, its level-2 heading.
  *
@@ -143,7 +163,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ExpandedPaths, MediaInfo, MediaStream } from "../backend";
 import { ErrorBanner, ErrorProvider } from "../errors";
 import { formatDuration, mainCodecs } from "../format";
@@ -329,13 +349,13 @@ function toolbarButton(name: string) {
   return toolbar().getByRole("button", { name });
 }
 
-function table() {
-  return screen.getByRole("table", { name: "Files" });
+function grid() {
+  return screen.getByRole("grid", { name: "Files" });
 }
 
-/** The table row of the file at `path`, found by the full path on its name. */
+/** The row of the file at `path`, found by the full path on its name. */
 function row(path: string) {
-  const name = within(table()).getByTitle(path);
+  const name = within(grid()).getByTitle(path);
   const found = name.closest("tr");
   if (found === null) throw new Error(`no row for ${path}`);
   return found;
@@ -349,7 +369,7 @@ function cells(path: string) {
 }
 
 function rowPaths() {
-  return within(table())
+  return within(grid())
     .getAllByTitle(/^\//)
     .map((element) => element.getAttribute("title"));
 }
@@ -411,7 +431,7 @@ describe("Library toolbar", () => {
     await userEvent.click(clear);
 
     expect(invoke).not.toHaveBeenCalled();
-    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByRole("grid")).not.toBeInTheDocument();
   });
 
   it("adds the files picked with Add files", async () => {
@@ -451,7 +471,7 @@ describe("Library toolbar", () => {
       });
 
       expect(commandsRun()).toEqual([command]);
-      expect(screen.queryByRole("table")).not.toBeInTheDocument();
+      expect(screen.queryByRole("grid")).not.toBeInTheDocument();
     },
   );
 
@@ -485,12 +505,12 @@ describe("Library toolbar", () => {
 });
 
 describe("Library list", () => {
-  it("shows the summary and the drop hint and no table while the list is empty", () => {
+  it("shows the summary and the drop hint and no list while there are no files", () => {
     renderLibrary();
 
     expect(screen.getByText(SUMMARY)).toBeInTheDocument();
     expect(screen.getByText(HINT)).toBeInTheDocument();
-    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByRole("grid")).not.toBeInTheDocument();
   });
 
   it("has the columns Name, Duration, Contents and an unnamed one for actions", async () => {
@@ -498,13 +518,55 @@ describe("Library list", () => {
 
     await addFiles([FILM]);
 
-    const headers = within(table()).getAllByRole("columnheader");
+    const headers = within(grid()).getAllByRole("columnheader");
     expect(headers.map((header) => header.textContent?.trim())).toEqual([
       "Name",
       "Duration",
       "Contents",
       "",
     ]);
+  });
+
+  it("is a grid whose rows have a row header, grid cells and whether they are selected", async () => {
+    renderLibrary();
+
+    await addFiles([FILM, HOLIDAY]);
+
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    const [header, ...rows] = within(grid()).getAllByRole("row");
+    expect(within(header!).getAllByRole("columnheader")).toHaveLength(4);
+    expect(
+      rows.map((each) => within(each).getByRole("rowheader").textContent?.trim()),
+    ).toEqual(["Film (2020).mkv", "Holiday.mov"]);
+    for (const each of rows) {
+      expect(each).toHaveAttribute("aria-selected", "false");
+      const others = Array.from(each.children).slice(1);
+      expect(others).toHaveLength(3);
+      for (const cell of others) {
+        // Not asked by role: inside a grid a plain `td` is a grid cell, which the testing
+        // library does not know. It calls every `td` without an explicit role a "cell".
+        expect(cell.tagName).toBe("TD");
+        expect(cell.getAttribute("role") ?? "gridcell").toBe("gridcell");
+      }
+    }
+  });
+
+  it("says how many rows the grid has and the place of each, the header row included", async () => {
+    const places = () =>
+      within(grid())
+        .getAllByRole("row")
+        .map((each) => each.getAttribute("aria-rowindex"));
+    renderLibrary();
+
+    await addFiles([FILM, HOLIDAY, NOTES]);
+
+    expect(grid()).toHaveAttribute("aria-rowcount", "4");
+    expect(places()).toEqual(["1", "2", "3", "4"]);
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove Film (2020).mkv" }));
+
+    expect(grid()).toHaveAttribute("aria-rowcount", "3");
+    expect(places()).toEqual(["1", "2", "3"]);
   });
 
   it("shows Reading… while a file is read, then its duration and main codecs", async () => {
@@ -514,7 +576,7 @@ describe("Library list", () => {
 
     await addFiles([FILM, HOLIDAY]);
 
-    expect(within(table()).getByTitle(FILM)).toHaveTextContent("Film (2020).mkv");
+    expect(within(grid()).getByTitle(FILM)).toHaveTextContent("Film (2020).mkv");
     expect(cells(FILM)).toEqual(["Film (2020).mkv", "–", "Reading…"]);
     await waitFor(() =>
       expect(cells(HOLIDAY)).toEqual(["Holiday.mov", "4:31", "H.264 · AAC Stereo"]),
@@ -601,7 +663,7 @@ describe("Library list", () => {
 
     await userEvent.click(toolbarButton("Clear"));
 
-    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByRole("grid")).not.toBeInTheDocument();
     expect(screen.getByText(SUMMARY)).toBeInTheDocument();
     expect(toolbarButton("Clear")).toHaveAttribute("aria-disabled", "true");
   });
@@ -740,7 +802,7 @@ describe("Library status", () => {
     await waitFor(() => expect(statusText()).toBe(ENTRIES_NOTE));
     // The status line has the same text here, so the note is found by its class.
     expect(screen.getByText(ENTRIES_NOTE, { selector: "p.library-note" })).toBeVisible();
-    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByRole("grid")).not.toBeInTheDocument();
   });
 
   it("takes the note over an empty list away with Clear", async () => {
@@ -864,7 +926,7 @@ describe("Library rows", () => {
 describe("Library selection", () => {
   /** The rows of the table body, in order: every row but the header row. */
   function bodyRows() {
-    return within(table()).getAllByRole("row").slice(1);
+    return within(grid()).getAllByRole("row").slice(1);
   }
 
   /** `aria-selected` of every body row, in order. */
@@ -879,7 +941,7 @@ describe("Library selection", () => {
 
   /** Clicks the name cell of the row of `path`, as a user picks a file. */
   async function clickRow(path: string) {
-    await userEvent.click(within(table()).getByTitle(path));
+    await userEvent.click(within(grid()).getByTitle(path));
   }
 
   /** Renders the Library with Film, Holiday and notes.txt, all three read. */
@@ -995,7 +1057,7 @@ describe("Library selection", () => {
     expect(pressKey(row(HOLIDAY), key)).toBe(false);
     expect(selection()).toEqual(["false", "true", "false"]);
 
-    await userEvent.click(within(table()).getByTitle(FILM));
+    await userEvent.click(within(grid()).getByTitle(FILM));
     act(() => row(NOTES).focus());
 
     expect(pressKey(row(NOTES), key)).toBe(false);
@@ -1094,6 +1156,112 @@ describe("Library selection", () => {
     expect(tabIndexes()).toEqual(["-1", "0"]);
     expect(row(HOLIDAY)).toHaveFocus();
   });
+
+  it("has only the Remove button of the tab stop's row in the tab order", async () => {
+    const removeTabIndexes = () =>
+      within(grid())
+        .getAllByRole("button", { name: /^Remove / })
+        .map((button) => button.tabIndex);
+    await renderThree();
+
+    expect(removeTabIndexes()).toEqual([0, -1, -1]);
+
+    await clickRow(HOLIDAY);
+
+    expect(removeTabIndexes()).toEqual([-1, 0, -1]);
+  });
+
+  it("has a Details button in the tab order only in the tab stop's row", async () => {
+    await renderThree();
+    const details = within(row(NOTES)).getByRole("button", { name: "Details" });
+
+    expect(details.tabIndex).toBe(-1);
+
+    await clickRow(NOTES);
+
+    expect(details.tabIndex).toBe(0);
+  });
+
+  it("goes with Tab from the row to its Remove button and out of the grid, and back", async () => {
+    await renderThree();
+    const remove = screen.getByRole("button", { name: "Remove Film (2020).mkv" });
+    // The last button before the grid.
+    act(() => toolbarButton("Clear").focus());
+
+    await userEvent.tab();
+    expect(row(FILM)).toHaveFocus();
+
+    await userEvent.tab();
+    expect(remove).toHaveFocus();
+
+    await userEvent.tab();
+    expect(grid()).not.toContainElement(document.activeElement as HTMLElement);
+
+    act(() => remove.focus());
+    await userEvent.tab({ shift: true });
+    expect(row(FILM)).toHaveFocus();
+
+    await userEvent.tab({ shift: true });
+    expect(toolbarButton("Clear")).toHaveFocus();
+  });
+
+  it("says in the status line which file is selected, by mouse or keyboard", async () => {
+    await renderThree();
+    expect(statusText()).toBe("3 files in the library.");
+
+    await clickRow(HOLIDAY);
+    expect(statusText()).toBe("3 files in the library. Holiday.mov selected.");
+
+    await userEvent.keyboard("{ArrowUp}");
+    expect(statusText()).toBe("3 files in the library. Film (2020).mkv selected.");
+  });
+
+  it("says in the status line which file is selected after what an import left out", async () => {
+    backend.expandPaths = (paths) => Promise.resolve(found(paths, { leftOut: "files" }));
+    await renderThree();
+
+    await clickRow(HOLIDAY);
+
+    expect(statusText()).toBe(`3 files in the library. ${FILES_NOTE} Holiday.mov selected.`);
+  });
+
+  it("says nothing about a selection any more once the selected file is removed or the list cleared", async () => {
+    await renderThree();
+    await clickRow(HOLIDAY);
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove Film (2020).mkv" }));
+    expect(statusText()).toBe("2 files in the library. Holiday.mov selected.");
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove Holiday.mov" }));
+    expect(statusText()).toBe("1 file in the library.");
+
+    await clickRow(NOTES);
+    expect(statusText()).toBe("1 file in the library. notes.txt selected.");
+
+    await userEvent.click(toolbarButton("Clear"));
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  it("changes only the part of the status line about the selection, so that only it is read", async () => {
+    await renderThree();
+    const status = screen.getByRole("status");
+    expect(status).toHaveAttribute("aria-atomic", "false");
+    // What a screen reader reads of a live region that is not atomic: texts that came or changed.
+    const read: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const { type, target, addedNodes } of records) {
+        if (type === "characterData") read.push(target.textContent ?? "");
+        for (const node of addedNodes) read.push(node.textContent ?? "");
+      }
+    });
+    observer.observe(status, { subtree: true, childList: true, characterData: true });
+    onTestFinished(() => observer.disconnect());
+
+    await clickRow(HOLIDAY);
+
+    await waitFor(() => expect(read.join(" ")).toContain("Holiday.mov"));
+    expect(read.join(" ")).not.toContain("in the library");
+  });
 });
 
 describe("Library poster", () => {
@@ -1118,7 +1286,7 @@ describe("Library poster", () => {
 
   /** The Name cell of the row of `path`. */
   function nameCell(path: string) {
-    return within(table()).getByTitle(path);
+    return within(grid()).getByTitle(path);
   }
 
   /** Whether `element` comes before the text `name` inside `cell`. */
@@ -1149,7 +1317,7 @@ describe("Library poster", () => {
     expect(placeholder!.tagName).not.toBe("IMG");
     expect(placeholder).toHaveAttribute("aria-hidden", "true");
     expect(comesBeforeName(cell, placeholder!, "Film (2020).mkv")).toBe(true);
-    expect(within(table()).getByRole("rowheader", { name: "Film (2020).mkv" })).toBe(cell);
+    expect(within(grid()).getByRole("rowheader", { name: "Film (2020).mkv" })).toBe(cell);
     expect(cell.textContent?.trim()).toBe("Film (2020).mkv");
     expect(cell.querySelectorAll("img")).toHaveLength(0);
   });
@@ -1175,9 +1343,9 @@ describe("Library poster", () => {
     expect(poster).toHaveAttribute("decoding", "async");
     expect(cell.querySelectorAll(".library-poster")).toHaveLength(1);
     expect(comesBeforeName(cell, poster, "Film (2020).mkv")).toBe(true);
-    expect(within(table()).getByRole("rowheader", { name: "Film (2020).mkv" })).toBe(cell);
+    expect(within(grid()).getByRole("rowheader", { name: "Film (2020).mkv" })).toBe(cell);
     expect(
-      within(table())
+      within(grid())
         .getAllByRole("columnheader")
         .map((header) => header.textContent?.trim()),
     ).toEqual(["Name", "Duration", "Contents", ""]);
@@ -1215,7 +1383,7 @@ describe("Library poster", () => {
       expect(cover).toHaveAttribute("loading", "lazy");
       expect(cover).toHaveAttribute("decoding", "async");
       expect(comesBeforeName(cell, cover, "Film (2020).mkv")).toBe(true);
-      expect(within(table()).getByRole("rowheader", { name: "Film (2020).mkv" })).toBe(cell);
+      expect(within(grid()).getByRole("rowheader", { name: "Film (2020).mkv" })).toBe(cell);
       expect(cell.textContent?.trim()).toBe("Film (2020).mkv");
     });
 
@@ -1283,7 +1451,7 @@ describe("Library opening", () => {
 
   /** `aria-selected` of every body row, in order. */
   function selection() {
-    return within(table())
+    return within(grid())
       .getAllByRole("row")
       .slice(1)
       .map((element) => element.getAttribute("aria-selected"));
@@ -1321,7 +1489,7 @@ describe("Library opening", () => {
     await renderThree();
     expect(opened()).toBeNull();
 
-    await userEvent.dblClick(within(table()).getByTitle(HOLIDAY));
+    await userEvent.dblClick(within(grid()).getByTitle(HOLIDAY));
 
     expect(opened()).toBe(HOLIDAY);
     expect(selection()).toEqual(["false", "true", "false"]);
@@ -1353,7 +1521,7 @@ describe("Library opening", () => {
   ])("opens no row %s, by double-click or Enter, and Enter still selects it", async (_name, path, selected) => {
     await renderThree();
 
-    await userEvent.dblClick(within(table()).getByTitle(path));
+    await userEvent.dblClick(within(grid()).getByTitle(path));
 
     expect(opened()).toBeNull();
 
@@ -1379,12 +1547,12 @@ describe("Library inspector", () => {
 
     const region = inspector();
     expect(region).toBeInTheDocument();
-    expect(table()).not.toContainElement(region);
+    expect(grid()).not.toContainElement(region);
     expect(
-      table().compareDocumentPosition(region!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      grid().compareDocumentPosition(region!) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
 
-    await userEvent.click(within(table()).getByTitle(HOLIDAY));
+    await userEvent.click(within(grid()).getByTitle(HOLIDAY));
 
     expect(
       within(inspector()!).getByRole("heading", { level: 2, name: "Holiday.mov" }),
