@@ -237,7 +237,22 @@ button {
 
 .library-table {
   width: 100%;
+  /* Only some of the rows are in the document: columns as wide as these need would jump about
+     as the list scrolls. */
+  table-layout: fixed;
   border-collapse: collapse;
+}
+
+.library-table thead th:nth-child(2) {
+  width: 90px;
+}
+
+.library-table thead th:nth-child(3) {
+  width: 35%;
+}
+
+.library-table thead th:nth-child(4) {
+  width: 90px;
 }
 
 .library-table th,
@@ -253,10 +268,28 @@ button {
   font-weight: 400;
 }
 
-.library-table tbody th {
+/* Every row is `ROW_HEIGHT` (Library.tsx) high, whatever it holds, so nothing wraps. */
+.library-table tbody tr {
+  height: var(--row-height);
+}
+
+.library-table tbody th,
+.library-table tbody td {
+  overflow: hidden;
   font-weight: 400;
-  /* A long file name wraps inside its column and leaves the others their room. */
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+/* Not so the cell with the button, whose focus ring would be cut off. */
+.library-table tbody td:last-child {
+  overflow: visible;
+}
+
+.library-table .library-gap td {
+  padding: 0;
+  border: 0;
 }
 
 /* The poster, or the box that keeps its place. 16:9 at the height of two lines of text. */
@@ -362,10 +395,10 @@ button {
   align-items: start;
 }
 
-.library-split .library-table {
+.library-list {
   /* This base, the inspector's and the gap set where it wraps: below 420 + 24 + 280 px of room. */
   flex: 2 1 420px;
-  width: auto;
+  min-width: 0;
 }
 
 .inspector {
@@ -424,10 +457,6 @@ button {
 .inspector-chapters {
   margin: 0;
   padding-left: 2em;
-}
-
-.library-problem {
-  margin-right: 12px;
 }
 
 /* The live region around the overlay. Out of the flow, so that it is no cell of `.app`'s grid. */

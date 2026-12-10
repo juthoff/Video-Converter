@@ -1088,6 +1088,7 @@ describe("LibraryProvider thumbnails", () => {
     await add([FILM, HOLIDAY]);
 
     emit("thumbnails://ready", ready(FILM));
+    await settle();
 
     expect(thumbnailsOf(FILM)).toEqual(READY_THUMBNAILS);
     expect(thumbnailsOf(HOLIDAY)).toBeNull();

@@ -110,6 +110,10 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    The UI gets file URLs (asset protocol) for previews and thumbnails, and small JSON for
    everything else.
 
+8. **A long list costs no more than a short one.** Of the Library's rows only those on screen and
+   a few around them are in the document (`ui/src/library/rowWindow.ts`), and what becomes known
+   of the files is shown once per animation frame, however many answers came in since the last.
+
 ## The Media Player profile
 
 The default export target. `vc-core` holds the rules, taken from Media-Player's own playability

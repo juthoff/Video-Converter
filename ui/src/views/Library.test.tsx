@@ -30,11 +30,9 @@
  *     every row.
  * 9. A row shows the file name (full path on hover), and "–" and "Reading…" while the file is
  *    read, then its duration and main codecs: cell texts, `title`.
- * 10. A failed row shows the error message, with the detail in a `<pre>` behind "Details":
- *     row text, `aria-expanded`, detail visibility and element.
- * 11. A failed row without detail offers no Details button: buttons in the row.
- * 12. Message and detail of a failure are shown as text, never as markup: row text, number of
- *     `img` elements.
+ * 12. Message and detail of a failure, the one in the row and the other in the inspector, are
+ *     shown as text, never as markup: their texts, number of `img` elements. (What a failed row
+ *     shows is in Library.window.test.tsx.)
  * 13. "Remove <name>" removes that row only: rows.
  * 14. Clear empties the list and brings the empty view back: rows, role `grid`, summary,
  *     `aria-disabled`.
@@ -87,8 +85,8 @@
  * Selection (three rows: Film and Holiday read, notes.txt failed with a detail)
  * 20. No row is selected at first; clicking a row selects it, clicking another moves the
  *     selection: `aria-selected` of every body row.
- * 21. Remove and Details do not select their row, and leave the selection where it was:
- *     `aria-selected` of every body row, rows, `aria-expanded` of Details.
+ * 21. Remove does not select its row, and leaves the selection where it was: `aria-selected` of
+ *     every body row, rows.
  * 22. Exactly one row is in the tab order: the first while none is selected, then the selected
  *     one: `tabindex` of every body row.
  * 23. ArrowDown and ArrowUp on a focused row select and focus the next and previous row and stop
@@ -99,9 +97,9 @@
  *     focus.
  * 27. Enter and Space on a focused row select it, and their default (Space scrolls) is prevented:
  *     `aria-selected`, return value of `dispatchEvent` (false when prevented).
- * 28. Enter and Space on a row's Details or Remove button do what the button says and do not
- *     select the row; their default is not prevented: `aria-selected`, `aria-expanded`, rows,
- *     return value of `dispatchEvent`.
+ * 28. Enter and Space on a row's Remove button do what the button says and do not select the
+ *     row; their default is not prevented: `aria-selected`, rows, return value of
+ *     `dispatchEvent`.
  * 29. ArrowDown, ArrowUp, Home and End on a row are prevented, also where the selection cannot
  *     move further: return value of `dispatchEvent`.
  * 30. Other keys (a letter, Tab, Escape) on a row change nothing and are not prevented:
@@ -112,7 +110,6 @@
  *     answers: `aria-selected`, `tabindex`, focus, cell texts.
  * 58. Of all Remove buttons only the one in the tab stop's row is in the tab order: the first
  *     row's while none is selected, then the selected row's: `tabIndex` of every Remove button.
- * 59. The same holds for a Details button: its `tabIndex`.
  * 60. Tab goes from the toolbar to the one row, to its Remove button and then out of the grid,
  *     and Shift+Tab the same way back: focus.
  *
@@ -392,12 +389,6 @@ function expandCalls() {
   return vi.mocked(invoke).mock.calls.filter(([command]) => command === "expand_paths");
 }
 
-/** Asserts a text is not shown: either not rendered at all or rendered hidden. */
-function expectNotShown(text: string) {
-  const element = screen.queryByText(text);
-  if (element !== null) expect(element).not.toBeVisible();
-}
-
 /** Picks `paths` with Add files and waits until the rows are there. */
 async function addFiles(paths: string[]) {
   backend.open = () => Promise.resolve(paths);
@@ -591,41 +582,6 @@ describe("Library list", () => {
     );
   });
 
-  it("shows a failed file's message, with the detail in a pre behind Details", async () => {
-    renderLibrary();
-
-    await addFiles([NOTES]);
-
-    const failed = within(row(NOTES));
-    await waitFor(() => expect(failed.getByText(UNREADABLE.message)).toBeInTheDocument());
-    const details = failed.getByRole("button", { name: "Details" });
-    expect(details).toHaveAttribute("aria-expanded", "false");
-    expectNotShown(UNREADABLE.detail);
-
-    await userEvent.click(details);
-
-    const detail = failed.getByText(UNREADABLE.detail);
-    expect(detail).toBeVisible();
-    expect(detail.tagName).toBe("PRE");
-    expect(details).toHaveAttribute("aria-expanded", "true");
-
-    await userEvent.click(details);
-
-    expect(details).toHaveAttribute("aria-expanded", "false");
-    expectNotShown(UNREADABLE.detail);
-  });
-
-  it("offers no Details button for a failure without detail", async () => {
-    backend.probeFile = () => Promise.reject({ ...UNREADABLE, detail: null });
-    renderLibrary();
-
-    await addFiles([NOTES]);
-
-    const failed = within(row(NOTES));
-    await waitFor(() => expect(failed.getByText(UNREADABLE.message)).toBeInTheDocument());
-    expect(failed.queryByRole("button", { name: "Details" })).not.toBeInTheDocument();
-  });
-
   it("shows the message and detail of a failure as text, never as markup", async () => {
     backend.probeFile = () =>
       Promise.reject({
@@ -641,9 +597,10 @@ describe("Library list", () => {
     await waitFor(() =>
       expect(failed.getByText("<img src=x onerror=alert(1)>")).toBeInTheDocument(),
     );
-    await userEvent.click(failed.getByRole("button", { name: "Details" }));
+    await userEvent.click(failed.getByTitle(NOTES));
 
-    expect(failed.getByText("<img src=y onerror=alert(2)>")).toBeInTheDocument();
+    const inspector = within(screen.getByRole("region", { name: "Inspector" }));
+    expect(inspector.getByText("<img src=y onerror=alert(2)>")).toBeInTheDocument();
     expect(document.querySelectorAll("img")).toHaveLength(0);
   });
 
@@ -963,15 +920,9 @@ describe("Library selection", () => {
     expect(selection()).toEqual(["true", "false", "false"]);
   });
 
-  it("neither selects with Remove or Details nor moves the selection away", async () => {
+  it("neither selects with Remove nor moves the selection away", async () => {
     await renderThree();
     await clickRow(HOLIDAY);
-
-    const details = within(row(NOTES)).getByRole("button", { name: "Details" });
-    await userEvent.click(details);
-
-    expect(details).toHaveAttribute("aria-expanded", "true");
-    expect(selection()).toEqual(["false", "true", "false"]);
 
     await userEvent.click(screen.getByRole("button", { name: "Remove Film (2020).mkv" }));
 
@@ -1068,25 +1019,17 @@ describe("Library selection", () => {
     ["Enter", "Enter", "{Enter}"],
     ["Space", " ", " "],
   ])(
-    "neither selects with %s on Details or Remove nor keeps the button from acting",
+    "neither selects with %s on Remove nor keeps the button from acting",
     async (_name, key, typed) => {
       await renderThree();
       await clickRow(HOLIDAY);
-      const details = within(row(NOTES)).getByRole("button", { name: "Details" });
       const remove = within(row(FILM)).getByRole("button", { name: "Remove Film (2020).mkv" });
 
       // The keydown alone: nothing prevents what the browser does with it.
-      expect(pressKey(details, key)).toBe(true);
       expect(pressKey(remove, key)).toBe(true);
       expect(selection()).toEqual(["false", "true", "false"]);
 
       // The whole key press, as a user makes it: the button is pressed, the row not selected.
-      act(() => details.focus());
-      await userEvent.keyboard(typed);
-
-      expect(details).toHaveAttribute("aria-expanded", "true");
-      expect(selection()).toEqual(["false", "true", "false"]);
-
       act(() => remove.focus());
       await userEvent.keyboard(typed);
 
@@ -1169,17 +1112,6 @@ describe("Library selection", () => {
     await clickRow(HOLIDAY);
 
     expect(removeTabIndexes()).toEqual([-1, 0, -1]);
-  });
-
-  it("has a Details button in the tab order only in the tab stop's row", async () => {
-    await renderThree();
-    const details = within(row(NOTES)).getByRole("button", { name: "Details" });
-
-    expect(details.tabIndex).toBe(-1);
-
-    await clickRow(NOTES);
-
-    expect(details.tabIndex).toBe(0);
   });
 
   it("goes with Tab from the row to its Remove button and out of the grid, and back", async () => {

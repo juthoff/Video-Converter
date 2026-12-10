@@ -75,8 +75,9 @@ Where files come in. Drop files or folders onto the window, whichever view is sh
 once and fill in as they are read. **Clear** empties the list, and each row has **Remove**;
 neither touches the files themselves.
 
-A file that cannot be read stays in the list with the reason in place of its contents, and
-**Details** shows what FFmpeg said about it.
+A file that cannot be read stays in the list with the reason in place of its contents. Select it
+to see in the inspector what FFmpeg said about it. Every row has the same height, so a long name
+or reason is cut off; the whole text shows when the pointer rests on it.
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐

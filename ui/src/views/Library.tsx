@@ -1,10 +1,20 @@
-import { type KeyboardEvent, memo, useCallback, useState } from "react";
+import {
+  type CSSProperties,
+  type KeyboardEvent,
+  memo,
+  type ReactElement,
+  useCallback,
+  useRef,
+  useState,
+} from "react";
+import { flushSync } from "react-dom";
 import { showView } from "../route";
 import { Inspector } from "../library/Inspector";
 import { hasBackend, type ImportLimits, pickFiles, pickFolders } from "../backend";
 import { useReportError } from "../errors";
 import { formatDuration, mainCodecs } from "../format";
 import { type LibraryEntry, useLibrary } from "../library/LibraryProvider";
+import { useRowWindow } from "../library/rowWindow";
 import { Placeholder } from "./Placeholder";
 
 /** What a screen reader hears after the list changed. Nothing for an empty list. */
@@ -36,30 +46,21 @@ export function limitNotes(limits: ImportLimits | null): string[] {
   return notes;
 }
 
+/**
+ * The height of every row in pixels. One for all, so that a row's place in a list of thousands
+ * is known without laying out the rows above it; longer text is cut off.
+ */
+export const ROW_HEIGHT = 56;
+
+/** The `aria-rowindex` of the first file: rows count from 1, and 1 is the header. */
+const FIRST_ROW = 2;
+
 /** What a row says about the file's contents: what it holds, or why that is not known. */
-function Contents({ entry, tabStop }: { entry: LibraryEntry; tabStop: boolean }) {
-  const [detailShown, setDetailShown] = useState(false);
+function contents(entry: LibraryEntry): string {
   if (entry.status === "probing") return "Reading…";
   if (entry.media !== null) return mainCodecs(entry.media);
-  // Message and detail hold text from outside the app (the file's name, FFmpeg's output).
-  // They are only ever rendered as text.
-  const detail = entry.error?.detail ?? null;
-  return (
-    <>
-      <span className="library-problem">{entry.error?.message}</span>
-      {detail !== null && (
-        <button
-          type="button"
-          tabIndex={tabStop ? 0 : -1}
-          aria-expanded={detailShown}
-          onClick={() => setDetailShown((shown) => !shown)}
-        >
-          Details
-        </button>
-      )}
-      {detail !== null && detailShown && <pre className="error-detail">{detail}</pre>}
-    </>
-  );
+  // Holds text from outside the app (the file's name). It is only ever rendered as text.
+  return entry.error?.message ?? "";
 }
 
 /**
@@ -76,11 +77,11 @@ const Row = memo(function Row({
   onRemove,
 }: {
   entry: LibraryEntry;
-  /** The row's place in the grid, counted from 1, which is the header. */
+  /** The row's `aria-rowindex`. */
   rowIndex: number;
   selected: boolean;
   /**
-   * This row is the one the Tab key reaches, and then its buttons; the arrow keys go on from
+   * This row is the one the Tab key reaches, and then its button; the arrow keys go on from
    * it. The buttons of the other rows are for the mouse: thousands of them in the tab order
    * would lock the keyboard into the list.
    */
@@ -89,12 +90,13 @@ const Row = memo(function Row({
   onOpen: (entry: LibraryEntry) => void;
   onRemove: (path: string) => void;
 }) {
-  // A cover that could not be loaded is not tried again for this row. The address is kept, not
-  // a flag, so that a different cover later still gets its try.
+  // A cover that could not be loaded is not tried again while the row is in the document. The
+  // address is kept, not a flag, so that a different cover later still gets its try.
   const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
   const cover = entry.cover?.url === brokenUrl ? null : entry.cover;
   // The cover beside the file wins over a frame taken from it: somebody chose it.
   const picture = cover?.url ?? entry.thumbnails?.poster ?? null;
+  const text = contents(entry);
   return (
     <tr
       aria-rowindex={rowIndex}
@@ -128,9 +130,7 @@ const Row = memo(function Row({
         {entry.name}
       </th>
       <td>{formatDuration(entry.media?.duration ?? null)}</td>
-      <td>
-        <Contents entry={entry} tabStop={tabStop} />
-      </td>
+      <td title={text}>{text}</td>
       <td>
         {/* Every row has this button; the label says which file it removes. */}
         <button
@@ -146,13 +146,27 @@ const Row = memo(function Row({
   );
 });
 
+/** Takes the place of `rows` rows that are not in the document. */
+function Gap({ rows }: { rows: number }) {
+  return (
+    <tr className="library-gap" aria-hidden="true" style={{ height: rows * ROW_HEIGHT }}>
+      <td colSpan={4} />
+    </tr>
+  );
+}
+
 /** Where files come in. See "Library" in `docs/design/ui.md`. */
 export function Library() {
   const reportError = useReportError();
   const { entries, limits, selected, add, remove, clear, select, open } = useLibrary();
   const notes = limitNotes(limits);
   const status = [summary(entries), ...notes].filter((text) => text !== "").join(" ");
-  const current = entries.find((entry) => entry.path === selected);
+  const selectedIndex = entries.findIndex((entry) => entry.path === selected);
+  const current = entries[selectedIndex];
+  // One row is in the tab order: the selected one, or the first while none is.
+  const tabStop = Math.max(selectedIndex, 0);
+  const body = useRef<HTMLTableSectionElement>(null);
+  const { first, end } = useRowWindow(body, entries.length, ROW_HEIGHT);
   // Read once: the backend does not come or go while the window is open.
   const [backend] = useState(hasBackend);
   const empty = entries.length === 0;
@@ -179,13 +193,10 @@ export function Library() {
 
   /** Up, Down, Home and End move the selection, and the focus with it, from row to row. */
   const moveSelection = (event: KeyboardEvent<HTMLTableSectionElement>) => {
-    // INVARIANT: the body's rows are `entries`, one each and in the same order, so the index of
-    // a row is the index of its entry.
-    const rows = Array.from(event.currentTarget.rows);
     // Only keys pressed on a row itself: in a button of the row they belong to the button.
-    const from = rows.indexOf(event.target as HTMLTableRowElement);
-    if (from === -1) return;
-    const last = rows.length - 1;
+    if (!(event.target instanceof HTMLTableRowElement)) return;
+    const from = Number(event.target.getAttribute("aria-rowindex")) - FIRST_ROW;
+    const last = entries.length - 1;
     // Space selects the focused row, as a click does. Enter opens it, as a double-click does,
     // and only selects a row that cannot be opened.
     if (event.key === "Enter" || event.key === " ") {
@@ -207,8 +218,49 @@ export function Library() {
     if (to === undefined || entry === undefined) return;
     // Otherwise the keys would also scroll the view.
     event.preventDefault();
-    select(entry.path);
-    rows[to]?.focus();
+    // At once, because the row may not be in the document yet: the selected one always is.
+    flushSync(() => select(entry.path));
+    body.current?.querySelector<HTMLElement>(`[aria-rowindex="${to + FIRST_ROW}"]`)?.focus();
+  };
+
+  /** The rows on screen and the tab stop, with gaps in place of all others. */
+  const rows = () => {
+    const shown = Array.from({ length: end - first }, (_, offset) => first + offset);
+    // Always there, so that the row with the focus does not lose it by scrolling away.
+    if (tabStop < first) shown.unshift(tabStop);
+    else if (tabStop >= end) shown.push(tabStop);
+
+    const elements: ReactElement[] = [];
+    let next = 0;
+    const gapUpTo = (index: number) => {
+      if (index === next) return;
+      // INVARIANT: a gap keeps its side of the tab stop. React would otherwise move that row in
+      // the document when a gap changes sides, and a row that is moved loses the focus.
+      const side = index <= tabStop ? "before" : "after";
+      elements.push(<Gap key={`gap-${side}-${elements.length}`} rows={index - next} />);
+    };
+    for (const index of shown) {
+      const entry = entries[index];
+      if (entry === undefined) continue;
+      gapUpTo(index);
+      next = index + 1;
+      elements.push(
+        <Row
+          key={entry.path}
+          entry={entry}
+          rowIndex={index + FIRST_ROW}
+          selected={index === selectedIndex}
+          tabStop={index === tabStop}
+          // `select` and `remove` keep their identity in the provider (`useCallback`), and
+          // `openInEditor` here; a new function at every render would undo the memo on `Row`.
+          onSelect={select}
+          onOpen={openInEditor}
+          onRemove={remove}
+        />,
+      );
+    }
+    gapUpTo(entries.length);
+    return elements;
   };
 
   return (
@@ -252,39 +304,27 @@ export function Library() {
       ) : (
         <div className="library-split">
           {/* A grid and not a plain table: only there may a row be selected. */}
-          <table
-            className="library-table"
-            role="grid"
-            aria-label="Files"
-            aria-rowcount={entries.length + 1}
-          >
-            <thead>
-              <tr aria-rowindex={1}>
-                <th scope="col">Name</th>
-                <th scope="col">Duration</th>
-                <th scope="col">Contents</th>
-                <th scope="col" />
-              </tr>
-            </thead>
-            <tbody onKeyDown={moveSelection}>
-              {entries.map((entry, index) => (
-                <Row
-                  key={entry.path}
-                  entry={entry}
-                  rowIndex={index + 2}
-                  selected={entry.path === selected}
-                  // One row is in the tab order: the selected one, or the first while none is.
-                  tabStop={selected === null ? index === 0 : entry.path === selected}
-                  // `select` and `remove` keep their identity in the provider (`useCallback`),
-                  // and `openInEditor` here; a new function at every render would undo the memo
-                  // on `Row`.
-                  onSelect={select}
-                  onOpen={openInEditor}
-                  onRemove={remove}
-                />
-              ))}
-            </tbody>
-          </table>
+          <div className="library-list">
+            <table
+              className="library-table"
+              role="grid"
+              aria-label="Files"
+              aria-rowcount={entries.length + 1}
+              style={{ "--row-height": `${ROW_HEIGHT}px` } as CSSProperties}
+            >
+              <thead>
+                <tr aria-rowindex={1}>
+                  <th scope="col">Name</th>
+                  <th scope="col">Duration</th>
+                  <th scope="col">Contents</th>
+                  <th scope="col" />
+                </tr>
+              </thead>
+              <tbody ref={body} onKeyDown={moveSelection}>
+                {rows()}
+              </tbody>
+            </table>
+          </div>
           <Inspector />
         </div>
       )}

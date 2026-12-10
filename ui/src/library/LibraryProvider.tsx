@@ -114,12 +114,38 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   // there is still something to cancel for.
   const awaited = useRef(new Set<string>());
 
-  /** Replaces part of the entry with this path. The other entries keep their identity. */
+  // What became known of entries since the last animation frame, and the frame that will show it.
+  const changes = useRef(new Map<string, Partial<LibraryEntry>>());
+  const frame = useRef<number | null>(null);
+
+  /**
+   * Replaces part of the entry with this path. The other entries keep their identity.
+   *
+   * At the next animation frame, with all that arrived by then: an import of thousands of files
+   * gets many answers between two frames, and each change copies the whole list.
+   */
   const change = useCallback((path: string, part: Partial<LibraryEntry>) => {
-    setEntries((current) =>
-      current.map((entry) => (entry.path === path ? { ...entry, ...part } : entry)),
-    );
+    changes.current.set(path, { ...changes.current.get(path), ...part });
+    frame.current ??= requestAnimationFrame(() => {
+      frame.current = null;
+      const changed = changes.current;
+      changes.current = new Map();
+      setEntries((current) =>
+        current.map((entry) => {
+          const parts = changed.get(entry.path);
+          return parts === undefined ? entry : { ...entry, ...parts };
+        }),
+      );
+    });
   }, []);
+
+  useEffect(
+    () => () => {
+      if (frame.current !== null) cancelAnimationFrame(frame.current);
+      frame.current = null;
+    },
+    [],
+  );
 
   const finish = useCallback(
     (path: string, ticket: number, result: Pick<LibraryEntry, "status" | "media" | "error">) => {
@@ -253,6 +279,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const remove = useCallback((path: string) => {
     listed.current.delete(path);
+    // Added again before the frame, the path would get the old answer.
+    changes.current.delete(path);
     // Also from the queue: added again before its turn, the path would be read twice.
     waiting.current = waiting.current.filter((queued) => queued !== path);
     cancelAwaited(path);
@@ -275,6 +303,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const clear = useCallback(() => {
     listed.current.clear();
+    changes.current.clear();
     waiting.current = [];
     for (const path of [...awaited.current]) cancelAwaited(path);
     // `running` stays as it is: the reads under way still end and count themselves down.
