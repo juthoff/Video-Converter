@@ -193,8 +193,10 @@ fn run_until(
     };
     if let (Some(lines), Some(on_line)) = (&lines, on_line.as_mut()) {
         // What the job printed last, up to the closing of its pipe. Like the error output
-        // below, a pipe kept open by a process the job left behind is not waited for long.
-        while let Ok(line) = lines.recv_timeout(OUTPUT_GRACE) {
+        // below, a pipe kept open by a process the job left behind is not waited for long:
+        // one grace in total, however many lines such a process keeps printing.
+        let until = Instant::now() + OUTPUT_GRACE;
+        while let Ok(line) = lines.recv_timeout(until.saturating_duration_since(Instant::now())) {
             on_line(&line);
         }
     }
@@ -383,6 +385,10 @@ mod tests {
     //!     promptly when cancelled (from `on_line`): at most the rest of one batch of
     //!     `WAITING_LINES` reaches `on_line` after the cancel: `Ok(JobEnd::Cancelled)`, time from
     //!     cancel to return, lines received after the cancel, the process id no longer exists.
+    //! 31. A job that exits but leaves behind a process that keeps printing to its stdout (a
+    //!     line every 100 ms for about 10 s) is waited for at most `OUTPUT_GRACE` in total, not
+    //!     a fresh `OUTPUT_GRACE` after every line (issue #96): `Ok(JobEnd::Finished)`, "first"
+    //!     among the lines received, time from start to return under 3 seconds.
 
     use super::*;
     use crate::error::FfmpegError;
@@ -1136,6 +1142,58 @@ mod tests {
             let after = taken - BEFORE_CANCEL;
             assert!(after < WAITING_LINES, "{after} lines after the cancel");
             assert!(!process_exists(&pid), "process {pid} is left over");
+        }
+
+        /// Kills the process whose id is in the file when dropped, so that a process a test
+        /// left behind ends on every path, failed assertions included.
+        struct KillOnDrop(std::path::PathBuf);
+
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Ok(pid) = fs::read_to_string(&self.0) {
+                    let _ = Command::new("kill")
+                        .arg(pid.trim())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+
+        #[test]
+        fn a_process_left_behind_that_keeps_printing_is_waited_for_one_grace_in_total() {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("left-behind");
+            let _left_behind = KillOnDrop(pid_file.clone());
+            // The loop inherits stdout and prints every 100 ms, far more often than
+            // `OUTPUT_GRACE`; it ends on its own after about 10 s, should the kill miss it.
+            let script = format!(
+                "(i=0; while [ $i -lt 100 ]; do echo tick; sleep 0.1; i=$((i+1)); done) & \
+                 echo $! > '{}'; echo first; exit 0",
+                pid_file.display()
+            );
+            let (sender, receiver) = mpsc::channel();
+            let started = Instant::now();
+            thread::spawn(move || {
+                let _ = sender.send(sh_output(
+                    &script,
+                    Priority::Normal,
+                    &CancelToken::default(),
+                ));
+            });
+
+            let (result, lines) = receiver
+                .recv_timeout(Duration::from_secs(30))
+                .expect("run_with_output did not return");
+            let took = started.elapsed();
+
+            assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
+            assert!(lines.iter().any(|line| line == "first"), "{lines:?}");
+            assert!(
+                took < Duration::from_secs(3),
+                "returned after {took:?}, having handed over {} lines",
+                lines.len()
+            );
         }
     }
 }
