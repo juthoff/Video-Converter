@@ -144,6 +144,8 @@ export function Library() {
   // Read once: the backend does not come or go while the window is open.
   const [backend] = useState(hasBackend);
   const empty = entries.length === 0;
+  // A search that stopped early may have found nothing: its note can be cleared all the same.
+  const clearable = backend && (!empty || notes.length > 0);
 
   const addPicked = (pick: () => Promise<string[]>) => {
     if (!backend) return;
@@ -209,17 +211,16 @@ export function Library() {
         </button>
         <button
           type="button"
-          aria-disabled={!backend || empty}
+          aria-disabled={!clearable}
           onClick={() => {
-            if (backend && !empty) clear();
+            if (clearable) clear();
           }}
         >
           Clear
         </button>
       </div>
-      {/* Always there: a live region is announced when its content changes, not when it appears. */}
-      {/* The notes are said here too: mounted together with their text below, they are not
-          announced. */}
+      {/* Always there: a live region is announced when its content changes, not when it appears.
+          The notes below appear with their text, so they are said here too. */}
       <p className="visually-hidden" role="status">
         {[summary(entries), ...notes].filter((text) => text !== "").join(" ")}
       </p>

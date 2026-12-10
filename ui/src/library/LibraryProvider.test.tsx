@@ -26,8 +26,10 @@
  *    out sets it to what the backend said; a later import that hit nothing keeps it; `clear()`
  *    makes it null again: `limits`.
  * 9a. An import that only skipped deep folders sets `limits` with `leftOut` null: `limits`.
- * 9b. A later report merges with the earlier one: the newer non-null `leftOut` wins, a null one
- *     keeps the earlier, and `skippedDeep` stays true once it was: `limits` after each import.
+ * 9b. A later report merges with the earlier one: `leftOut` "entries" replaces "files", a null
+ *     one keeps the earlier, and `skippedDeep` stays true once it was: `limits` after each import.
+ * 9c. A later `leftOut` "files" does not replace an earlier "entries" (an incomplete search
+ *     outranks a full list), but does count again after `clear()`: `limits` after each import.
  *
  * Removing and clearing
  * 10. `remove` drops one entry and keeps the others in order: entries.
@@ -636,7 +638,7 @@ describe("LibraryProvider limits", () => {
     });
   });
 
-  it("merges a later report: the newer leftOut wins unless it is null, skippedDeep stays", async () => {
+  it('merges a later report: "entries" replaces "files", a null leftOut does not, skippedDeep stays', async () => {
     holdProbes();
     renderLibrary();
 
@@ -659,6 +661,35 @@ describe("LibraryProvider limits", () => {
     expect(library().limits).toEqual({
       leftOut: "entries",
       skippedDeep: true,
+      maxFiles: 10000,
+      maxDepth: 16,
+    });
+  });
+
+  it('keeps "entries" through a later "files", until the list is cleared', async () => {
+    holdProbes();
+    renderLibrary();
+
+    backend.expandPaths = () => Promise.resolve(found(["/one/1.mp4"], { leftOut: "entries" }));
+    await add(["/one"]);
+    backend.expandPaths = () => Promise.resolve(found(["/two/1.mp4"], { leftOut: "files" }));
+    await add(["/two"]);
+
+    // The premise: the second import took place.
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/one/1.mp4", "/two/1.mp4"]);
+    expect(library().limits).toEqual({
+      leftOut: "entries",
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+    });
+
+    act(() => library().clear());
+    await add(["/two"]);
+
+    expect(library().limits).toEqual({
+      leftOut: "files",
+      skippedDeep: false,
       maxFiles: 10000,
       maxDepth: 16,
     });

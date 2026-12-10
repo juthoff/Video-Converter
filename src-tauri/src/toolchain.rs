@@ -9,7 +9,7 @@ use vc_ffmpeg::locate::Toolchain;
 
 /// How long a failed search is remembered. An import of many files without FFmpeg then
 /// searches, and writes its warning, once and not once per file; the user who is installing
-/// FFmpeg or correcting the setting right now waits no longer than this for it to be seen.
+/// FFmpeg right now waits no longer than this for it to be seen.
 pub const FAILURE_MEMORY: Duration = Duration::from_secs(5);
 
 /// What the last search gave.
@@ -35,13 +35,23 @@ impl ToolchainCache {
         &self,
         locate: impl FnOnce() -> Result<Toolchain, FfmpegError>,
     ) -> Result<Toolchain, FfmpegError> {
-        self.get_or_locate_at(Instant::now(), locate)
+        self.get_or_locate_by(Instant::now, locate)
     }
 
     /// [`ToolchainCache::get_or_locate`] at the moment `now`.
+    #[cfg(test)]
     fn get_or_locate_at(
         &self,
         now: Instant,
+        locate: impl FnOnce() -> Result<Toolchain, FfmpegError>,
+    ) -> Result<Toolchain, FfmpegError> {
+        self.get_or_locate_by(|| now, locate)
+    }
+
+    /// [`ToolchainCache::get_or_locate`] with the time taken from `clock`.
+    fn get_or_locate_by(
+        &self,
+        clock: impl Fn() -> Instant,
         locate: impl FnOnce() -> Result<Toolchain, FfmpegError>,
     ) -> Result<Toolchain, FfmpegError> {
         // INVARIANT: the lock is held while `locate` runs. Locating starts three processes;
@@ -50,7 +60,9 @@ impl ToolchainCache {
         let mut outcome = self.lock();
         match &*outcome {
             Outcome::Found(toolchain) => return Ok(toolchain.clone()),
-            Outcome::Failed(at, error) if now.saturating_duration_since(*at) < FAILURE_MEMORY => {
+            Outcome::Failed(at, error)
+                if clock().saturating_duration_since(*at) < FAILURE_MEMORY =>
+            {
                 if let Some(again) = search_failure(error) {
                     return Err(again);
                 }
@@ -60,9 +72,10 @@ impl ToolchainCache {
         let found = locate();
         *outcome = match &found {
             Ok(toolchain) => Outcome::Found(toolchain.clone()),
-            Err(error) => {
-                search_failure(error).map_or(Outcome::Unknown, |error| Outcome::Failed(now, error))
-            }
+            // The memory starts when the search ends: one that waits for a program that hangs
+            // takes longer than `FAILURE_MEMORY` and would be forgotten before it is over.
+            Err(error) => search_failure(error)
+                .map_or(Outcome::Unknown, |error| Outcome::Failed(clock(), error)),
         };
         found
     }
@@ -83,7 +96,7 @@ impl ToolchainCache {
 
 /// A copy of `error` if it is one a search for FFmpeg ends with, and nothing otherwise. Only
 /// these are remembered: they say something about the FFmpeg on this machine that holds for
-/// the next file too.
+/// the next file too. Copied by hand: `FfmpegError` can hold an `io::Error`, so it is not `Clone`.
 fn search_failure(error: &FfmpegError) -> Option<FfmpegError> {
     match error {
         FfmpegError::NotFound {
@@ -112,7 +125,12 @@ fn search_failure(error: &FfmpegError) -> Option<FfmpegError> {
             path: path.clone(),
             reason: reason.clone(),
         }),
-        _ => None,
+        // Listed, not `_`: a new variant must be decided on here when it is added.
+        FfmpegError::Io { .. }
+        | FfmpegError::InvalidJobId(_)
+        | FfmpegError::InvalidPath { .. }
+        | FfmpegError::MediaUnreadable { .. }
+        | FfmpegError::JobFailed { .. } => None,
     }
 }
 
@@ -144,8 +162,13 @@ mod tests {
     //!     `Toolchain`, number of `locate` runs.
     //! 11. A hundred calls within the memory locate once and all fail alike: number of `locate`
     //!     runs, `kind()` of every error.
+    //! 12. The memory of a failure starts when the search ends, not when it began: a search that
+    //!     takes 10 seconds, longer than `FAILURE_MEMORY`, is remembered 1 ms after its end and
+    //!     until `FAILURE_MEMORY` after it: `kind()` of the remembered errors, number of `locate`
+    //!     runs, the returned `Toolchain` once it is forgotten.
 
     use super::*;
+    use std::cell::Cell;
     use std::io;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -443,5 +466,41 @@ mod tests {
 
         assert_eq!(runs.load(Ordering::SeqCst), 1, "located again");
         assert_eq!(kinds, [ErrorKind::FfmpegNotFound; 100]);
+    }
+
+    #[test]
+    fn the_memory_of_a_failure_starts_when_the_search_ends() {
+        let cache = ToolchainCache::default();
+        let runs = AtomicUsize::new(0);
+        let now = Cell::new(Instant::now());
+        let clock = || now.get();
+        cache
+            .get_or_locate_by(clock, || {
+                // The search waits 10 seconds for a program that hangs.
+                now.set(now.get() + Duration::from_secs(10));
+                fails(not_found, &runs)()
+            })
+            .expect_err("nothing found");
+        let end = now.get();
+
+        now.set(end + Duration::from_millis(1));
+        let right_after = cache
+            .get_or_locate_by(clock, finds(toolchain("a"), &runs))
+            .expect_err("the failure is remembered right after the search");
+        now.set(just_before_forgetting(end));
+        let at_the_last = cache
+            .get_or_locate_by(clock, finds(toolchain("a"), &runs))
+            .expect_err("the failure is remembered to the end of its memory");
+        let runs_within = runs.load(Ordering::SeqCst);
+        now.set(end + FAILURE_MEMORY);
+        let found = cache
+            .get_or_locate_by(clock, finds(toolchain("a"), &runs))
+            .unwrap();
+
+        assert_eq!(right_after.kind(), ErrorKind::FfmpegNotFound);
+        assert_eq!(at_the_last.kind(), ErrorKind::FfmpegNotFound);
+        assert_eq!(runs_within, 1, "located again within the memory");
+        assert_eq!(found, toolchain("a"));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 }

@@ -185,11 +185,12 @@ disk cannot run away:
 | directory entries looked at by one call | 200,000 |
 | hidden entries (name starts with `.`) | skipped |
 | links to folders | not followed, since one could lead back up the tree; a link the user names is searched |
-| `.ts` files found in a folder | kept only if they start as an MPEG transport stream does (sync byte `0x47` at 0 and 188), since TypeScript files have the same extension; one the user names is always kept |
-| the same file under two paths | listed once, under the path met first: files are compared by what they are on disk (links followed, `.` removed, case as stored) |
+| `.ts` files found in a folder | kept only if they start as an MPEG transport stream does (sync byte `0x47` at 0 and, if the file is that long, at 188), since TypeScript files have the same extension; one the user names is always kept |
+| the same file under two paths | listed once, under the path met first (within one folder, the one that sorts first): files are compared by what they are on disk (links followed, `.` removed, case as stored) |
 | names that are not valid text | skipped, since they cannot be sent to the UI or to FFmpeg |
 
 When more files are found than one call returns, the first in the order of the list are kept.
+At the entry limit the search stops and keeps what it found by then.
 The answer says which limit cut it short (`leftOut`), whether folders below the depth limit were
 passed over (`skippedDeep`), and what the limits are, so that the UI can say what is missing
 without a copy of the numbers. Network paths are accepted here: films on

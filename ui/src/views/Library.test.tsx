@@ -48,6 +48,10 @@
  *     says both in that order: document order of the notes, text of role `status`.
  * 48. Clear takes the notes away and empties the status line: notes in the document, role
  *     `status`.
+ * 54. A search that stopped early without finding a video shows its note over the empty list,
+ *     and the status line holds that note alone, without a leading space: role `table`, text of
+ *     role `status`, visibility and class of the note paragraph.
+ * 55. Clear takes such a note away although no file is listed: text of role `status`, the note.
  *
  * limitNotes (the pure function behind the notes)
  * 49. No limits, and limits that hit nothing, give no notes: return value.
@@ -728,6 +732,29 @@ describe("Library status", () => {
     expect(screen.queryByText(FILES_NOTE)).not.toBeInTheDocument();
     expect(screen.queryByText(DEEP_NOTE)).not.toBeInTheDocument();
     expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  it("shows the note over an empty list, and the status line holds nothing but the note", async () => {
+    renderLibrary();
+
+    await addArchive(found([], { leftOut: "entries" }));
+
+    // Compared exactly: no summary of no files, and no space where it would be.
+    await waitFor(() => expect(statusText()).toBe(ENTRIES_NOTE));
+    // The status line has the same text here, so the note is found by its class.
+    expect(screen.getByText(ENTRIES_NOTE, { selector: "p.library-note" })).toBeVisible();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("takes the note over an empty list away with Clear", async () => {
+    renderLibrary();
+    await addArchive(found([], { leftOut: "entries" }));
+    await waitFor(() => expect(statusText()).toBe(ENTRIES_NOTE));
+
+    await userEvent.click(screen.getByRole("button", { name: "Clear" }));
+
+    expect(statusText()).toBe("");
+    expect(screen.queryByText(ENTRIES_NOTE)).not.toBeInTheDocument();
   });
 });
 

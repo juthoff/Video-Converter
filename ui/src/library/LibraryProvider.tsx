@@ -237,7 +237,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       // is still missing from the list.
       if (leftOut !== null || skippedDeep) {
         setLimits((earlier) => ({
-          leftOut: leftOut ?? earlier?.leftOut ?? null,
+          // As within one search (`Search::keep` in `src-tauri/src/import.rs`), an incomplete
+          // search ("entries") outranks a full list.
+          leftOut:
+            earlier?.leftOut === "entries" ? "entries" : (leftOut ?? earlier?.leftOut ?? null),
           skippedDeep: skippedDeep || (earlier?.skippedDeep ?? false),
           maxFiles,
           maxDepth,

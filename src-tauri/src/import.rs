@@ -73,6 +73,8 @@ struct Search {
 /// What `path` is on disk, whatever way it was spelled: with links followed, `.` and `..`
 /// taken out and, where the file system ignores case, the case the name is stored in. A path
 /// that leads nowhere is only its own text.
+///
+/// Only for comparing: on Windows it starts with `\\?\`, which is not for the UI or FFmpeg.
 fn identity(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
@@ -97,14 +99,15 @@ fn looks_like_transport_stream(path: &Path) -> bool {
 
 /// The order files of a folder are listed in: by path without regard to case. The path itself
 /// is the second key, so that names that differ only in case keep a fixed order.
-fn sort_key(path: &str) -> (String, &str) {
-    (path.to_lowercase(), path)
+fn sort_key(path: &str) -> (String, String) {
+    (path.to_lowercase(), path.to_owned())
 }
 
 impl Search {
-    /// Adds `file` unless it is there already, or notes that the file limit is reached.
-    fn keep(&mut self, file: String) {
-        let identity = identity(Path::new(&file));
+    /// Adds `file`, which on disk is `identity`, unless it is there already, or notes that the
+    /// file limit is reached.
+    fn keep(&mut self, identity: PathBuf, file: String) {
+        // INVARIANT: asked before the limit: a file that is listed already is not left out.
         if self.seen.contains(&identity) {
             return;
         }
@@ -130,7 +133,11 @@ impl Search {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
-            for entry in entries.flatten() {
+            let real_dir = identity(&dir);
+            // INVARIANT: the first error ends the folder. When a network share goes away, Windows
+            // reports the error again for every entry asked for: passing over errors would never
+            // end, since they do not count against the entry limit.
+            for entry in entries.map_while(Result::ok) {
                 self.entries += 1;
                 if self.entries > self.limits.max_entries {
                     self.left_out = Some(LeftOut::Entries);
@@ -155,9 +162,12 @@ impl Search {
                     continue;
                 }
                 // INVARIANT: a link to a folder is never entered. It could lead back up the
-                // tree, and the search would never end. A link to a file is that file.
-                let is_file = kind.is_file() || (kind.is_symlink() && path.is_file());
-                if !is_file || !has_video_extension(&path) {
+                // tree, and the search would go round until a limit stops it. A link to a file
+                // is that file. The name is asked first, so that only links named like videos
+                // are followed.
+                if !has_video_extension(&path)
+                    || !(kind.is_file() || (kind.is_symlink() && path.is_file()))
+                {
                     continue;
                 }
                 let is_ts = path
@@ -171,9 +181,14 @@ impl Search {
                 let Some(text) = path.to_str() else {
                     continue;
                 };
-                // Listed already, for example given by itself next to its folder. It must not
-                // use up the limit a second time.
-                let identity = identity(&path);
+                // Only a link is resolved by itself. Any other file is its name in the folder,
+                // which saves resolving every path, slow on a network share.
+                let identity = if kind.is_symlink() {
+                    identity(&path)
+                } else {
+                    real_dir.join(entry.file_name())
+                };
+                // Listed already, for example given by itself next to its folder.
                 if self.seen.contains(&identity) {
                     continue;
                 }
@@ -190,14 +205,9 @@ impl Search {
             }
         }
         let mut found: Vec<(PathBuf, String)> = found.into_iter().collect();
-        found.sort_by_cached_key(|(_, path)| (path.to_lowercase(), path.clone()));
-        let room = self.limits.max_files.saturating_sub(self.files.len());
-        if found.len() > room {
-            self.left_out.get_or_insert(LeftOut::Files);
-        }
-        for (identity, file) in found.into_iter().take(room) {
-            self.seen.insert(identity);
-            self.files.push(file);
+        found.sort_by_cached_key(|(_, path)| sort_key(path));
+        for (identity, file) in found {
+            self.keep(identity, file);
         }
     }
 }
@@ -223,7 +233,10 @@ pub fn expand_with(paths: &[PathBuf], limits: &Limits) -> Result<Expanded, Comma
         skipped_deep: false,
     };
     for path in paths {
-        if search.left_out.is_some() {
+        // The work ends early only when the list is full and something is known to be left out.
+        // After the entry limit alone, a file the user named is still kept (it costs no entry);
+        // a folder then stops at its first entry.
+        if search.left_out.is_some() && search.files.len() >= limits.max_files {
             break;
         }
         // `is_dir` follows links: a link to a folder that the user named is searched. Only the
@@ -232,7 +245,7 @@ pub fn expand_with(paths: &[PathBuf], limits: &Limits) -> Result<Expanded, Comma
             search.folder(path);
         } else if let Some(text) = path.to_str() {
             // A file, or nothing at all: reading it later says what is wrong with it.
-            search.keep(text.to_owned());
+            search.keep(identity(path), text.to_owned());
         }
     }
     Ok(Expanded {
@@ -354,6 +367,23 @@ mod tests {
     //! 42. `expand_paths` reports 10 000 files and 16 levels: `max_files`, `max_depth`.
     //! 43. In JSON `leftOut` is null, `"files"` or `"entries"`, and there are no other keys than
     //!     the five: JSON value for each.
+    //! 44. After a folder hit the entry limit, a file the user names later in the list is still
+    //!     kept, and a second folder, before or after it, adds nothing: the whole result.
+    //! 45. After a folder hit the entry limit, a named file that finds the list full is left out
+    //!     and `Entries` stays the reason: the whole result.
+    //!
+    //! One file met by name and by folder (a plain file in a folder is known by the folder's real
+    //! path and its name, a link by what it leads to)
+    //! 46. A file given by name and a folder that holds it, reached through a link, list it once,
+    //!     also in a sub-folder, at its first place and in either order (Unix only): the whole
+    //!     result.
+    //! 47. A link in one folder to a file in another that is searched too lists the file once:
+    //!     for two given folders under the one given first, below one given folder under the path
+    //!     that sorts first (Unix only): the whole result.
+    //! 48. A file given in another case before its folder is listed once, as given, on a file
+    //!     system that ignores case (nothing is asserted where it does not): the whole result.
+    //! 49. In a folder, a link named like a video that leads to a folder or nowhere, and a link
+    //!     to a video that is not named like one, are not listed (Unix only): the whole result.
 
     use super::*;
     use std::fs;
@@ -1183,5 +1213,153 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    /// A folder with four entries, none of them a video: one more than a limit of three.
+    fn folder_of_four_notes() -> TempDir {
+        let root = folder();
+        for n in 1..=4 {
+            touch(root.path(), &format!("note {n}.txt"));
+        }
+        root
+    }
+
+    #[test]
+    fn after_the_entry_limit_a_named_file_is_still_kept_and_another_folder_adds_nothing() {
+        let first = folder_of_four_notes();
+        let second = folder();
+        touch(second.path(), "in second folder.mp4");
+        let elsewhere = folder();
+        let named = touch(elsewhere.path(), "named.mp4");
+        let three_entries = limits(16, 100, 3);
+        let (first, second) = (first.path().to_owned(), second.path().to_owned());
+
+        let file_then_folder = expand_with(
+            &[first.clone(), named.clone(), second.clone()],
+            &three_entries,
+        )
+        .unwrap();
+        let folder_then_file =
+            expand_with(&[first, second, named.clone()], &three_entries).unwrap();
+
+        let only_named = outcome(
+            &three_entries,
+            texts(&[named]),
+            Some(LeftOut::Entries),
+            false,
+        );
+        assert_eq!(file_then_folder, only_named);
+        assert_eq!(folder_then_file, only_named);
+    }
+
+    #[test]
+    fn after_the_entry_limit_a_named_file_that_finds_the_list_full_does_not_change_the_reason() {
+        let notes = folder_of_four_notes();
+        let elsewhere = folder();
+        let kept = touch(elsewhere.path(), "a.mp4");
+        let too_many = touch(elsewhere.path(), "b.mp4");
+        let one_file = limits(16, 1, 3);
+
+        let result = expand_with(
+            &[notes.path().to_owned(), kept.clone(), too_many],
+            &one_file,
+        )
+        .unwrap();
+
+        assert_eq!(
+            result,
+            outcome(&one_file, texts(&[kept]), Some(LeftOut::Entries), false)
+        );
+    }
+
+    // ----- one file met by name and by folder -----
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_file_and_a_link_to_its_folder_list_the_file_once_at_its_first_place() {
+        use std::os::unix::fs::symlink;
+        let root = folder();
+        let film = touch(root.path(), "film.mp4");
+        let episode = touch(root.path(), "season/episode.mkv");
+        let elsewhere = folder();
+        let link = elsewhere.path().join("films");
+        symlink(root.path(), &link).unwrap();
+
+        let files_first = expanded(&[episode.clone(), film.clone(), link.clone()]);
+        let link_first = expanded(&[link.clone(), episode.clone(), film.clone()]);
+
+        assert_eq!(files_first, complete(texts(&[episode, film])));
+        assert_eq!(
+            link_first,
+            complete(texts(&[
+                link.join("film.mp4"),
+                link.join("season").join("episode.mkv")
+            ]))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_in_another_folder_searched_too_lists_the_file_once() {
+        use std::os::unix::fs::symlink;
+        let root = folder();
+        let film = touch(root.path(), "b/film.mp4");
+        let own = touch(root.path(), "a/own.mp4");
+        let alias = root.path().join("a").join("alias.mp4");
+        symlink(&film, &alias).unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+
+        let link_first = expanded(&[a.clone(), b.clone()]);
+        let file_first = expanded(&[b, a]);
+        let one_tree = expanded(&[root.path().to_owned()]);
+
+        assert_eq!(
+            link_first,
+            complete(texts(&[alias.clone(), own.clone()])),
+            "the folder with the link given first"
+        );
+        assert_eq!(
+            file_first,
+            complete(texts(&[film, own.clone()])),
+            "the folder with the file given first"
+        );
+        assert_eq!(one_tree, complete(texts(&[alias, own])), "one given folder");
+    }
+
+    #[test]
+    fn a_file_given_in_another_case_before_its_folder_is_listed_once() {
+        let root = folder();
+        touch(root.path(), "film.mp4");
+        let upper = root.path().join("FILM.MP4");
+        if !upper.exists() {
+            // The file system tells case apart: these are two different names, nothing to test.
+            return;
+        }
+
+        let result = expanded(&[upper.clone(), root.path().to_owned()]);
+
+        assert_eq!(result, complete(texts(&[upper])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_that_lead_to_no_file_or_are_not_named_like_a_video_are_not_listed() {
+        use std::os::unix::fs::symlink;
+        let elsewhere = folder();
+        let outside_video = touch(elsewhere.path(), "outside.mp4");
+        let root = folder();
+        let own = touch(root.path(), "own.mp4");
+        symlink(elsewhere.path(), root.path().join("folder.mp4")).unwrap();
+        symlink(
+            elsewhere.path().join("gone.mp4"),
+            root.path().join("broken.mp4"),
+        )
+        .unwrap();
+        symlink(outside_video, root.path().join("video.txt")).unwrap();
+
+        let result = expanded(&[root.path().to_owned()]);
+
+        assert_eq!(result, complete(texts(&[own])));
     }
 }
