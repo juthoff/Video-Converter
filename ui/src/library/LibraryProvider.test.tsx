@@ -85,6 +85,15 @@
  * 38. `clear` cancels exactly the thumbnails still awaited: paths of the `cancel_thumbnails`
  *     calls.
  * 39. A rejected cancel is ignored: role `alert`, entries.
+ *
+ * Opening (the file the Editor shows)
+ * 40. Nothing is opened at first: `opened`.
+ * 41. `open` of a listed path opens it and selects it; another path moves both: `opened`,
+ *     `selected`.
+ * 42. `open` of a path that is not listed changes neither, opened or not: `opened`, `selected`.
+ * 43. Removing the opened file opens nothing; removing another keeps it open: `opened`,
+ *     entries.
+ * 44. `clear` opens nothing: `opened`.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -1027,6 +1036,75 @@ describe("LibraryProvider thumbnails", () => {
     expect(calls("cancel_thumbnails")).toHaveLength(1);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(library().entries).toEqual([]);
+  });
+});
+
+describe("LibraryProvider opening", () => {
+  it("opens nothing at first", () => {
+    renderLibrary();
+
+    expect(library().opened).toBeNull();
+  });
+
+  it("opens and selects a listed path, and another path moves both", async () => {
+    backend.probeFile = () => Promise.resolve(media(2));
+    renderLibrary();
+    await add(["/videos/a.mp4", "/videos/b.mp4"]);
+
+    act(() => library().open("/videos/a.mp4"));
+
+    expect(library().opened).toBe("/videos/a.mp4");
+    expect(library().selected).toBe("/videos/a.mp4");
+
+    act(() => library().open("/videos/b.mp4"));
+
+    expect(library().opened).toBe("/videos/b.mp4");
+    expect(library().selected).toBe("/videos/b.mp4");
+  });
+
+  it("changes nothing for a path that is not listed", async () => {
+    backend.probeFile = () => Promise.resolve(media(2));
+    renderLibrary();
+    await add(["/videos/a.mp4", "/videos/b.mp4"]);
+
+    act(() => library().open("/videos/elsewhere.mp4"));
+
+    expect(library().opened).toBeNull();
+    expect(library().selected).toBeNull();
+
+    act(() => library().open("/videos/a.mp4"));
+    act(() => library().select("/videos/b.mp4"));
+    act(() => library().open("/videos/elsewhere.mp4"));
+
+    expect(library().opened).toBe("/videos/a.mp4");
+    expect(library().selected).toBe("/videos/b.mp4");
+  });
+
+  it("opens nothing once the opened file is removed, and keeps it when another is", async () => {
+    backend.probeFile = () => Promise.resolve(media(2));
+    renderLibrary();
+    await add(["/videos/a.mp4", "/videos/b.mp4", "/videos/c.mp4"]);
+    act(() => library().open("/videos/b.mp4"));
+
+    act(() => library().remove("/videos/a.mp4"));
+
+    expect(library().opened).toBe("/videos/b.mp4");
+
+    act(() => library().remove("/videos/b.mp4"));
+
+    expect(library().opened).toBeNull();
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/videos/c.mp4"]);
+  });
+
+  it("opens nothing after clear", async () => {
+    backend.probeFile = () => Promise.resolve(media(2));
+    renderLibrary();
+    await add(["/videos/a.mp4"]);
+    act(() => library().open("/videos/a.mp4"));
+
+    act(() => library().clear());
+
+    expect(library().opened).toBeNull();
   });
 });
 

@@ -86,6 +86,16 @@
  *     off the main thread, and the placeholder is gone; the row header's accessible name is
  *     still the file name, and the column headers are unchanged: `src`, `alt`, class,
  *     `loading`, `decoding`, document position, accessible name, column header texts.
+ *
+ * Opening (a probe component next to the view reads `useLibrary()`; that the Editor is then
+ * shown is pinned in `App.test.tsx`)
+ * 35. A double-click on a row whose file was read opens that file and selects its row:
+ *     `opened`, `aria-selected` of every body row.
+ * 36. Enter on a focused row whose file was read opens it and selects it, and its default is
+ *     prevented: `opened`, `aria-selected`, return value of `dispatchEvent`.
+ * 37. Space on such a row only selects it: `opened`, `aria-selected`.
+ * 38. A row still being read or whose file failed is not opened by a double-click or by Enter;
+ *     Enter still selects it: `opened`, `aria-selected`.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -96,7 +106,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MediaInfo, MediaStream } from "../backend";
 import { ErrorBanner, ErrorProvider } from "../errors";
 import { formatDuration, mainCodecs } from "../format";
-import { LibraryProvider } from "../library/LibraryProvider";
+import { type Library as LibraryState, LibraryProvider, useLibrary } from "../library/LibraryProvider";
 import { Library } from "./Library";
 import { VIEWS } from "./views";
 
@@ -964,6 +974,105 @@ describe("Library poster", () => {
         .getAllByRole("columnheader")
         .map((header) => header.textContent?.trim()),
     ).toEqual(["Name", "Duration", "Contents", ""]);
+  });
+});
+
+describe("Library opening", () => {
+  /** The library as the probe component saw it on its latest render. */
+  let latest: LibraryState | null = null;
+
+  function LibraryProbe() {
+    latest = useLibrary();
+    return null;
+  }
+
+  function opened() {
+    if (latest === null) throw new Error("the probe component has not rendered");
+    return latest.opened;
+  }
+
+  /** `aria-selected` of every body row, in order. */
+  function selection() {
+    return within(table())
+      .getAllByRole("row")
+      .slice(1)
+      .map((element) => element.getAttribute("aria-selected"));
+  }
+
+  /**
+   * Renders the Library with a probe beside it and adds Film (still being read), Holiday (read)
+   * and notes.txt (failed).
+   */
+  async function renderThree() {
+    latest = null;
+    backend.probeFile = (path) => {
+      if (path === FILM) return pending().promise;
+      if (path in MEDIA) return Promise.resolve(MEDIA[path]);
+      return Promise.reject(UNREADABLE);
+    };
+    render(
+      <ErrorProvider>
+        <ErrorBanner />
+        <LibraryProvider>
+          <Library />
+          <LibraryProbe />
+        </LibraryProvider>
+      </ErrorProvider>,
+    );
+    await addFiles([FILM, HOLIDAY, NOTES]);
+    await waitFor(() => expect(within(row(NOTES)).getByText(UNREADABLE.message)).toBeVisible());
+    await waitFor(() =>
+      expect(cells(HOLIDAY)).toEqual(["Holiday.mov", "4:31", "H.264 · AAC Stereo"]),
+    );
+    expect(cells(FILM)).toEqual(["Film (2020).mkv", "–", "Reading…"]);
+  }
+
+  it("opens and selects a read file with a double-click on its row", async () => {
+    await renderThree();
+    expect(opened()).toBeNull();
+
+    await userEvent.dblClick(within(table()).getByTitle(HOLIDAY));
+
+    expect(opened()).toBe(HOLIDAY);
+    expect(selection()).toEqual(["false", "true", "false"]);
+  });
+
+  it("opens and selects a read file with Enter on its row, preventing the default", async () => {
+    await renderThree();
+    act(() => row(HOLIDAY).focus());
+
+    expect(fireEvent.keyDown(row(HOLIDAY), { key: "Enter" })).toBe(false);
+
+    expect(opened()).toBe(HOLIDAY);
+    expect(selection()).toEqual(["false", "true", "false"]);
+  });
+
+  it("only selects a read file with Space", async () => {
+    await renderThree();
+    act(() => row(HOLIDAY).focus());
+
+    fireEvent.keyDown(row(HOLIDAY), { key: " " });
+
+    expect(opened()).toBeNull();
+    expect(selection()).toEqual(["false", "true", "false"]);
+  });
+
+  it.each([
+    ["still being read", FILM, ["true", "false", "false"]],
+    ["whose file failed", NOTES, ["false", "false", "true"]],
+  ])("opens no row %s, by double-click or Enter, and Enter still selects it", async (_name, path, selected) => {
+    await renderThree();
+
+    await userEvent.dblClick(within(table()).getByTitle(path));
+
+    expect(opened()).toBeNull();
+
+    act(() => latest?.select(null));
+    act(() => row(path).focus());
+    fireEvent.keyDown(row(path), { key: "Enter" });
+
+    expect(opened()).toBeNull();
+    expect(selection()).toEqual(selected);
   });
 });
 

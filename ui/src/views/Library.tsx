@@ -1,4 +1,5 @@
-import { type KeyboardEvent, memo, useState } from "react";
+import { type KeyboardEvent, memo, useCallback, useState } from "react";
+import { showView } from "../route";
 import { Inspector } from "../library/Inspector";
 import { hasBackend, pickFiles, pickFolders } from "../backend";
 import { useReportError } from "../errors";
@@ -48,6 +49,7 @@ const Row = memo(function Row({
   selected,
   tabStop,
   onSelect,
+  onOpen,
   onRemove,
 }: {
   entry: LibraryEntry;
@@ -55,12 +57,16 @@ const Row = memo(function Row({
   /** This row is the one the Tab key reaches; the arrow keys go on from it. */
   tabStop: boolean;
   onSelect: (path: string) => void;
+  onOpen: (entry: LibraryEntry) => void;
   onRemove: (path: string) => void;
 }) {
   return (
     <tr
       aria-selected={selected}
       tabIndex={tabStop ? 0 : -1}
+      onDoubleClick={(event) => {
+        if (!(event.target as Element).closest("button")) onOpen(entry);
+      }}
       onClick={(event) => {
         // A click on a button in the row does what the button says and nothing else.
         if (!(event.target as Element).closest("button")) onSelect(entry.path);
@@ -103,7 +109,7 @@ const Row = memo(function Row({
 /** Where files come in. See "Library" in `docs/design/ui.md`. */
 export function Library() {
   const reportError = useReportError();
-  const { entries, truncated, selected, add, remove, clear, select } = useLibrary();
+  const { entries, truncated, selected, add, remove, clear, select, open } = useLibrary();
   // Read once: the backend does not come or go while the window is open.
   const [backend] = useState(hasBackend);
   const empty = entries.length === 0;
@@ -112,6 +118,19 @@ export function Library() {
     if (!backend) return;
     pick().then(add, reportError);
   };
+
+  /** Shows `entry` in the Editor. A file that is not read (yet) is selected and stays here. */
+  const openInEditor = useCallback(
+    (entry: LibraryEntry) => {
+      if (entry.status !== "ready") {
+        select(entry.path);
+        return;
+      }
+      open(entry.path);
+      showView("editor");
+    },
+    [open, select],
+  );
 
   /** Up, Down, Home and End move the selection, and the focus with it, from row to row. */
   const moveSelection = (event: KeyboardEvent<HTMLTableSectionElement>) => {
@@ -122,12 +141,14 @@ export function Library() {
     const from = rows.indexOf(event.target as HTMLTableRowElement);
     if (from === -1) return;
     const last = rows.length - 1;
-    // Enter and Space select the focused row, as a click does.
+    // Space selects the focused row, as a click does. Enter opens it, as a double-click does,
+    // and only selects a row that cannot be opened.
     if (event.key === "Enter" || event.key === " ") {
       const current = entries[from];
       if (current === undefined) return;
       event.preventDefault();
-      select(current.path);
+      if (event.key === "Enter") openInEditor(current);
+      else select(current.path);
       return;
     }
     const steps = new Map([
@@ -195,9 +216,11 @@ export function Library() {
                   selected={entry.path === selected}
                   // One row is in the tab order: the selected one, or the first while none is.
                   tabStop={selected === null ? index === 0 : entry.path === selected}
-                  // `select` and `remove` keep their identity in the provider (`useCallback`);
-                  // a new function at every render would undo the memo on `Row`.
+                  // `select` and `remove` keep their identity in the provider (`useCallback`),
+                  // and `openInEditor` here; a new function at every render would undo the memo
+                  // on `Row`.
                   onSelect={select}
+                  onOpen={openInEditor}
                   onRemove={remove}
                 />
               ))}
