@@ -2,18 +2,28 @@
 //! it can be cancelled. Preview work runs on such a worker: it must never take a thread, or a
 //! second FFmpeg, away from an export.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
+use std::time::Duration;
 
 use vc_ffmpeg::job::CancelToken;
 
+/// How many pieces may wait. An import of as many files as one may hold
+/// ([`crate::import::MAX_FILES`]) fits, and it keeps the memory in bounds.
+const MAX_WAITING: usize = crate::import::MAX_FILES;
+
 struct State<P> {
-    waiting: VecDeque<(String, P)>,
+    /// The pieces that wait, by when they came: the first is the next.
+    waiting: BTreeMap<u64, (String, P)>,
+    /// Where in `waiting` each key is, so that nothing has to search through it.
+    places: HashMap<String, u64>,
+    /// The place of the next piece that comes.
+    next_place: u64,
     /// The piece being worked on, with the token that stops it.
     running: Option<(String, CancelToken)>,
-    /// The worker was dropped; the thread ends when it next looks.
+    /// The worker was shut down or dropped; the thread ends when it next looks.
     closed: bool,
 }
 
@@ -21,11 +31,13 @@ struct Shared<P> {
     state: Mutex<State<P>>,
     /// Signalled when work arrives or the worker closes.
     wake: Condvar,
+    /// Signalled when a piece has ended.
+    idle: Condvar,
 }
 
 impl<P> Shared<P> {
-    /// The state, also after a panic elsewhere: every change to it is a single step, so it is
-    /// whole whenever the lock is free.
+    /// The state, also after a panic elsewhere: nothing that is done under the lock panics, so
+    /// it is whole whenever the lock is free.
     fn lock(&self) -> MutexGuard<'_, State<P>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -47,11 +59,14 @@ impl<P: Send + 'static> KeyedWorker<P> {
     pub fn start(name: &str, work: impl Fn(&str, P, &CancelToken) + Send + 'static) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                waiting: VecDeque::new(),
+                waiting: BTreeMap::new(),
+                places: HashMap::new(),
+                next_place: 0,
                 running: None,
                 closed: false,
             }),
             wake: Condvar::new(),
+            idle: Condvar::new(),
         });
         let for_thread = Arc::clone(&shared);
         thread::Builder::new()
@@ -62,8 +77,9 @@ impl<P: Send + 'static> KeyedWorker<P> {
     }
 
     /// Queues a piece of work. `false`, and nothing is queued, when `key` is already waiting
-    /// or being worked on. A piece that was cancelled and has not stopped yet does not count:
-    /// its key can be queued again, and runs after it.
+    /// or being worked on, when [`MAX_WAITING`] pieces wait, or after a shutdown. A piece that
+    /// was cancelled and has not stopped yet does not count: its key can be queued again, and
+    /// runs after it.
     pub fn submit(&self, key: String, payload: P) -> bool {
         let mut state = self.shared.lock();
         // Cancelled work gives no result and may take a moment to stop. Were its key still known,
@@ -72,11 +88,14 @@ impl<P: Send + 'static> KeyedWorker<P> {
             .running
             .as_ref()
             .is_some_and(|(running, token)| *running == key && !token.is_cancelled())
-            || state.waiting.iter().any(|(waiting, _)| *waiting == key);
-        if known {
+            || state.places.contains_key(&key);
+        if known || state.closed || state.waiting.len() >= MAX_WAITING {
             return false;
         }
-        state.waiting.push_back((key, payload));
+        let place = state.next_place;
+        state.next_place += 1;
+        state.places.insert(key.clone(), place);
+        state.waiting.insert(place, (key, payload));
         self.shared.wake.notify_one();
         true
     }
@@ -85,12 +104,35 @@ impl<P: Send + 'static> KeyedWorker<P> {
     /// on. How fast it stops is up to the work.
     pub fn cancel(&self, key: &str) {
         let mut state = self.shared.lock();
-        state.waiting.retain(|(waiting, _)| waiting != key);
+        if let Some(place) = state.places.remove(key) {
+            state.waiting.remove(&place);
+        }
         if let Some((running, token)) = &state.running {
             if running == key {
                 token.cancel();
             }
         }
+    }
+
+    /// Ends the work for good: drops what waits, tells the running piece to stop and waits for
+    /// it, though no longer than `limit`. Says whether it has ended.
+    ///
+    /// For when the app exits: the thread would end with it, but not the FFmpeg it started.
+    pub fn shutdown(&self, limit: Duration) -> bool {
+        let mut state = self.shared.lock();
+        state.closed = true;
+        state.waiting.clear();
+        state.places.clear();
+        if let Some((_, token)) = &state.running {
+            token.cancel();
+        }
+        self.shared.wake.notify_one();
+        let (state, _) = self
+            .shared
+            .idle
+            .wait_timeout_while(state, limit, |state| state.running.is_some())
+            .unwrap_or_else(|e| e.into_inner());
+        state.running.is_none()
     }
 }
 
@@ -110,7 +152,8 @@ fn work_through<P>(shared: &Shared<P>, work: &impl Fn(&str, P, &CancelToken)) {
                 if state.closed {
                     return;
                 }
-                if let Some((key, payload)) = state.waiting.pop_front() {
+                if let Some((_, (key, payload))) = state.waiting.pop_first() {
+                    state.places.remove(&key);
                     let token = CancelToken::default();
                     state.running = Some((key.clone(), token.clone()));
                     break (key, payload, token);
@@ -124,6 +167,7 @@ fn work_through<P>(shared: &Shared<P>, work: &impl Fn(&str, P, &CancelToken)) {
             tracing::error!("A piece of background work stopped unexpectedly");
         }
         shared.lock().running = None;
+        shared.idle.notify_all();
     }
 }
 
@@ -153,13 +197,27 @@ mod tests {
     //!    the cancelled piece is held, order of the reports, payloads, `alongside`.
     //! 10. A running key that is not cancelled is still refused, also when it is the new run of
     //!     a key that was cancelled: return value of `submit`, pieces that ran.
+    //!
+    //! Limits (issue #92)
+    //! 11. No more than `MAX_WAITING` pieces wait: of a flood the ones past it are refused, the
+    //!     running one does not count, and a cancelled one makes room: return values of `submit`.
+    //! 12. A whole flood that is submitted, submitted again and cancelled is handled in well
+    //!     under the time that comparing every key with every other takes: time, pieces that ran.
+    //!
+    //! `shutdown` (issue #92)
+    //! 13. It cancels the running piece and returns once that has ended; what waited never runs:
+    //!     return value, reports already there when it returns, no report after them.
+    //! 14. After it nothing is accepted: return value of `submit`, no report.
+    //! 15. A piece that does not stop is waited for no longer than the given time: return value,
+    //!     time it took.
+    //! 16. With nothing to do, and a second time, it returns at once: return values, time.
 
     use super::*;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, Condvar, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use vc_ffmpeg::job::CancelToken;
 
     /// How long a report is waited for at most.
@@ -522,5 +580,102 @@ mod tests {
 
         assert!(!while_running, "a running key was accepted");
         assert_eq!(h.drain("end"), [finished("a", false)]);
+    }
+
+    /// Submits `count` pieces called `0`, `1`, … and says how many were accepted.
+    fn flood(worker: &KeyedWorker<u32>, count: usize) -> usize {
+        (0..count)
+            .filter(|number| worker.submit(number.to_string(), 0))
+            .count()
+    }
+
+    #[test]
+    fn only_so_many_pieces_wait() {
+        let h = harness();
+        h.gates.hold("a");
+        assert!(h.worker.submit("a".to_owned(), 1));
+        assert_eq!(h.next(), started("a", 1));
+
+        assert_eq!(flood(&h.worker, MAX_WAITING + 5), MAX_WAITING);
+        assert!(!h.worker.submit("one more".to_owned(), 1));
+
+        h.worker.cancel("0");
+        assert!(h.worker.submit("one more".to_owned(), 1));
+        assert!(!h.worker.submit("and another".to_owned(), 1));
+        assert!(h.worker.shutdown(WAIT));
+    }
+
+    #[test]
+    fn a_flood_stays_cheap() {
+        let h = harness();
+        h.gates.hold("a");
+        assert!(h.worker.submit("a".to_owned(), 1));
+        assert_eq!(h.next(), started("a", 1));
+        let before = Instant::now();
+
+        assert_eq!(flood(&h.worker, MAX_WAITING), MAX_WAITING);
+        assert_eq!(flood(&h.worker, MAX_WAITING), 0);
+        for number in 0..MAX_WAITING {
+            h.worker.cancel(&number.to_string());
+        }
+
+        let took = before.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        h.gates.release("a");
+        assert_eq!(h.drain("end"), [finished("a", false)]);
+    }
+
+    #[test]
+    fn shutdown_cancels_the_running_piece_waits_for_it_and_drops_the_rest() {
+        let h = harness();
+        h.gates.hold("a");
+        assert!(h.worker.submit("a".to_owned(), 1));
+        assert!(h.worker.submit("b".to_owned(), 2));
+        assert_eq!(h.next(), started("a", 1));
+
+        assert!(h.worker.shutdown(WAIT), "the piece did not end in time");
+
+        assert_eq!(h.reports.try_recv(), Ok(finished("a", true)));
+        h.assert_quiet();
+    }
+
+    #[test]
+    fn nothing_is_accepted_after_a_shutdown() {
+        let h = harness();
+        assert!(h.worker.shutdown(WAIT));
+
+        assert!(!h.worker.submit("a".to_owned(), 1));
+        h.assert_quiet();
+    }
+
+    #[test]
+    fn a_piece_that_does_not_stop_is_not_waited_for_longer_than_told() {
+        let h = harness();
+        h.gates.hold_past_cancel("a");
+        assert!(h.worker.submit("a".to_owned(), 1));
+        assert_eq!(h.next(), started("a", 1));
+        let before = Instant::now();
+
+        let ended = h.worker.shutdown(Duration::from_millis(100));
+
+        let took = before.elapsed();
+        h.gates.release("a");
+        assert!(!ended);
+        assert!(took >= Duration::from_millis(100), "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn a_shutdown_with_nothing_to_do_returns_at_once() {
+        let h = harness();
+        assert!(h.worker.submit("a".to_owned(), 1));
+        assert_eq!(h.drain("end"), [started("a", 1), finished("a", false)]);
+        let before = Instant::now();
+
+        assert!(h.worker.shutdown(WAIT));
+        assert!(h.worker.shutdown(WAIT));
+
+        let took = before.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
     }
 }

@@ -6,6 +6,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::webview::NewWindowResponse;
@@ -614,6 +615,20 @@ fn start_logging(app: &tauri::App) {
     }
 }
 
+/// Ends the work of both workers, so that no FFmpeg outlives the app and no unfinished file
+/// stays in the cache. A piece that does not stop is not waited for: the app must exit.
+fn stop_background_work(app: &tauri::AppHandle) {
+    const LIMIT: Duration = Duration::from_secs(2);
+    // Not there when the app exits because it could not start.
+    let thumbnails = app.try_state::<ThumbnailWorker>();
+    let proxies = app.try_state::<ProxyWorker>();
+    let ended = thumbnails.is_none_or(|worker| worker.0.shutdown(LIMIT))
+        & proxies.is_none_or(|worker| worker.0.shutdown(LIMIT));
+    if !ended {
+        tracing::warn!("Background work did not stop before the app exited");
+    }
+}
+
 /// Opens the main window as `tauri.conf.json` describes it.
 ///
 /// It is opened here and not by Tauri (`"create": false`), because only here can it be kept from
@@ -696,6 +711,8 @@ pub fn run() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 tracing::info!("Video Converter exits");
+                // INVARIANT: before the log is closed, since what is stopped may still log.
+                stop_background_work(app);
                 if let Some(log) = app.try_state::<LogGuard>() {
                     // A poisoned lock still holds the guard; flushing matters more than the panic.
                     drop(log.0.lock().unwrap_or_else(|e| e.into_inner()).take());
