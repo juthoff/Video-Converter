@@ -164,7 +164,9 @@ let languageNames: Intl.DisplayNames | undefined;
 
 /** The English name of a language code as files carry it, for example `eng`. */
 export function languageLabel(code: string | null): string | null {
-  if (code === null) return null;
+  // Longer than any real one (RFC 5646, 4.4.1). It comes from the file, and looking up a very
+  // long one can take so long that the window freezes.
+  if (code === null || code.length > 35) return null;
   // `Intl` answers "root" for it.
   if (code === "und") return "Undetermined";
   const known = BIBLIOGRAPHIC_CODES.get(code) ?? code;

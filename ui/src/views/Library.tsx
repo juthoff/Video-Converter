@@ -289,7 +289,8 @@ export function Library() {
           part, and only what changed is read out. */}
       <p className="visually-hidden" role="status" aria-atomic="false">
         {status !== "" && <span>{status}</span>}
-        {current !== undefined && <span>{` ${current.name} selected.`}</span>}
+        {/* A new element for each file: a change of text alone is not read out everywhere. */}
+        {current !== undefined && <span key={current.path}>{` ${current.name} selected.`}</span>}
       </p>
       {notes.map((note) => (
         <p className="library-note" key={note}>

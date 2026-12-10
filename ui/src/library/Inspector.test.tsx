@@ -71,6 +71,9 @@
  *     headings, lists and such paragraphs, the paragraphs' text, tag name and ancestors.
  * 19. Each stream's tags are counted for themselves, after its own rows: labels and values of
  *     two streams, document order as in 18.
+ * 24. The tags of all streams together make 2,000 rows at most: of 500 streams each shows 4 of
+ *     its 12 tags and "and 8 more": labels of a stream's rows, number and text of the
+ *     `.inspector-more` elements.
  * 20. The number of what is left out is written in US English: "and 1,000 more".
  * 21. A text of 2,000 characters is shown whole, and of one of 2,001 the first 2,000 followed by
  *     "…": exact text of a value of the file, of a stream, of the value and the key of a tag of
@@ -1175,6 +1178,21 @@ describe("Inspector bounds", () => {
       ["key 1", "value 1"],
       ["key 2", "value 2"],
     ]);
+  });
+
+  it("shows 4 tags of each of 500 streams at most, so that they make no more than 2,000 rows", async () => {
+    const region = await inspectMedia({
+      streams: many(500, (number) => ({
+        ...bareStream(number, "subtitle", null),
+        tags: many(12, tag),
+      })),
+    });
+
+    const first = groups(region).find((each) => each.heading === "Stream 1: Subtitle")!;
+    // Without "Encrypted", the one row of the stream itself.
+    expect(first.rows.slice(1).map(([label]) => label)).toEqual(["key 1", "key 2", "key 3", "key 4"]);
+    expect(mores(region)).toHaveLength(500);
+    expect(mores(region)[0]).toHaveTextContent("and 8 more");
   });
 
   it("writes the number of what is left out in US English", async () => {

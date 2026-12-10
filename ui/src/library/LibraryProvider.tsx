@@ -122,7 +122,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
    * Replaces part of the entry with this path. The other entries keep their identity.
    *
    * At the next animation frame, with all that arrived by then: an import of thousands of files
-   * gets many answers between two frames, and each change copies the whole list.
+   * gets many answers between two frames, and each change copies the whole list. A hidden window
+   * has no frames: the files are read all the same, and shown when it is visible again.
    */
   const change = useCallback((path: string, part: Partial<LibraryEntry>) => {
     changes.current.set(path, { ...changes.current.get(path), ...part });

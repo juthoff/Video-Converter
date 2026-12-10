@@ -35,6 +35,8 @@ function yesNo(value: boolean): string {
  */
 const MAX_ITEMS = 500;
 const MAX_LENGTH = 2000;
+/** How many tags of all streams together: each of 500 streams could have 500. */
+const MAX_STREAM_TAGS = 2000;
 
 /** Text from the file, cut when it is very long. */
 function cut(text: string): string {
@@ -43,10 +45,10 @@ function cut(text: string): string {
   return `${text.slice(0, MAX_LENGTH).replace(/[\uD800-\uDBFF]$/, "")}…`;
 }
 
-/** Says how many items of a list of `count` are not shown. Nothing when all of them are. */
-function More({ count }: { count: number }) {
-  if (count <= MAX_ITEMS) return null;
-  const rest = (count - MAX_ITEMS).toLocaleString("en-US");
+/** Says how many of `count` items are not shown when `max` are. Nothing when all of them are. */
+function More({ count, max = MAX_ITEMS }: { count: number; max?: number }) {
+  if (count <= max) return null;
+  const rest = (count - max).toLocaleString("en-US");
   return <p className="inspector-more">and {rest} more</p>;
 }
 
@@ -96,11 +98,11 @@ function fileRows(media: MediaInfo): Property[] {
   ];
 }
 
-function tagRows(tags: MediaInfo["tags"]): Property[] {
-  return tags.slice(0, MAX_ITEMS).map((tag) => [tag.key, tag.value]);
+function tagRows(tags: MediaInfo["tags"], max: number): Property[] {
+  return tags.slice(0, max).map((tag) => [tag.key, tag.value]);
 }
 
-function streamRows(stream: MediaStream): Property[] {
+function streamRows(stream: MediaStream, maxTags: number): Property[] {
   const { video, audio } = stream;
   const flags = stream.dispositions.map(dispositionLabel).join(", ");
   const rows: Property[] = [
@@ -130,7 +132,7 @@ function streamRows(stream: MediaStream): Property[] {
       ["Sample rate", audio.sampleRate === null ? null : formatSampleRate(audio.sampleRate)],
     );
   }
-  return [...rows, ...tagRows(stream.tags)];
+  return [...rows, ...tagRows(stream.tags, maxTags)];
 }
 
 /**
@@ -150,21 +152,23 @@ function Cover({ cover }: { cover: NonNullable<LibraryEntry["cover"]> }) {
 
 /** Everything the media model holds about a file. A new field of the model gets a row here. */
 function Contents({ media, cover }: { media: MediaInfo; cover: LibraryEntry["cover"] }) {
+  const streams = media.streams.slice(0, MAX_ITEMS);
+  const maxStreamTags = Math.min(MAX_ITEMS, Math.floor(MAX_STREAM_TAGS / streams.length));
   return (
     <>
       <Group heading="File">
         <Properties rows={[...fileRows(media), ["Cover", cover && <Cover cover={cover} />]]} />
       </Group>
-      {media.streams.slice(0, MAX_ITEMS).map((stream) => (
+      {streams.map((stream) => (
         <Group key={stream.index} heading={`Stream ${stream.index}: ${kindLabel(stream.kind)}`}>
-          <Properties rows={streamRows(stream)} />
-          <More count={stream.tags.length} />
+          <Properties rows={streamRows(stream, maxStreamTags)} />
+          <More count={stream.tags.length} max={maxStreamTags} />
         </Group>
       ))}
       <More count={media.streams.length} />
       {media.tags.length > 0 && (
         <Group heading="Tags">
-          <Properties rows={tagRows(media.tags)} />
+          <Properties rows={tagRows(media.tags, MAX_ITEMS)} />
           <More count={media.tags.length} />
         </Group>
       )}

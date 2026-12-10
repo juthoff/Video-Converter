@@ -35,6 +35,8 @@
  * 15. ISO 639-2 codes get their English name, bibliographic (ger, fre) and terminological
  *     (deu, fra) alike, and "und" is "Undetermined".
  * 16. A code without a name, malformed text and no code get null.
+ * 20. A text too long for a language code gets null without being looked up: return value, calls
+ *     of `Intl.DisplayNames.of`.
  * 17. Asked again, it gives the same answers.
  * 18. In a freshly loaded module, malformed text after a good code and a good code after
  *     malformed text are both answered as on their own.
@@ -249,6 +251,16 @@ describe("languageLabel", () => {
     ["no code", null],
   ])("has nothing to add for %s", (_name, code) => {
     expect(languageLabel(code)).toBeNull();
+  });
+
+  it("does not look up a text too long for a language code", () => {
+    const lookUp = vi.spyOn(Intl.DisplayNames.prototype, "of");
+
+    // Well-formed: English, with variants.
+    expect(languageLabel("en-aaaaa-aaaab-aaaac-aaaad-aaaae-aaaaf-aaaag")).toBeNull();
+
+    expect(lookUp).not.toHaveBeenCalled();
+    lookUp.mockRestore();
   });
 
   it("gives the same answers when asked again", () => {
