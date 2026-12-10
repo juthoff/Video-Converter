@@ -65,6 +65,10 @@ pub struct MediaInfo {
     pub container: String,
     /// ffprobe's long name for the container, for example `QuickTime / MOV`.
     pub container_name: Option<String>,
+    /// Where the file's timeline starts, in seconds: the zero that FFmpeg counts from. Not sent
+    /// to the UI.
+    #[serde(skip)]
+    pub start_time: Option<f64>,
     /// In seconds.
     pub duration: Option<f64>,
     /// In bytes.
@@ -117,6 +121,9 @@ pub struct Stream {
     pub language: Option<String>,
     /// From the `title` tag.
     pub title: Option<String>,
+    /// Where on the file's timeline the stream starts, in seconds. Not sent to the UI.
+    #[serde(skip)]
+    pub start_time: Option<f64>,
     /// In seconds.
     pub duration: Option<f64>,
     /// In bits per second.
@@ -156,6 +163,14 @@ pub struct VideoProps {
     pub frame_rate: Option<Rational>,
     /// Bits per colour component.
     pub bit_depth: Option<u8>,
+    /// ffprobe's name for how brightness is encoded, for example `bt709`, or `smpte2084` (PQ)
+    /// and `arib-std-b67` (HLG) for HDR. Not sent to the UI.
+    #[serde(skip)]
+    pub color_transfer: Option<String>,
+    /// ffprobe's name for the range of colours, for example `bt709` or the wider `bt2020`. Not
+    /// sent to the UI.
+    #[serde(skip)]
+    pub color_primaries: Option<String>,
     /// The stream is a cover picture, not video to play.
     pub cover_art: bool,
 }
@@ -334,6 +349,7 @@ mod tests {
             language: None,
             title: None,
             duration: None,
+            start_time: None,
             bit_rate: None,
             dispositions: Vec::new(),
             tags: Vec::new(),
@@ -352,6 +368,8 @@ mod tests {
                 pixel_format: Some("yuv420p".to_owned()),
                 frame_rate: Some(Rational { num: 25, den: 1 }),
                 bit_depth: Some(8),
+                color_transfer: None,
+                color_primaries: None,
                 cover_art: false,
             }),
             ..bare(index, StreamKind::Video)
@@ -370,6 +388,8 @@ mod tests {
                 pixel_format: Some("yuvj420p".to_owned()),
                 frame_rate: None,
                 bit_depth: Some(8),
+                color_transfer: None,
+                color_primaries: None,
                 cover_art: true,
             }),
             ..bare(index, StreamKind::Video)
@@ -400,6 +420,7 @@ mod tests {
             container_name: None,
             duration: None,
             size: None,
+            start_time: None,
             bit_rate: None,
             streams,
             tags: Vec::new(),
@@ -423,6 +444,7 @@ mod tests {
             container_name: Some("QuickTime / MOV".to_owned()),
             duration: Some(2.5),
             size: Some(169_753),
+            start_time: None,
             bit_rate: Some(679_012),
             streams: vec![
                 Stream {
@@ -434,6 +456,7 @@ mod tests {
                     language: Some("eng".to_owned()),
                     title: Some("Main".to_owned()),
                     duration: Some(2.5),
+                    start_time: None,
                     bit_rate: Some(599_040),
                     dispositions: vec!["default".to_owned()],
                     tags: vec![tag("language", "eng"), tag("title", "Main")],
@@ -447,6 +470,8 @@ mod tests {
                             den: 1001,
                         }),
                         bit_depth: Some(10),
+                        color_transfer: None,
+                        color_primaries: None,
                         cover_art: false,
                     }),
                     audio: None,
@@ -460,6 +485,7 @@ mod tests {
                     language: Some("deu".to_owned()),
                     title: None,
                     duration: Some(2.5),
+                    start_time: None,
                     bit_rate: Some(128_000),
                     dispositions: Vec::new(),
                     tags: vec![tag("language", "deu")],

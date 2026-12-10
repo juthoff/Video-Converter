@@ -262,6 +262,7 @@ mod tests {
             language: None,
             title: None,
             duration: None,
+            start_time: None,
             bit_rate: None,
             dispositions: Vec::new(),
             tags: Vec::new(),
@@ -279,6 +280,8 @@ mod tests {
                 pixel_format: Some("yuv420p".to_owned()),
                 frame_rate: Some(Rational { num: 25, den: 1 }),
                 bit_depth: Some(8),
+                color_transfer: None,
+                color_primaries: None,
                 cover_art: false,
             }),
             ..bare(index, StreamKind::Video, "h264")
@@ -294,6 +297,8 @@ mod tests {
                 pixel_format: Some("yuvj420p".to_owned()),
                 frame_rate: None,
                 bit_depth: Some(8),
+                color_transfer: None,
+                color_primaries: None,
                 cover_art: true,
             }),
             ..bare(index, StreamKind::Video, "mjpeg")
@@ -322,6 +327,7 @@ mod tests {
             container_name: None,
             duration: Some(2.0),
             size: None,
+            start_time: None,
             bit_rate: None,
             streams,
             tags: Vec::new(),
