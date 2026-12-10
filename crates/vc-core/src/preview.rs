@@ -2,6 +2,10 @@
 //!
 //! Only the arithmetic is here. `vc-ffmpeg` makes the pictures and the shell stores them.
 
+use serde::Serialize;
+
+use crate::media::MediaInfo;
+
 /// Height of a file's poster frame, in pixels: enough for a row of the Library on a dense
 /// display.
 pub const POSTER_HEIGHT: u32 = 180;
@@ -66,6 +70,79 @@ pub fn strip_times(duration: Option<f64>, count: usize) -> Vec<f64> {
     }
 }
 
+/// The largest height of a preview proxy, in pixels. A proxy is for looking and cutting, not
+/// for judging quality, so it stays small and quick to make.
+pub const PROXY_MAX_HEIGHT: u32 = 540;
+
+/// What keeps the webview from playing a file as it is. The value is the name FFmpeg gives
+/// the offending part, for the UI to put into a sentence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum ProxyReason {
+    /// The video codec.
+    Video(String),
+    /// The pixel format of the video.
+    PixelFormat(String),
+    /// The audio codec.
+    Audio(String),
+    /// The container, as ffprobe's list of format names.
+    Container(String),
+}
+
+/// How a file is played in the preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Playback {
+    /// The webview plays the file itself.
+    Direct,
+    /// The webview cannot be trusted with the file: a proxy is made and played instead.
+    Proxy { reason: ProxyReason },
+}
+
+/// The name of a codec or format that ffprobe did not name.
+const UNKNOWN: &str = "unknown";
+
+/// Whether the webview plays `media` itself or needs a proxy.
+///
+/// The rule is narrow on purpose, so that it holds on WebKit (macOS, Linux) and Chromium
+/// (Windows) alike: an MP4-family container with 8-bit 4:2:0 H.264 and AAC or MP3, where video
+/// and audio may each be missing. See `docs/decisions/0009-preview-playback.md`.
+pub fn playback(media: &MediaInfo) -> Playback {
+    let named = |name: &Option<String>| name.clone().unwrap_or_else(|| UNKNOWN.to_owned());
+    // INVARIANT: the order is the order of what a person would call the problem: a film in
+    // Matroska with AC-3 sound "has sound that cannot be played", not "is in the wrong box".
+    let reason = if let Some(video) = media.main_video() {
+        let pixel_format = video.video.as_ref().and_then(|v| v.pixel_format.as_deref());
+        if video.codec.as_deref() != Some("h264") {
+            Some(ProxyReason::Video(named(&video.codec)))
+        } else if !matches!(pixel_format, Some("yuv420p" | "yuvj420p")) {
+            Some(ProxyReason::PixelFormat(
+                pixel_format.unwrap_or(UNKNOWN).to_owned(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let reason = reason.or_else(|| {
+        let audio = media.main_audio()?;
+        (!matches!(audio.codec.as_deref(), Some("aac" | "mp3")))
+            .then(|| ProxyReason::Audio(named(&audio.codec)))
+    });
+    let reason = reason.or_else(|| {
+        // ffprobe names the MP4 family as one list: `mov,mp4,m4a,3gp,3g2,mj2`.
+        (!media.container.split(',').any(|name| name == "mp4"))
+            .then(|| ProxyReason::Container(media.container.clone()))
+    });
+    reason.map_or(Playback::Direct, |reason| Playback::Proxy { reason })
+}
+
+/// The height of the proxy for a video `source_height` pixels high: the source's own height up
+/// to [`PROXY_MAX_HEIGHT`], and even, as 4:2:0 video must be.
+pub fn proxy_height(source_height: u32) -> u32 {
+    (source_height.min(PROXY_MAX_HEIGHT) & !1).max(2)
+}
+
 #[cfg(test)]
 mod tests {
     //! Scenarios and the attributes they check:
@@ -96,8 +173,34 @@ mod tests {
     //! 10. A count of 0 gives no times, whatever the duration: return value.
     //! 11. An unknown, NaN, infinite, zero or negative duration gives the single time 0 for any
     //!     count above 0: return value.
+    //!
+    //! `playback` (hand-built `MediaInfo` values shaped like the `vc-testkit` clips)
+    //! 12. The clips of the catalogue: MP4, M4V, MP4 without audio and M4A play directly; MKV with
+    //!     AC-3 needs a proxy for its audio, MKV with AAC for its container, MOV ProRes/PCM, AVI
+    //!     MPEG-4/MP2 and MP4 HEVC for their video, a 10-bit H.264 MP4 for its pixel format:
+    //!     return value.
+    //! 13. The first reason found wins, in the order video codec, pixel format, audio codec,
+    //!     container: the reason returned when several hold.
+    //! 14. `yuvj420p` plays like `yuv420p`, MP3 like AAC: return value.
+    //! 15. A missing codec name or pixel format is not playable and named "unknown": the reason.
+    //! 16. Cover art never counts as the video, whether next to a video or alone: return value.
+    //! 17. Only the main video and the main audio count: a second, unplayable track that is not
+    //!     the default is ignored, and one marked default decides: return value.
+    //! 18. The container must name `mp4` exactly among its comma-separated names: the reason for
+    //!     `mov`, `mp4a`, `xmp4,mov` and `matroska,webm`; none for `mp4` alone.
+    //!
+    //! `ProxyReason`
+    //! 19. Serialises as `{"kind": <camelCase name>, "value": <text>}` for all four reasons:
+    //!     JSON value.
+    //!
+    //! `proxy_height`
+    //! 20. A proxy is at most 540 pixels high: `PROXY_MAX_HEIGHT`.
+    //! 21. The height is the source's, at most 540, rounded down to an even number and never
+    //!     below 2: return value for 2160, 1080, 541, 540, 539, 361, 360, 180, 3, 2, 1 and 0.
 
     use super::*;
+    use crate::media::{AudioProps, MediaInfo, Rational, Stream, StreamKind, VideoProps};
+    use serde_json::json;
 
     /// How far two times may be apart and still count as the same: far below a frame.
     const TOLERANCE: f64 = 1e-9;
@@ -313,6 +416,407 @@ mod tests {
                     &format!("{duration:?}, {count}"),
                 );
             }
+        }
+    }
+
+    // ----- playback -----
+
+    /// What ffprobe names the container of MP4, M4V, M4A and MOV files.
+    const MOV_FAMILY: &str = "mov,mp4,m4a,3gp,3g2,mj2";
+    const MATROSKA: &str = "matroska,webm";
+
+    fn bare(index: u32, kind: StreamKind, codec: Option<&str>) -> Stream {
+        Stream {
+            index,
+            kind,
+            codec: codec.map(str::to_owned),
+            profile: None,
+            codec_tag: None,
+            language: None,
+            title: None,
+            duration: None,
+            bit_rate: None,
+            dispositions: Vec::new(),
+            tags: Vec::new(),
+            encrypted: false,
+            video: None,
+            audio: None,
+        }
+    }
+
+    /// A 320 × 180 video stream at 25 frames per second, as the testkit clips have.
+    fn video(index: u32, codec: Option<&str>, pixel_format: Option<&str>) -> Stream {
+        Stream {
+            video: Some(VideoProps {
+                width: 320,
+                height: 180,
+                pixel_format: pixel_format.map(str::to_owned),
+                frame_rate: Some(Rational { num: 25, den: 1 }),
+                bit_depth: None,
+                cover_art: false,
+            }),
+            ..bare(index, StreamKind::Video, codec)
+        }
+    }
+
+    fn h264(index: u32) -> Stream {
+        video(index, Some("h264"), Some("yuv420p"))
+    }
+
+    /// A cover picture: a one-frame MJPEG video stream with `attached_pic`.
+    fn cover(index: u32) -> Stream {
+        Stream {
+            dispositions: vec!["attached_pic".to_owned()],
+            video: Some(VideoProps {
+                width: 64,
+                height: 64,
+                pixel_format: Some("yuvj444p".to_owned()),
+                frame_rate: None,
+                bit_depth: Some(8),
+                cover_art: true,
+            }),
+            ..bare(index, StreamKind::Video, Some("mjpeg"))
+        }
+    }
+
+    fn audio(index: u32, codec: Option<&str>) -> Stream {
+        Stream {
+            audio: Some(AudioProps {
+                channels: Some(2),
+                channel_layout: Some("stereo".to_owned()),
+                sample_rate: Some(48_000),
+            }),
+            ..bare(index, StreamKind::Audio, codec)
+        }
+    }
+
+    fn marked_default(mut stream: Stream) -> Stream {
+        stream.dispositions.insert(0, "default".to_owned());
+        stream
+    }
+
+    fn file(container: &str, streams: Vec<Stream>) -> MediaInfo {
+        MediaInfo {
+            container: container.to_owned(),
+            container_name: None,
+            duration: Some(2.0),
+            size: None,
+            bit_rate: None,
+            streams,
+            tags: Vec::new(),
+            chapters: Vec::new(),
+            mp4_layout: None,
+        }
+    }
+
+    fn proxy(reason: ProxyReason) -> Playback {
+        Playback::Proxy { reason }
+    }
+
+    fn video_reason(codec: &str) -> Playback {
+        proxy(ProxyReason::Video(codec.to_owned()))
+    }
+
+    fn pixel_reason(format: &str) -> Playback {
+        proxy(ProxyReason::PixelFormat(format.to_owned()))
+    }
+
+    fn audio_reason(codec: &str) -> Playback {
+        proxy(ProxyReason::Audio(codec.to_owned()))
+    }
+
+    fn container_reason(container: &str) -> Playback {
+        proxy(ProxyReason::Container(container.to_owned()))
+    }
+
+    #[test]
+    fn the_clips_of_the_catalogue_play_directly_or_get_a_proxy_for_their_reason() {
+        let cases = [
+            (
+                "MP4 H.264/AAC",
+                file(MOV_FAMILY, vec![h264(0), audio(1, Some("aac"))]),
+                Playback::Direct,
+            ),
+            (
+                "M4V H.264/AAC",
+                file(MOV_FAMILY, vec![h264(0), audio(1, Some("aac"))]),
+                Playback::Direct,
+            ),
+            (
+                "MP4 H.264 without audio",
+                file(MOV_FAMILY, vec![h264(0)]),
+                Playback::Direct,
+            ),
+            (
+                "M4A AAC without video",
+                file(MOV_FAMILY, vec![audio(0, Some("aac"))]),
+                Playback::Direct,
+            ),
+            (
+                "MKV H.264/AC-3",
+                file(MATROSKA, vec![h264(0), audio(1, Some("ac3"))]),
+                audio_reason("ac3"),
+            ),
+            (
+                "MKV H.264/AAC",
+                file(MATROSKA, vec![h264(0), audio(1, Some("aac"))]),
+                container_reason(MATROSKA),
+            ),
+            (
+                "MOV ProRes/PCM",
+                file(
+                    MOV_FAMILY,
+                    vec![
+                        video(0, Some("prores"), Some("yuv422p10le")),
+                        audio(1, Some("pcm_s16le")),
+                    ],
+                ),
+                video_reason("prores"),
+            ),
+            (
+                "MP4 10-bit H.264/AAC",
+                file(
+                    MOV_FAMILY,
+                    vec![
+                        video(0, Some("h264"), Some("yuv420p10le")),
+                        audio(1, Some("aac")),
+                    ],
+                ),
+                pixel_reason("yuv420p10le"),
+            ),
+            (
+                "AVI MPEG-4/MP2",
+                file(
+                    "avi",
+                    vec![
+                        video(0, Some("mpeg4"), Some("yuv420p")),
+                        audio(1, Some("mp2")),
+                    ],
+                ),
+                video_reason("mpeg4"),
+            ),
+            (
+                "MP4 HEVC/AAC",
+                file(
+                    MOV_FAMILY,
+                    vec![
+                        video(0, Some("hevc"), Some("yuv420p")),
+                        audio(1, Some("aac")),
+                    ],
+                ),
+                video_reason("hevc"),
+            ),
+        ];
+        for (name, media, expected) in cases {
+            assert_eq!(playback(&media), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_first_reason_found_wins_video_then_pixel_format_then_audio_then_container() {
+        let cases = [
+            (
+                "HEVC, 10-bit, AC-3, Matroska",
+                file(
+                    MATROSKA,
+                    vec![
+                        video(0, Some("hevc"), Some("yuv420p10le")),
+                        audio(1, Some("ac3")),
+                    ],
+                ),
+                video_reason("hevc"),
+            ),
+            (
+                "H.264 4:2:2, AC-3, Matroska",
+                file(
+                    MATROSKA,
+                    vec![
+                        video(0, Some("h264"), Some("yuv422p")),
+                        audio(1, Some("ac3")),
+                    ],
+                ),
+                pixel_reason("yuv422p"),
+            ),
+            (
+                "H.264, AC-3, Matroska",
+                file(MATROSKA, vec![h264(0), audio(1, Some("ac3"))]),
+                audio_reason("ac3"),
+            ),
+            (
+                "H.264, AAC, Matroska",
+                file(MATROSKA, vec![h264(0), audio(1, Some("aac"))]),
+                container_reason(MATROSKA),
+            ),
+        ];
+        for (name, media, expected) in cases {
+            assert_eq!(playback(&media), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn yuvj420p_plays_like_yuv420p_and_mp3_like_aac() {
+        let full_range = file(
+            MOV_FAMILY,
+            vec![
+                video(0, Some("h264"), Some("yuvj420p")),
+                audio(1, Some("aac")),
+            ],
+        );
+        let mp3 = file(MOV_FAMILY, vec![h264(0), audio(1, Some("mp3"))]);
+
+        assert_eq!(playback(&full_range), Playback::Direct, "yuvj420p");
+        assert_eq!(playback(&mp3), Playback::Direct, "mp3");
+    }
+
+    #[test]
+    fn a_missing_codec_or_pixel_format_is_not_playable_and_named_unknown() {
+        let cases = [
+            (
+                "no video codec",
+                file(
+                    MOV_FAMILY,
+                    vec![video(0, None, Some("yuv420p")), audio(1, Some("aac"))],
+                ),
+                video_reason("unknown"),
+            ),
+            (
+                "no pixel format",
+                file(
+                    MOV_FAMILY,
+                    vec![video(0, Some("h264"), None), audio(1, Some("aac"))],
+                ),
+                pixel_reason("unknown"),
+            ),
+            (
+                "no audio codec",
+                file(MOV_FAMILY, vec![h264(0), audio(1, None)]),
+                audio_reason("unknown"),
+            ),
+        ];
+        for (name, media, expected) in cases {
+            assert_eq!(playback(&media), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn cover_art_never_counts_as_the_video() {
+        // MJPEG and `yuvj444p` would each be a reason if the cover counted.
+        let film_with_cover = file(
+            MOV_FAMILY,
+            vec![marked_default(cover(0)), h264(1), audio(2, Some("aac"))],
+        );
+        let song_with_cover = file(MOV_FAMILY, vec![audio(0, Some("aac")), cover(1)]);
+
+        assert_eq!(playback(&film_with_cover), Playback::Direct, "film");
+        assert_eq!(playback(&song_with_cover), Playback::Direct, "song");
+    }
+
+    #[test]
+    fn only_the_main_video_and_the_main_audio_count() {
+        let second_audio_ignored = file(
+            MOV_FAMILY,
+            vec![h264(0), audio(1, Some("aac")), audio(2, Some("ac3"))],
+        );
+        let default_audio_decides = file(
+            MOV_FAMILY,
+            vec![
+                h264(0),
+                audio(1, Some("aac")),
+                marked_default(audio(2, Some("ac3"))),
+            ],
+        );
+        let second_video_ignored = file(
+            MOV_FAMILY,
+            vec![
+                h264(0),
+                video(1, Some("hevc"), Some("yuv420p")),
+                audio(2, Some("aac")),
+            ],
+        );
+        let default_video_decides = file(
+            MOV_FAMILY,
+            vec![
+                h264(0),
+                marked_default(video(1, Some("hevc"), Some("yuv420p"))),
+                audio(2, Some("aac")),
+            ],
+        );
+
+        assert_eq!(playback(&second_audio_ignored), Playback::Direct);
+        assert_eq!(playback(&default_audio_decides), audio_reason("ac3"));
+        assert_eq!(playback(&second_video_ignored), Playback::Direct);
+        assert_eq!(playback(&default_video_decides), video_reason("hevc"));
+    }
+
+    #[test]
+    fn the_container_must_name_mp4_exactly_among_its_names() {
+        for container in ["mov", "mp4a", "xmp4,mov", MATROSKA, ""] {
+            let media = file(container, vec![h264(0), audio(1, Some("aac"))]);
+
+            assert_eq!(
+                playback(&media),
+                container_reason(container),
+                "{container:?}"
+            );
+        }
+        for container in ["mp4", MOV_FAMILY] {
+            let media = file(container, vec![h264(0), audio(1, Some("aac"))]);
+
+            assert_eq!(playback(&media), Playback::Direct, "{container:?}");
+        }
+    }
+
+    // ----- ProxyReason -----
+
+    #[test]
+    fn a_proxy_reason_serialises_as_kind_and_value() {
+        let cases = [
+            (
+                ProxyReason::Video("prores".to_owned()),
+                json!({"kind": "video", "value": "prores"}),
+            ),
+            (
+                ProxyReason::PixelFormat("yuv420p10le".to_owned()),
+                json!({"kind": "pixelFormat", "value": "yuv420p10le"}),
+            ),
+            (
+                ProxyReason::Audio("ac3".to_owned()),
+                json!({"kind": "audio", "value": "ac3"}),
+            ),
+            (
+                ProxyReason::Container("matroska,webm".to_owned()),
+                json!({"kind": "container", "value": "matroska,webm"}),
+            ),
+        ];
+        for (reason, wire) in cases {
+            assert_eq!(serde_json::to_value(&reason).unwrap(), wire, "{reason:?}");
+        }
+    }
+
+    // ----- proxy_height -----
+
+    #[test]
+    fn a_proxy_is_at_most_540_high() {
+        assert_eq!(PROXY_MAX_HEIGHT, 540);
+    }
+
+    #[test]
+    fn the_proxy_height_is_the_source_height_at_most_540_even_and_at_least_2() {
+        for (source, expected) in [
+            (2160, 540),
+            (1080, 540),
+            (541, 540),
+            (540, 540),
+            (539, 538),
+            (361, 360),
+            (360, 360),
+            (180, 180),
+            (3, 2),
+            (2, 2),
+            (1, 2),
+            (0, 2),
+        ] {
+            assert_eq!(proxy_height(source), expected, "{source}");
         }
     }
 }
