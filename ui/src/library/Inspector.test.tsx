@@ -1,0 +1,937 @@
+/**
+ * Scenarios and the attributes they check (the Inspector inside ErrorProvider and
+ * LibraryProvider, with the backend faked; files are added and selected through `useLibrary()`):
+ *
+ * Every field of the media model
+ * 1. A file whose probe result sets every field of the model shows its name as the level-2
+ *    heading and its full path, then one level-3 heading per group (File, each stream, Tags,
+ *    Chapters, in that order), each group's properties as `<dt>` label and `<dd>` value in the
+ *    contract's order, technical values with their description in parentheses, and the chapters
+ *    as items of an `<ol>`: region "Inspector", headings, path text, label and value pairs per
+ *    group, list items and the element that holds them.
+ * 2. Completeness guard: every leaf of that probe result is shown where its field path says,
+ *    every field path that holds a value has a rendering decided here, and every rendering is
+ *    used: field paths without a rendering, leaves not shown, renderings never used. Together
+ *    with `satisfies Filled<…>` on the fixture (a compile error when the model gains a field), a
+ *    new field cannot go unshown.
+ *
+ * States of the selected file
+ * 3. Nothing selected: the hint text, no level-2 heading.
+ * 4. A file being read: level-2 heading, path, "Reading…", no group headings.
+ * 5. A file that failed with a detail: message, the detail in a `<pre>` that is visible without
+ *    any button: texts, element, visibility, buttons in the region.
+ * 6. A file that failed without a detail: message, no `<pre>`.
+ *
+ * Left out
+ * 7. A file with little known: a null value leaves its row out, booleans still show Yes or No, a
+ *    value without description is shown raw, and there is no Tags or Chapters group and no Fast
+ *    start or Fragmented row: groups and their label and value pairs.
+ *
+ * Safety and selection
+ * 8. Text from the file (name, stream title, tag value, chapter title) is rendered as text, never
+ *    as markup: level-2 heading, values, list item, number of `img` elements.
+ * 9. Selecting another file replaces everything shown: level-2 heading, groups.
+ * 10. Removing the selected file shows the hint again: hint text, level-2 heading.
+ *
+ * Details of the rendering (`../format` is the real module, its functions wrapped in spies)
+ * 11. Tags that repeat a key, of the file and of a stream, are each shown, without a React key
+ *     warning: label and value pairs of Tags and of the stream, calls to `console.error`.
+ * 12. A chapter without title is its time span and nothing after it: exact `textContent` of each
+ *     list item (not trimmed).
+ * 13. While a read file is selected, the answer for another file does not render it again:
+ *     calls to `formatSize` and `formatDuration`.
+ *
+ * A stream that is neither video nor audio shows only the rows every stream has: pinned by 1
+ * (subtitle) and 7 (attachment).
+ */
+import { act, render, screen, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type {
+  AudioProps,
+  Chapter,
+  MediaInfo,
+  MediaStream,
+  Rational,
+  StreamKind,
+  Tag,
+  VideoProps,
+} from "../backend";
+import { ErrorProvider } from "../errors";
+import {
+  formatBitRate,
+  formatDuration,
+  formatFrameRate,
+  formatSampleRate,
+  formatSize,
+} from "../format";
+import { Inspector } from "./Inspector";
+import { dispositionLabel } from "./labels";
+import { type Library, LibraryProvider, useLibrary } from "./LibraryProvider";
+
+/** What the fake backend answers; each test may replace it. */
+const backend = vi.hoisted(() => ({
+  probeFile: (path: string): Promise<unknown> =>
+    Promise.reject(new Error(`unexpected probe of ${path}`)),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  isTauri: () => true,
+  invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
+    if (command === "expand_paths") return { files: args.paths, truncated: false };
+    if (command === "probe_file") return backend.probeFile(args.path as string);
+    throw new Error(`unexpected command ${command}`);
+  }),
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({ onDragDropEvent: vi.fn() }),
+}));
+
+// The real functions, watched: the inspector calls them while it renders a file's contents.
+vi.mock("../format", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../format")>();
+  return {
+    ...actual,
+    formatDuration: vi.fn(actual.formatDuration),
+    formatSize: vi.fn(actual.formatSize),
+  };
+});
+
+/** A promise the test settles by hand, to observe what happens while a file is read. */
+function pending() {
+  let resolve!: (value: unknown) => void;
+  const promise = new Promise<unknown>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+/** `T` with every field present and not null. A field the model gains must be filled in. */
+type Filled<T> = { [K in keyof T]-?: NonNullable<T[K]> };
+
+/** A stream with every field of its own set; `video` and `audio` belong to one kind each. */
+type FilledStream = Filled<Omit<MediaStream, "video" | "audio">> &
+  Pick<MediaStream, "video" | "audio">;
+
+// The full probe result. Every leaf value is distinct, so each can only be shown by its field.
+
+const VIDEO = {
+  index: 0,
+  kind: "video",
+  codec: "hevc",
+  profile: "Main 10",
+  codecTag: "hvc1",
+  language: "eng",
+  title: "Main feature",
+  duration: 6729,
+  bitRate: 25_000_000,
+  dispositions: ["default", "original"],
+  tags: [
+    { key: "handler_name", value: "VideoHandler" },
+    { key: "timecode", value: "01:00:00:00" },
+  ],
+  encrypted: false,
+  video: {
+    width: 3840,
+    height: 2160,
+    pixelFormat: "yuv420p10le",
+    frameRate: { num: 24000, den: 1001 },
+    bitDepth: 10,
+    coverArt: false,
+  } satisfies Filled<VideoProps>,
+  audio: null,
+} satisfies FilledStream;
+
+const AUDIO = {
+  index: 1,
+  kind: "audio",
+  codec: "aac",
+  profile: "LC",
+  codecTag: "mp4a",
+  language: "deu",
+  title: "Deutsch 5.1",
+  duration: 6728,
+  bitRate: 384_000,
+  dispositions: ["default", "dub"],
+  tags: [{ key: "handler_name", value: "SoundHandler" }],
+  encrypted: false,
+  video: null,
+  audio: {
+    channels: 6,
+    channelLayout: "5.1(side)",
+    sampleRate: 48000,
+  } satisfies Filled<AudioProps>,
+} satisfies FilledStream;
+
+const SUBTITLE = {
+  index: 2,
+  kind: "subtitle",
+  codec: "mov_text",
+  profile: "3GPP timed text",
+  codecTag: "tx3g",
+  language: "fra",
+  title: "Sous-titres forcés",
+  duration: 6726,
+  bitRate: 96,
+  dispositions: ["forced", "hearing_impaired"],
+  tags: [{ key: "handler_name", value: "SubtitleHandler" }],
+  encrypted: false,
+  video: null,
+  audio: null,
+} satisfies FilledStream;
+
+const COVER_ART = {
+  index: 3,
+  kind: "video",
+  codec: "mjpeg",
+  profile: "Baseline",
+  codecTag: "jpeg",
+  language: "und",
+  title: "Front cover",
+  duration: 6727,
+  bitRate: 83_000,
+  dispositions: ["attached_pic"],
+  tags: [{ key: "comment", value: "Cover (front)" }],
+  encrypted: false,
+  video: {
+    width: 1000,
+    height: 1500,
+    pixelFormat: "yuvj420p",
+    frameRate: { num: 90000, den: 1 },
+    bitDepth: 8,
+    coverArt: true,
+  } satisfies Filled<VideoProps>,
+  audio: null,
+} satisfies FilledStream;
+
+const ENCRYPTED = {
+  index: 4,
+  kind: "audio",
+  codec: "eac3",
+  profile: "Dolby Digital Plus + Dolby Atmos",
+  codecTag: "ec-3",
+  language: "ger",
+  title: "Encrypted Atmos",
+  duration: 6725,
+  bitRate: 768_000,
+  dispositions: ["visual_impaired", "clean_effects"],
+  tags: [{ key: "vendor_id", value: "[0][0][0][0]" }],
+  encrypted: true,
+  video: null,
+  audio: {
+    channels: 8,
+    channelLayout: "7.1",
+    sampleRate: 44100,
+  } satisfies Filled<AudioProps>,
+} satisfies FilledStream;
+
+const OPENING = { start: 0, end: 300, title: "Opening" } satisfies Filled<Chapter>;
+
+const FULL: MediaInfo = {
+  container: "mov,mp4,m4a,3gp,3g2,mj2",
+  containerName: "QuickTime / MOV",
+  duration: 6730.48,
+  size: 4.5 * 1024 ** 3,
+  bitRate: 5_743_210,
+  streams: [VIDEO, AUDIO, SUBTITLE, COVER_ART, ENCRYPTED],
+  // Not in alphabetical order: the inspector keeps the model's.
+  tags: [
+    { key: "major_brand", value: "isom" },
+    { key: "title", value: "Big Buck Bunny" },
+    { key: "encoder", value: "Lavf61.7.100" },
+  ],
+  chapters: [OPENING, { start: 300, end: 6730.48, title: null }],
+  mp4Layout: { faststart: true, fragmented: false },
+} satisfies Filled<MediaInfo>;
+
+function bareStream(index: number, kind: StreamKind, codec: string | null): MediaStream {
+  return {
+    index,
+    kind,
+    codec,
+    profile: null,
+    codecTag: null,
+    language: null,
+    title: null,
+    duration: null,
+    bitRate: null,
+    dispositions: [],
+    tags: [],
+    encrypted: false,
+    video: null,
+    audio: null,
+  };
+}
+
+/** A probe result with as little known as the model allows. */
+const MINIMAL: MediaInfo = {
+  container: "matroska,webm",
+  containerName: null,
+  duration: null,
+  size: null,
+  bitRate: null,
+  streams: [
+    {
+      ...bareStream(0, "video", null),
+      video: {
+        width: 1280,
+        height: 720,
+        pixelFormat: null,
+        frameRate: null,
+        bitDepth: null,
+        coverArt: false,
+      },
+    },
+    {
+      ...bareStream(1, "audio", "opus"),
+      audio: { channels: null, channelLayout: null, sampleRate: null },
+    },
+    bareStream(2, "attachment", "ttf"),
+  ],
+  tags: [],
+  chapters: [],
+  mp4Layout: null,
+};
+
+const MOVIE = "/Users/me/Movies/Big Buck Bunny (2008).mp4";
+const CLIP = "/Users/me/Movies/Clip.mkv";
+const NOTES = "/Users/me/Movies/notes.txt";
+
+const UNREADABLE = {
+  kind: "media_unreadable",
+  message: "notes.txt is not a video or audio file that Video Converter can read.",
+  detail: "Invalid data found when processing input",
+};
+
+const HINT = "Select a file to see what it contains.";
+
+/** The library as the handle component saw it on its latest render. */
+let latest: Library | null = null;
+
+function LibraryHandle() {
+  latest = useLibrary();
+  return null;
+}
+
+function library(): Library {
+  if (latest === null) throw new Error("the handle component has not rendered");
+  return latest;
+}
+
+function renderInspector() {
+  render(
+    <ErrorProvider>
+      <LibraryProvider>
+        <LibraryHandle />
+        <Inspector />
+      </LibraryProvider>
+    </ErrorProvider>,
+  );
+}
+
+/** Lets every pending promise callback and the React updates they cause run. */
+async function settle() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+/** Adds the files and lets their probes answer. */
+async function addFiles(paths: string[]) {
+  await act(async () => {
+    await library().add(paths);
+  });
+  await settle();
+}
+
+function select(path: string | null) {
+  act(() => library().select(path));
+}
+
+function inspector() {
+  return screen.getByRole("region", { name: "Inspector" });
+}
+
+/** Renders the inspector with `paths` in the library and `path` selected. */
+async function inspect(path: string, paths: string[] = [path]) {
+  renderInspector();
+  await addFiles(paths);
+  select(path);
+  return inspector();
+}
+
+/** An element's text with runs of white space as one space. */
+function textOf(element: Element) {
+  return (element.textContent ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** One group of the inspector: its level-3 heading and what follows it up to the next one. */
+interface Group {
+  heading: string;
+  /** `<dt>` and `<dd>` texts, pair by pair. */
+  rows: [string, string][];
+  /** Texts of list items. */
+  items: string[];
+}
+
+/** The inspector's groups, read in document order: whatever the markup around them. */
+function groups(region: HTMLElement): Group[] {
+  const found: Group[] = [];
+  let label: string | null = null;
+  for (const element of region.querySelectorAll("h3, dt, dd, li")) {
+    const text = textOf(element);
+    if (element.tagName === "H3") {
+      found.push({ heading: text, rows: [], items: [] });
+      continue;
+    }
+    const group = found.at(-1);
+    if (group === undefined) throw new Error(`"${text}" comes before any group heading`);
+    if (element.tagName === "DT") {
+      label = text;
+    } else if (element.tagName === "DD") {
+      group.rows.push([label ?? "(no dt)", text]);
+      label = null;
+    } else {
+      group.items.push(text);
+    }
+  }
+  return found;
+}
+
+function group(heading: string, rows: [string, string][]): Group {
+  return { heading, rows, items: [] };
+}
+
+function list(heading: string, items: string[]): Group {
+  return { heading, rows: [], items };
+}
+
+beforeEach(() => {
+  latest = null;
+  const media: Record<string, MediaInfo> = { [MOVIE]: FULL, [CLIP]: MINIMAL };
+  backend.probeFile = (path) =>
+    path in media ? Promise.resolve(media[path]) : Promise.reject(UNREADABLE);
+});
+
+describe("Inspector with every field of the media model", () => {
+  it("shows every field of a file, with plain-language labels next to technical values", async () => {
+    const region = await inspect(MOVIE);
+
+    expect(
+      within(region).getByRole("heading", { level: 2, name: "Big Buck Bunny (2008).mp4" }),
+    ).toBeInTheDocument();
+    expect(within(region).getByText(MOVIE)).toBeInTheDocument();
+    expect(groups(region)).toEqual([
+      group("File", [
+        ["Container", "QuickTime / MOV (mov,mp4,m4a,3gp,3g2,mj2)"],
+        ["Duration", "1:52:10"],
+        ["Size", "4.50 GB"],
+        ["Bit rate", "5.7 Mbit/s"],
+        ["Fast start", "Yes"],
+        ["Fragmented", "No"],
+      ]),
+      group("Stream 0: Video", [
+        ["Codec", "hevc (H.265, plays in Media Player when tagged hvc1)"],
+        ["Profile", "Main 10"],
+        ["Codec tag", "hvc1 (HEVC as Safari expects it)"],
+        ["Language", "eng (English)"],
+        ["Title", "Main feature"],
+        ["Duration", "1:52:09"],
+        ["Bit rate", "25.0 Mbit/s"],
+        ["Flags", "Default, Original language"],
+        ["Encrypted", "No"],
+        ["Picture size", "3840 × 2160"],
+        ["Pixel format", "yuv420p10le (10-bit 4:2:0)"],
+        ["Bit depth", "10-bit"],
+        ["Frame rate", "23.976 fps"],
+        ["Cover art", "No"],
+        ["handler_name", "VideoHandler"],
+        ["timecode", "01:00:00:00"],
+      ]),
+      group("Stream 1: Audio", [
+        ["Codec", "aac (Advanced Audio Coding)"],
+        ["Profile", "LC"],
+        ["Codec tag", "mp4a (MPEG-4 audio)"],
+        ["Language", "deu (German)"],
+        ["Title", "Deutsch 5.1"],
+        ["Duration", "1:52:08"],
+        ["Bit rate", "384 kbit/s"],
+        ["Flags", "Default, Dubbed"],
+        ["Encrypted", "No"],
+        ["Channels", "6"],
+        ["Channel layout", "5.1(side) (Surround 5.1)"],
+        ["Sample rate", "48 kHz"],
+        ["handler_name", "SoundHandler"],
+      ]),
+      group("Stream 2: Subtitle", [
+        ["Codec", "mov_text (MP4 timed text)"],
+        ["Profile", "3GPP timed text"],
+        ["Codec tag", "tx3g (MP4 timed text)"],
+        ["Language", "fra (French)"],
+        ["Title", "Sous-titres forcés"],
+        ["Duration", "1:52:06"],
+        ["Bit rate", "96 bit/s"],
+        ["Flags", "Forced, For the hard of hearing"],
+        ["Encrypted", "No"],
+        ["handler_name", "SubtitleHandler"],
+      ]),
+      group("Stream 3: Video", [
+        ["Codec", "mjpeg (JPEG picture)"],
+        ["Profile", "Baseline"],
+        // A tag without description is shown as it is.
+        ["Codec tag", "jpeg"],
+        ["Language", "und (Undetermined)"],
+        ["Title", "Front cover"],
+        ["Duration", "1:52:07"],
+        ["Bit rate", "83 kbit/s"],
+        ["Flags", "Cover art"],
+        ["Encrypted", "No"],
+        ["Picture size", "1000 × 1500"],
+        ["Pixel format", "yuvj420p (8-bit 4:2:0, full range)"],
+        ["Bit depth", "8-bit"],
+        ["Frame rate", "90000 fps"],
+        ["Cover art", "Yes"],
+        ["comment", "Cover (front)"],
+      ]),
+      group("Stream 4: Audio", [
+        ["Codec", "eac3 (Dolby Digital Plus)"],
+        ["Profile", "Dolby Digital Plus + Dolby Atmos"],
+        ["Codec tag", "ec-3 (Dolby Digital Plus)"],
+        ["Language", "ger (German)"],
+        ["Title", "Encrypted Atmos"],
+        ["Duration", "1:52:05"],
+        ["Bit rate", "768 kbit/s"],
+        ["Flags", "Audio description, Clean effects"],
+        ["Encrypted", "Yes"],
+        ["Channels", "8"],
+        ["Channel layout", "7.1 (Surround 7.1)"],
+        ["Sample rate", "44.1 kHz"],
+        ["vendor_id", "[0][0][0][0]"],
+      ]),
+      group("Tags", [
+        ["major_brand", "isom"],
+        ["title", "Big Buck Bunny"],
+        ["encoder", "Lavf61.7.100"],
+      ]),
+      list("Chapters", ["0:00 – 5:00 Opening", "5:00 – 1:52:10"]),
+    ]);
+    // Properties are a description list; chapters an ordered one.
+    const terms = Array.from(region.querySelectorAll("dt, dd"));
+    expect(terms.filter((term) => term.closest("dl") === null)).toEqual([]);
+    const chapters = within(region).getAllByRole("listitem");
+    expect(chapters.map((item) => item.parentElement?.tagName)).toEqual(["OL", "OL"]);
+  });
+
+  // The guard. When the model gains a field, the fixtures above stop compiling until it is set;
+  // then this test fails for its field path until RENDERINGS says how the inspector shows it.
+
+  /** Where a leaf is: the stream it belongs to, if any, and the object that holds it. */
+  interface Place {
+    stream: MediaStream | null;
+    owner: object;
+  }
+
+  /** Where the inspector shows a leaf: a row, a list item, or (for index and kind) a heading. */
+  type Expected =
+    | { group: string; row: [string, string] }
+    | { group: string; item: string }
+    | { group: string; heading: true };
+
+  type Rendering = (value: unknown, place: Place) => Expected;
+
+  const KINDS: Record<StreamKind, string> = {
+    video: "Video",
+    audio: "Audio",
+    subtitle: "Subtitle",
+    data: "Data",
+    attachment: "Attachment",
+  };
+
+  function streamOf(place: Place): MediaStream {
+    if (place.stream === null) throw new Error("a stream field outside a stream");
+    return place.stream;
+  }
+
+  function streamHeading(place: Place) {
+    const stream = streamOf(place);
+    return `Stream ${stream.index}: ${KINDS[stream.kind]}`;
+  }
+
+  const raw = (value: unknown) => String(value);
+  const yesNo = (value: unknown) => (value === true ? "Yes" : "No");
+
+  /** A row of the File group, its value made by `show`. */
+  function fileRow(label: string, show: (value: unknown, owner: object) => string): Rendering {
+    return (value, place) => ({ group: "File", row: [label, show(value, place.owner)] });
+  }
+
+  /** A row of the leaf's stream group, its value made by `show`. */
+  function streamRow(label: string, show: (value: unknown, owner: object) => string): Rendering {
+    return (value, place) => ({
+      group: streamHeading(place),
+      row: [label, show(value, place.owner)],
+    });
+  }
+
+  const container = (_value: unknown, owner: object) => {
+    const media = owner as MediaInfo;
+    return media.containerName === null
+      ? media.container
+      : `${media.containerName} (${media.container})`;
+  };
+
+  const pictureSize = (_value: unknown, owner: object) => {
+    const video = owner as VideoProps;
+    return `${video.width} × ${video.height}`;
+  };
+
+  const flags: Rendering = (_value, place) => ({
+    group: streamHeading(place),
+    row: ["Flags", streamOf(place).dispositions.map(dispositionLabel).join(", ")],
+  });
+
+  const streamTag: Rendering = (_value, place) => {
+    const tag = place.owner as Tag;
+    return { group: streamHeading(place), row: [tag.key, tag.value] };
+  };
+
+  const containerTag: Rendering = (_value, place) => {
+    const tag = place.owner as Tag;
+    return { group: "Tags", row: [tag.key, tag.value] };
+  };
+
+  const chapter: Rendering = (_value, place) => {
+    const { start, end, title } = place.owner as Chapter;
+    const span = `${formatDuration(start)} – ${formatDuration(end)}`;
+    return { group: "Chapters", item: title === null ? span : `${span} ${title}` };
+  };
+
+  const heading: Rendering = (_value, place) => ({ group: streamHeading(place), heading: true });
+
+  /** How the inspector shows each field of the model, by field path (`[]` for any element). */
+  const RENDERINGS = new Map<string, Rendering>([
+    ["container", fileRow("Container", container)],
+    ["containerName", fileRow("Container", container)],
+    ["duration", fileRow("Duration", (value) => formatDuration(value as number))],
+    ["size", fileRow("Size", (value) => formatSize(value as number))],
+    ["bitRate", fileRow("Bit rate", (value) => formatBitRate(value as number))],
+    ["mp4Layout.faststart", fileRow("Fast start", yesNo)],
+    ["mp4Layout.fragmented", fileRow("Fragmented", yesNo)],
+    ["streams[].index", heading],
+    ["streams[].kind", heading],
+    ["streams[].codec", streamRow("Codec", raw)],
+    ["streams[].profile", streamRow("Profile", raw)],
+    ["streams[].codecTag", streamRow("Codec tag", raw)],
+    ["streams[].language", streamRow("Language", raw)],
+    ["streams[].title", streamRow("Title", raw)],
+    ["streams[].duration", streamRow("Duration", (value) => formatDuration(value as number))],
+    ["streams[].bitRate", streamRow("Bit rate", (value) => formatBitRate(value as number))],
+    ["streams[].dispositions[]", flags],
+    ["streams[].tags[].key", streamTag],
+    ["streams[].tags[].value", streamTag],
+    ["streams[].encrypted", streamRow("Encrypted", yesNo)],
+    ["streams[].video.width", streamRow("Picture size", pictureSize)],
+    ["streams[].video.height", streamRow("Picture size", pictureSize)],
+    ["streams[].video.pixelFormat", streamRow("Pixel format", raw)],
+    [
+      "streams[].video.frameRate",
+      streamRow("Frame rate", (value) => formatFrameRate(value as Rational)),
+    ],
+    ["streams[].video.bitDepth", streamRow("Bit depth", (value) => `${String(value)}-bit`)],
+    ["streams[].video.coverArt", streamRow("Cover art", yesNo)],
+    ["streams[].audio.channels", streamRow("Channels", raw)],
+    ["streams[].audio.channelLayout", streamRow("Channel layout", raw)],
+    [
+      "streams[].audio.sampleRate",
+      streamRow("Sample rate", (value) => formatSampleRate(value as number)),
+    ],
+    ["tags[].key", containerTag],
+    ["tags[].value", containerTag],
+    ["chapters[].start", chapter],
+    ["chapters[].end", chapter],
+    ["chapters[].title", chapter],
+  ]);
+
+  interface Leaf {
+    path: string;
+    value: unknown;
+    place: Place;
+  }
+
+  /**
+   * Every leaf under `value`: a value that is not an object, or one whose path has a rendering
+   * of its own (a frame rate is shown as one value, not as its numerator and denominator).
+   */
+  function leavesOf(value: unknown, path: string, place: Place, into: Leaf[] = []): Leaf[] {
+    if (RENDERINGS.has(path) || value === null || typeof value !== "object") {
+      into.push({ path, value, place });
+    } else if (Array.isArray(value)) {
+      for (const item of value) leavesOf(item, `${path}[]`, place, into);
+    } else {
+      const inner: Place =
+        path === "streams[]"
+          ? { stream: value as MediaStream, owner: value }
+          : { ...place, owner: value };
+      for (const [key, child] of Object.entries(value)) {
+        leavesOf(child, path === "" ? key : `${path}.${key}`, inner, into);
+      }
+    }
+    return into;
+  }
+
+  /**
+   * Whether the inspector shows what is expected. A row's value matches as it is or followed by
+   * a description in parentheses, so a raw value counts as shown whether it has one or not.
+   */
+  function shown(found: Group[], expected: Expected): boolean {
+    const target = found.find((candidate) => candidate.heading === expected.group);
+    if (target === undefined) return false;
+    if ("row" in expected) {
+      const [label, value] = expected.row;
+      return target.rows.some(
+        ([rowLabel, rowValue]) =>
+          rowLabel === label && (rowValue === value || rowValue.startsWith(`${value} (`)),
+      );
+    }
+    if ("item" in expected) return target.items.includes(expected.item);
+    return true;
+  }
+
+  it("shows every leaf of the media model, and has decided how to show each field", async () => {
+    const found = groups(await inspect(MOVIE));
+    // A null value is left out of the inspector; leaving out is tested on its own below.
+    const leaves = leavesOf(FULL, "", { stream: null, owner: FULL }).filter(
+      (leaf) => leaf.value !== null,
+    );
+
+    const undecided = leaves.filter((leaf) => !RENDERINGS.has(leaf.path));
+    expect(
+      [...new Set(undecided.map((leaf) => leaf.path))],
+      "field paths without a rendering: add each to RENDERINGS and show it in the inspector",
+    ).toEqual([]);
+
+    const missing = leaves.flatMap((leaf) => {
+      const expected = RENDERINGS.get(leaf.path)?.(leaf.value, leaf.place);
+      if (expected === undefined || shown(found, expected)) return [];
+      return [`${leaf.path} = ${JSON.stringify(leaf.value)}: ${JSON.stringify(expected)}`];
+    });
+    expect(missing, "leaves the inspector does not show").toEqual([]);
+
+    const unused = [...RENDERINGS.keys()].filter(
+      (path) => !leaves.some((leaf) => leaf.path === path),
+    );
+    expect(unused, "renderings no leaf of the fixture uses: fill the field in").toEqual([]);
+  });
+});
+
+describe("Inspector states", () => {
+  it("asks to select a file while none is selected", async () => {
+    renderInspector();
+    await addFiles([MOVIE]);
+
+    const region = inspector();
+    expect(within(region).getByText(HINT)).toBeInTheDocument();
+    expect(within(region).queryByRole("heading", { level: 2 })).not.toBeInTheDocument();
+  });
+
+  it("shows the name, the path and Reading… while the file is read", async () => {
+    backend.probeFile = () => new Promise<unknown>(() => undefined);
+
+    const region = await inspect(MOVIE);
+
+    expect(
+      within(region).getByRole("heading", { level: 2, name: "Big Buck Bunny (2008).mp4" }),
+    ).toBeInTheDocument();
+    expect(within(region).getByText(MOVIE)).toBeInTheDocument();
+    expect(within(region).getByText("Reading…")).toBeInTheDocument();
+    expect(within(region).queryAllByRole("heading", { level: 3 })).toEqual([]);
+  });
+
+  it("shows why a file could not be read, with the detail in a pre and no button", async () => {
+    const region = await inspect(NOTES);
+
+    expect(
+      within(region).getByRole("heading", { level: 2, name: "notes.txt" }),
+    ).toBeInTheDocument();
+    expect(within(region).getByText(UNREADABLE.message)).toBeInTheDocument();
+    const detail = within(region).getByText(UNREADABLE.detail);
+    expect(detail.tagName).toBe("PRE");
+    expect(detail).toBeVisible();
+    expect(within(region).queryAllByRole("button")).toEqual([]);
+  });
+
+  it("shows the message alone for a failure without detail", async () => {
+    backend.probeFile = () => Promise.reject({ ...UNREADABLE, detail: null });
+
+    const region = await inspect(NOTES);
+
+    expect(within(region).getByText(UNREADABLE.message)).toBeInTheDocument();
+    expect(region.querySelector("pre")).toBeNull();
+  });
+});
+
+describe("Inspector leaving out", () => {
+  it("leaves out unknown values, Tags, Chapters and the MP4 layout, but never a yes or no", async () => {
+    const region = await inspect(CLIP);
+
+    expect(groups(region)).toEqual([
+      group("File", [["Container", "matroska,webm"]]),
+      group("Stream 0: Video", [
+        ["Encrypted", "No"],
+        ["Picture size", "1280 × 720"],
+        ["Cover art", "No"],
+      ]),
+      // Codecs without a description are shown as they are.
+      group("Stream 1: Audio", [
+        ["Codec", "opus"],
+        ["Encrypted", "No"],
+      ]),
+      group("Stream 2: Attachment", [
+        ["Codec", "ttf"],
+        ["Encrypted", "No"],
+      ]),
+    ]);
+  });
+});
+
+describe("Inspector safety and selection", () => {
+  it("shows text from the file as text, never as markup", async () => {
+    const path = "/Users/me/Movies/<img src=w onerror=alert(4)>.mp4";
+    const hostile: MediaInfo = {
+      ...MINIMAL,
+      streams: [{ ...bareStream(0, "audio", "aac"), title: "<img src=y onerror=alert(2)>" }],
+      tags: [{ key: "comment", value: "<img src=x onerror=alert(1)>" }],
+      chapters: [{ start: 0, end: 10, title: "<img src=z onerror=alert(3)>" }],
+    };
+    backend.probeFile = () => Promise.resolve(hostile);
+
+    const region = await inspect(path);
+
+    expect(
+      within(region).getByRole("heading", { level: 2, name: "<img src=w onerror=alert(4)>.mp4" }),
+    ).toBeInTheDocument();
+    const found = groups(region);
+    expect(found.find((each) => each.heading === "Stream 0: Audio")?.rows).toContainEqual([
+      "Title",
+      "<img src=y onerror=alert(2)>",
+    ]);
+    expect(found.find((each) => each.heading === "Tags")?.rows).toEqual([
+      ["comment", "<img src=x onerror=alert(1)>"],
+    ]);
+    expect(found.find((each) => each.heading === "Chapters")?.items).toEqual([
+      "0:00 – 0:10 <img src=z onerror=alert(3)>",
+    ]);
+    expect(document.querySelectorAll("img")).toHaveLength(0);
+  });
+
+  it("replaces what it shows when another file is selected", async () => {
+    const region = await inspect(MOVIE, [MOVIE, CLIP]);
+    expect(within(region).getByRole("heading", { level: 2 })).toHaveTextContent(
+      "Big Buck Bunny (2008).mp4",
+    );
+
+    select(CLIP);
+
+    expect(within(inspector()).getByRole("heading", { level: 2 })).toHaveTextContent("Clip.mkv");
+    expect(groups(inspector()).map((each) => each.heading)).toEqual([
+      "File",
+      "Stream 0: Video",
+      "Stream 1: Audio",
+      "Stream 2: Attachment",
+    ]);
+    expect(within(inspector()).queryByText(MOVIE)).not.toBeInTheDocument();
+  });
+
+  it("asks to select a file again once the selected one is removed", async () => {
+    await inspect(MOVIE, [MOVIE, CLIP]);
+
+    act(() => library().remove(MOVIE));
+
+    expect(within(inspector()).getByText(HINT)).toBeInTheDocument();
+    expect(within(inspector()).queryByRole("heading", { level: 2 })).not.toBeInTheDocument();
+  });
+});
+
+describe("Inspector details of the rendering", () => {
+  it("shows every tag that repeats a key, of the file and of a stream, without a key warning", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    onTestFinished(() => consoleError.mockRestore());
+    const repeated: MediaInfo = {
+      ...MINIMAL,
+      streams: [
+        {
+          ...bareStream(0, "audio", "aac"),
+          title: "Commentary",
+          // The second key is also a label of the stream's own rows.
+          tags: [
+            { key: "handler_name", value: "SoundHandler" },
+            { key: "handler_name", value: "Core Media Audio" },
+            { key: "Title", value: "Kommentar" },
+          ],
+        },
+      ],
+      tags: [
+        { key: "comment", value: "First" },
+        { key: "comment", value: "Second" },
+        { key: "comment", value: "First" },
+      ],
+    };
+    backend.probeFile = () => Promise.resolve(repeated);
+
+    const found = groups(await inspect(CLIP));
+
+    expect(found.find((each) => each.heading === "Tags")?.rows).toEqual([
+      ["comment", "First"],
+      ["comment", "Second"],
+      ["comment", "First"],
+    ]);
+    expect(found.find((each) => each.heading === "Stream 0: Audio")?.rows).toEqual([
+      ["Codec", "aac (Advanced Audio Coding)"],
+      ["Title", "Commentary"],
+      ["Encrypted", "No"],
+      ["handler_name", "SoundHandler"],
+      ["handler_name", "Core Media Audio"],
+      ["Title", "Kommentar"],
+    ]);
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("shows a chapter without title as its time span and nothing after it", async () => {
+    const region = await inspect(MOVIE);
+
+    // Not `textOf`: that trims, and would hide a trailing space.
+    expect(within(region).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "0:00 – 5:00 Opening",
+      "5:00 – 1:52:10",
+    ]);
+  });
+
+  it("does not render the selected file again when another file's probe answers", async () => {
+    const clip = pending();
+    backend.probeFile = (path) => (path === MOVIE ? Promise.resolve(FULL) : clip.promise);
+    const region = await inspect(MOVIE, [MOVIE, CLIP]);
+    expect(within(region).getByRole("heading", { level: 2 })).toHaveTextContent(
+      "Big Buck Bunny (2008).mp4",
+    );
+    // The premise: the spies see the inspector render the selected file.
+    expect(formatSize).toHaveBeenCalledWith(FULL.size);
+    expect(formatDuration).toHaveBeenCalledWith(FULL.duration);
+    vi.mocked(formatSize).mockClear();
+    vi.mocked(formatDuration).mockClear();
+
+    await act(async () => {
+      clip.resolve(MINIMAL);
+    });
+    await settle();
+
+    // The answer arrived and changed the entry list the inspector reads.
+    expect(library().entries.find((entry) => entry.path === CLIP)?.status).toBe("ready");
+    expect(formatSize).not.toHaveBeenCalled();
+    expect(formatDuration).not.toHaveBeenCalled();
+    expect(within(inspector()).getByRole("heading", { level: 2 })).toHaveTextContent(
+      "Big Buck Bunny (2008).mp4",
+    );
+  });
+});

@@ -44,10 +44,42 @@
  *     and its cells.
  * 19. When one file's probe answers, the other rows are not rendered again: arguments of the
  *     calls to `formatDuration` and `mainCodecs`.
+ *
+ * Selection (three rows: Film and Holiday read, notes.txt failed with a detail)
+ * 20. No row is selected at first; clicking a row selects it, clicking another moves the
+ *     selection: `aria-selected` of every body row.
+ * 21. Remove and Details do not select their row, and leave the selection where it was:
+ *     `aria-selected` of every body row, rows, `aria-expanded` of Details.
+ * 22. Exactly one row is in the tab order: the first while none is selected, then the selected
+ *     one: `tabindex` of every body row.
+ * 23. ArrowDown and ArrowUp on a focused row select and focus the next and previous row and stop
+ *     at the ends: `aria-selected` of every body row, focus.
+ * 24. Home and End on a focused row select and focus the first and last row: `aria-selected`,
+ *     focus.
+ * 25. Arrow keys, Home and End while a button inside a row has focus change nothing: `aria-selected`,
+ *     focus.
+ * 27. Enter and Space on a focused row select it, and their default (Space scrolls) is prevented:
+ *     `aria-selected`, return value of `dispatchEvent` (false when prevented).
+ * 28. Enter and Space on a row's Details or Remove button do what the button says and do not
+ *     select the row; their default is not prevented: `aria-selected`, `aria-expanded`, rows,
+ *     return value of `dispatchEvent`.
+ * 29. ArrowDown, ArrowUp, Home and End on a row are prevented, also where the selection cannot
+ *     move further: return value of `dispatchEvent`.
+ * 30. Other keys (a letter, Tab, Escape) on a row change nothing and are not prevented:
+ *     `aria-selected`, return value of `dispatchEvent`.
+ * 31. Removing the selected row makes the first row the tab stop again: `aria-selected` and
+ *     `tabindex` of every body row.
+ * 32. A row selected while it is read stays selected, the tab stop and focused once its probe
+ *     answers: `aria-selected`, `tabindex`, focus, cell texts.
+ *
+ * Inspector
+ * 26. There is no inspector while the list is empty; with files there is one after the table,
+ *     which shows the row clicked, and it goes with Clear: region "Inspector", its document
+ *     position, its level-2 heading.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MediaInfo, MediaStream } from "../backend";
@@ -574,5 +606,270 @@ describe("Library rows", () => {
     expect(mainCodecs).toHaveBeenCalledWith(MEDIA[FILM]);
     expect(formatDuration).not.toHaveBeenCalledWith(MEDIA[HOLIDAY]!.duration);
     expect(mainCodecs).not.toHaveBeenCalledWith(MEDIA[HOLIDAY]);
+  });
+});
+
+describe("Library selection", () => {
+  /** The rows of the table body, in order: every row but the header row. */
+  function bodyRows() {
+    return within(table()).getAllByRole("row").slice(1);
+  }
+
+  /** `aria-selected` of every body row, in order. */
+  function selection() {
+    return bodyRows().map((element) => element.getAttribute("aria-selected"));
+  }
+
+  /** `tabindex` of every body row, in order. */
+  function tabIndexes() {
+    return bodyRows().map((element) => element.getAttribute("tabindex"));
+  }
+
+  /** Clicks the name cell of the row of `path`, as a user picks a file. */
+  async function clickRow(path: string) {
+    await userEvent.click(within(table()).getByTitle(path));
+  }
+
+  /** Renders the Library with Film, Holiday and notes.txt, all three read. */
+  async function renderThree() {
+    renderLibrary();
+    await addFiles([FILM, HOLIDAY, NOTES]);
+    await waitFor(() => expect(within(row(NOTES)).getByText(UNREADABLE.message)).toBeVisible());
+  }
+
+  it("selects no row at first, then the row clicked, then the next one clicked", async () => {
+    await renderThree();
+
+    expect(selection()).toEqual(["false", "false", "false"]);
+
+    await clickRow(HOLIDAY);
+    expect(selection()).toEqual(["false", "true", "false"]);
+
+    await clickRow(FILM);
+    expect(selection()).toEqual(["true", "false", "false"]);
+  });
+
+  it("neither selects with Remove or Details nor moves the selection away", async () => {
+    await renderThree();
+    await clickRow(HOLIDAY);
+
+    const details = within(row(NOTES)).getByRole("button", { name: "Details" });
+    await userEvent.click(details);
+
+    expect(details).toHaveAttribute("aria-expanded", "true");
+    expect(selection()).toEqual(["false", "true", "false"]);
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove Film (2020).mkv" }));
+
+    expect(rowPaths()).toEqual([HOLIDAY, NOTES]);
+    expect(selection()).toEqual(["true", "false"]);
+  });
+
+  it("puts the first row in the tab order while none is selected, then the selected one", async () => {
+    await renderThree();
+
+    expect(tabIndexes()).toEqual(["0", "-1", "-1"]);
+
+    await clickRow(NOTES);
+
+    expect(tabIndexes()).toEqual(["-1", "-1", "0"]);
+  });
+
+  it("selects and focuses the next and previous row with ArrowDown and ArrowUp, stopping at the ends", async () => {
+    await renderThree();
+    act(() => row(FILM).focus());
+
+    await userEvent.keyboard("{ArrowDown}");
+    expect(selection()).toEqual(["false", "true", "false"]);
+    expect(row(HOLIDAY)).toHaveFocus();
+
+    await userEvent.keyboard("{ArrowDown}");
+    expect(selection()).toEqual(["false", "false", "true"]);
+    expect(row(NOTES)).toHaveFocus();
+
+    await userEvent.keyboard("{ArrowDown}");
+    expect(selection()).toEqual(["false", "false", "true"]);
+    expect(row(NOTES)).toHaveFocus();
+
+    await userEvent.keyboard("{ArrowUp}{ArrowUp}");
+    expect(selection()).toEqual(["true", "false", "false"]);
+    expect(row(FILM)).toHaveFocus();
+
+    await userEvent.keyboard("{ArrowUp}");
+    expect(selection()).toEqual(["true", "false", "false"]);
+    expect(row(FILM)).toHaveFocus();
+  });
+
+  it("selects and focuses the last row with End and the first with Home", async () => {
+    await renderThree();
+    act(() => row(HOLIDAY).focus());
+
+    await userEvent.keyboard("{End}");
+    expect(selection()).toEqual(["false", "false", "true"]);
+    expect(row(NOTES)).toHaveFocus();
+
+    await userEvent.keyboard("{Home}");
+    expect(selection()).toEqual(["true", "false", "false"]);
+    expect(row(FILM)).toHaveFocus();
+  });
+
+  it("changes nothing for keys pressed while a button inside a row has focus", async () => {
+    await renderThree();
+    await clickRow(HOLIDAY);
+    const remove = within(row(FILM)).getByRole("button", { name: "Remove Film (2020).mkv" });
+    act(() => remove.focus());
+
+    await userEvent.keyboard("{ArrowDown}{ArrowUp}{End}{Home}");
+
+    expect(selection()).toEqual(["false", "true", "false"]);
+    expect(remove).toHaveFocus();
+  });
+
+  /**
+   * Presses `key` on `element` as a single cancelable keydown. True when nothing prevented its
+   * default, false when something did.
+   */
+  function pressKey(element: Element, key: string) {
+    return fireEvent.keyDown(element, { key });
+  }
+
+  it.each([
+    ["Enter", "Enter"],
+    ["Space", " "],
+  ])("selects the focused row with %s and prevents the key's default", async (_name, key) => {
+    await renderThree();
+    act(() => row(HOLIDAY).focus());
+
+    expect(pressKey(row(HOLIDAY), key)).toBe(false);
+    expect(selection()).toEqual(["false", "true", "false"]);
+
+    await userEvent.click(within(table()).getByTitle(FILM));
+    act(() => row(NOTES).focus());
+
+    expect(pressKey(row(NOTES), key)).toBe(false);
+    expect(selection()).toEqual(["false", "false", "true"]);
+  });
+
+  it.each([
+    ["Enter", "Enter", "{Enter}"],
+    ["Space", " ", " "],
+  ])(
+    "neither selects with %s on Details or Remove nor keeps the button from acting",
+    async (_name, key, typed) => {
+      await renderThree();
+      await clickRow(HOLIDAY);
+      const details = within(row(NOTES)).getByRole("button", { name: "Details" });
+      const remove = within(row(FILM)).getByRole("button", { name: "Remove Film (2020).mkv" });
+
+      // The keydown alone: nothing prevents what the browser does with it.
+      expect(pressKey(details, key)).toBe(true);
+      expect(pressKey(remove, key)).toBe(true);
+      expect(selection()).toEqual(["false", "true", "false"]);
+
+      // The whole key press, as a user makes it: the button is pressed, the row not selected.
+      act(() => details.focus());
+      await userEvent.keyboard(typed);
+
+      expect(details).toHaveAttribute("aria-expanded", "true");
+      expect(selection()).toEqual(["false", "true", "false"]);
+
+      act(() => remove.focus());
+      await userEvent.keyboard(typed);
+
+      expect(rowPaths()).toEqual([HOLIDAY, NOTES]);
+      expect(selection()).toEqual(["true", "false"]);
+    },
+  );
+
+  it.each([
+    ["ArrowDown", "the middle", HOLIDAY],
+    ["ArrowUp", "the middle", HOLIDAY],
+    ["Home", "the middle", HOLIDAY],
+    ["End", "the middle", HOLIDAY],
+    ["ArrowDown", "the last", NOTES],
+    ["ArrowUp", "the first", FILM],
+    ["Home", "the first", FILM],
+    ["End", "the last", NOTES],
+  ])("prevents the default of %s on %s row", async (key, _where, path) => {
+    await renderThree();
+
+    expect(pressKey(row(path), key)).toBe(false);
+  });
+
+  it.each([
+    ["a letter", "a"],
+    ["Tab", "Tab"],
+    ["Escape", "Escape"],
+  ])("changes nothing and prevents nothing for %s on a row", async (_name, key) => {
+    await renderThree();
+    await clickRow(HOLIDAY);
+
+    expect(pressKey(row(FILM), key)).toBe(true);
+    expect(pressKey(row(HOLIDAY), key)).toBe(true);
+    expect(selection()).toEqual(["false", "true", "false"]);
+  });
+
+  it("makes the first row the tab stop again once the selected row is removed", async () => {
+    await renderThree();
+    await clickRow(HOLIDAY);
+    expect(tabIndexes()).toEqual(["-1", "0", "-1"]);
+
+    await userEvent.click(screen.getByRole("button", { name: "Remove Holiday.mov" }));
+
+    expect(selection()).toEqual(["false", "false"]);
+    expect(tabIndexes()).toEqual(["0", "-1"]);
+  });
+
+  it("keeps a row selected, in the tab order and focused when its probe answers", async () => {
+    const holiday = pending();
+    backend.probeFile = (path) =>
+      path === HOLIDAY ? holiday.promise : Promise.resolve(MEDIA[path]);
+    renderLibrary();
+    await addFiles([FILM, HOLIDAY]);
+    await clickRow(HOLIDAY);
+    expect(cells(HOLIDAY)).toEqual(["Holiday.mov", "–", "Reading…"]);
+    expect(selection()).toEqual(["false", "true"]);
+    expect(row(HOLIDAY)).toHaveFocus();
+
+    await act(async () => {
+      holiday.resolve(MEDIA[HOLIDAY]);
+    });
+
+    await waitFor(() =>
+      expect(cells(HOLIDAY)).toEqual(["Holiday.mov", "4:31", "H.264 · AAC Stereo"]),
+    );
+    expect(selection()).toEqual(["false", "true"]);
+    expect(tabIndexes()).toEqual(["-1", "0"]);
+    expect(row(HOLIDAY)).toHaveFocus();
+  });
+});
+
+describe("Library inspector", () => {
+  function inspector() {
+    return screen.queryByRole("region", { name: "Inspector" });
+  }
+
+  it("is shown after the table while there are files, shows the row clicked, and goes with Clear", async () => {
+    renderLibrary();
+    expect(inspector()).not.toBeInTheDocument();
+
+    await addFiles([FILM, HOLIDAY]);
+
+    const region = inspector();
+    expect(region).toBeInTheDocument();
+    expect(table()).not.toContainElement(region);
+    expect(
+      table().compareDocumentPosition(region!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    await userEvent.click(within(table()).getByTitle(HOLIDAY));
+
+    expect(
+      within(inspector()!).getByRole("heading", { level: 2, name: "Holiday.mov" }),
+    ).toBeInTheDocument();
+
+    await userEvent.click(toolbarButton("Clear"));
+
+    expect(inspector()).not.toBeInTheDocument();
   });
 });

@@ -46,6 +46,18 @@
  *
  * Context
  * 18. `useLibrary` outside a provider throws an error naming `LibraryProvider`: thrown message.
+ *
+ * Selection
+ * 19. Nothing is selected at first: `selected`.
+ * 20. `select` of a listed path selects it, another path moves the selection, and `select(null)`
+ *     selects nothing: `selected`.
+ * 21. `select` of a path that is not listed leaves the selection as it was, empty or not:
+ *     `selected`.
+ * 22. Removing the selected entry selects nothing; removing another entry keeps the selection:
+ *     `selected`, entries.
+ * 23. `clear` selects nothing: `selected`.
+ * 24. The selection survives the selected entry's probe answering: `selected`, the entry's
+ *     `status`.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { act, render, screen } from "@testing-library/react";
@@ -542,6 +554,79 @@ describe("LibraryProvider removing and clearing", () => {
     expect(probes.mostUnsettled()).toBe(PROBE_CONCURRENCY);
     expect(probedPaths()).toEqual([...first, ...second]);
     expect(statuses()).toEqual(second.map((path) => [path, "ready"]));
+  });
+});
+
+describe("LibraryProvider selection", () => {
+  it("selects nothing at first", () => {
+    renderLibrary();
+
+    expect(library().selected).toBeNull();
+  });
+
+  it("selects a listed path, moves to another, and selects nothing with null", async () => {
+    holdProbes();
+    renderLibrary();
+    await add(["/videos/a.mp4", "/videos/b.mp4"]);
+
+    act(() => library().select("/videos/a.mp4"));
+    expect(library().selected).toBe("/videos/a.mp4");
+
+    act(() => library().select("/videos/b.mp4"));
+    expect(library().selected).toBe("/videos/b.mp4");
+
+    act(() => library().select(null));
+    expect(library().selected).toBeNull();
+  });
+
+  it("leaves the selection as it was for a path that is not listed", async () => {
+    holdProbes();
+    renderLibrary();
+    await add(["/videos/a.mp4"]);
+
+    act(() => library().select("/videos/elsewhere.mp4"));
+    expect(library().selected).toBeNull();
+
+    act(() => library().select("/videos/a.mp4"));
+    act(() => library().select("/videos/elsewhere.mp4"));
+    expect(library().selected).toBe("/videos/a.mp4");
+  });
+
+  it("selects nothing once the selected entry is removed, and keeps it when another is", async () => {
+    holdProbes();
+    renderLibrary();
+    await add(["/videos/a.mp4", "/videos/b.mp4", "/videos/c.mp4"]);
+    act(() => library().select("/videos/b.mp4"));
+
+    act(() => library().remove("/videos/a.mp4"));
+    expect(library().selected).toBe("/videos/b.mp4");
+
+    act(() => library().remove("/videos/b.mp4"));
+    expect(library().selected).toBeNull();
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/videos/c.mp4"]);
+  });
+
+  it("selects nothing after clear", async () => {
+    holdProbes();
+    renderLibrary();
+    await add(["/videos/a.mp4"]);
+    act(() => library().select("/videos/a.mp4"));
+
+    act(() => library().clear());
+
+    expect(library().selected).toBeNull();
+  });
+
+  it("keeps the selection when the selected entry's probe answers", async () => {
+    const probes = holdProbes();
+    renderLibrary();
+    await add(["/videos/a.mp4"]);
+    act(() => library().select("/videos/a.mp4"));
+
+    await probes.resolve("/videos/a.mp4", media(2));
+
+    expect(statuses()).toEqual([["/videos/a.mp4", "ready"]]);
+    expect(library().selected).toBe("/videos/a.mp4");
   });
 });
 
