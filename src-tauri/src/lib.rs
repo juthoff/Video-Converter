@@ -6,7 +6,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::webview::NewWindowResponse;
@@ -509,7 +509,8 @@ fn cancel_preview(worker: tauri::State<'_, ProxyWorker>, path: String) {
 ///
 /// Returns at once. The pictures are made in the background, one file at a time and at low
 /// priority, and the answer comes as a `thumbnails://ready` or `thumbnails://failed` event.
-/// Asking again for a file that is waiting or in work changes nothing.
+/// Asking again for a file that is waiting or in work changes nothing. No event follows a
+/// request that finds the queue full; its file keeps the placeholder.
 // A plain command, unlike `get_settings`: queueing takes a short lock and never waits for the
 // work, so the main thread is not held up. The same goes for `cancel_thumbnails`.
 #[tauri::command]
@@ -615,15 +616,23 @@ fn start_logging(app: &tauri::App) {
     }
 }
 
-/// Ends the work of both workers, so that no FFmpeg outlives the app and no unfinished file
-/// stays in the cache. A piece that does not stop is not waited for: the app must exit.
+/// Ends the work of both workers, so that their FFmpeg does not outlive the app and no
+/// unfinished file stays in the cache. A piece that does not stop is not waited for: the app
+/// must exit.
 fn stop_background_work(app: &tauri::AppHandle) {
+    /// For both together.
     const LIMIT: Duration = Duration::from_secs(2);
     // Not there when the app exits because it could not start.
     let thumbnails = app.try_state::<ThumbnailWorker>();
     let proxies = app.try_state::<ProxyWorker>();
-    let ended = thumbnails.is_none_or(|worker| worker.0.shutdown(LIMIT))
-        & proxies.is_none_or(|worker| worker.0.shutdown(LIMIT));
+    let until = Instant::now() + LIMIT;
+    // INVARIANT: told before the first wait, so that both stop at the same time.
+    if let Some(proxies) = &proxies {
+        proxies.0.close();
+    }
+    let left = || until.saturating_duration_since(Instant::now());
+    let ended = thumbnails.is_none_or(|worker| worker.0.shutdown(left()))
+        & proxies.is_none_or(|worker| worker.0.shutdown(left()));
     if !ended {
         tracing::warn!("Background work did not stop before the app exited");
     }

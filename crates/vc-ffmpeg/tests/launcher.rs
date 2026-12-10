@@ -54,21 +54,24 @@ fn a_cancelled_job_ends_the_ffmpeg_that_a_launcher_started() {
         move || job::run(Path::new(&launcher), &args, Priority::Low, &cancel)
     });
     let started = Instant::now();
-    while !fs::metadata(&out).is_ok_and(|file| file.len() > 0) {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "FFmpeg did not start writing: {:?}",
-            job.is_finished().then(|| job.join())
-        );
+    let is_writing = || fs::metadata(&out).is_ok_and(|file| file.len() > 0);
+    while !is_writing() && !job.is_finished() && started.elapsed() < Duration::from_secs(30) {
         thread::sleep(Duration::from_millis(50));
     }
+    let was_writing = is_writing();
     // The premise: while FFmpeg has it open, the file cannot be removed.
-    fs::remove_file(&out).expect_err("the file could be removed while FFmpeg wrote it");
+    let removed_early = was_writing && fs::remove_file(&out).is_ok();
 
+    // Before any check, so that a failing one leaves no job behind.
     let cancelled = Instant::now();
     cancel.cancel();
     let end = job.join().unwrap();
 
+    assert!(was_writing, "FFmpeg did not start writing: {end:?}");
+    assert!(
+        !removed_early,
+        "the file could be removed while FFmpeg wrote it"
+    );
     assert_eq!(end.unwrap(), JobEnd::Cancelled);
     let took = cancelled.elapsed();
     assert!(took < Duration::from_secs(10), "the cancel took {took:?}");

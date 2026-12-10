@@ -114,11 +114,9 @@ impl<P: Send + 'static> KeyedWorker<P> {
         }
     }
 
-    /// Ends the work for good: drops what waits, tells the running piece to stop and waits for
-    /// it, though no longer than `limit`. Says whether it has ended.
-    ///
-    /// For when the app exits: the thread would end with it, but not the FFmpeg it started.
-    pub fn shutdown(&self, limit: Duration) -> bool {
+    /// Ends the work for good, without waiting: drops what waits and tells the running piece to
+    /// stop.
+    pub fn close(&self) {
         let mut state = self.shared.lock();
         state.closed = true;
         state.waiting.clear();
@@ -127,10 +125,18 @@ impl<P: Send + 'static> KeyedWorker<P> {
             token.cancel();
         }
         self.shared.wake.notify_one();
+    }
+
+    /// [`close`](Self::close), and waits for the running piece, though no longer than `limit`.
+    /// Says whether it has ended.
+    ///
+    /// For when the app exits: the thread would end with it, but not the FFmpeg it started.
+    pub fn shutdown(&self, limit: Duration) -> bool {
+        self.close();
         let (state, _) = self
             .shared
             .idle
-            .wait_timeout_while(state, limit, |state| state.running.is_some())
+            .wait_timeout_while(self.shared.lock(), limit, |state| state.running.is_some())
             .unwrap_or_else(|e| e.into_inner());
         state.running.is_none()
     }

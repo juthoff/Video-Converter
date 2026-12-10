@@ -177,10 +177,10 @@ fn run_until(
     let lines = on_line
         .is_some()
         .then(|| lines_in_background(child.stdout.take()));
-    let stop = |child: &mut Child| {
+    let end = |child: &mut Child| {
         stop(child);
-        // Of a launcher and the FFmpeg it started only the launcher was collected. The other
-        // has ended when its pipe closes, and Windows lets nobody remove its file before.
+        // An FFmpeg that a launcher started is told to end but cannot be waited for. It has
+        // ended when its pipe closes, and Windows lets nobody remove its file before.
         if cfg!(windows) {
             let _ = stderr.recv_timeout(OUTPUT_GRACE);
         }
@@ -196,18 +196,18 @@ fn run_until(
         // INVARIANT: the cancel is looked at before the time limit and before the exit: a job
         // that is cancelled and also over time, or has just ended, counts as cancelled.
         if cancel.is_cancelled() {
-            stop(&mut child);
+            end(&mut child);
             return Ok(JobEnd::Cancelled);
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            stop(&mut child);
+            end(&mut child);
             return Ok(JobEnd::TimedOut);
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => thread::sleep(POLL_INTERVAL),
             Err(error) => {
-                stop(&mut child);
+                end(&mut child);
                 return Err(failed(error));
             }
         }
@@ -262,22 +262,38 @@ pub(crate) fn stop(child: &mut Child) {
 }
 
 /// On Windows: ends the process `id` with all that it started. The `ffmpeg.exe` of Chocolatey
-/// and Scoop is a launcher, and the FFmpeg it starts does not end with it. What cannot be ended
-/// so is left to the caller.
+/// and Scoop is a launcher, and the FFmpeg it starts does not end with it. One whose launcher
+/// has already ended is not found.
 #[cfg(windows)]
 fn end_tree(id: u32) {
+    /// Well under what the app waits for its background work when it exits.
+    const LIMIT: Duration = Duration::from_secs(1);
     // By its full path: not from the current folder or `PATH`.
-    let Some(windows) = std::env::var_os("SystemRoot") else {
+    let Some(windows) = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .filter(|folder| folder.is_absolute())
+    else {
         return;
     };
-    let mut command = Command::new(Path::new(&windows).join(r"System32\taskkill.exe"));
+    let mut command = Command::new(windows.join(r"System32\taskkill.exe"));
     command
         .args(["/T", "/F", "/PID", &id.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     configure_process(&mut command, Priority::Normal);
-    let _ = command.status();
+    let Ok(mut taskkill) = command.spawn() else {
+        return;
+    };
+    // Not waited for longer: whoever cancels must get on, and end the process itself.
+    let until = Instant::now() + LIMIT;
+    while matches!(taskkill.try_wait(), Ok(None)) {
+        if Instant::now() >= until {
+            let _ = taskkill.kill();
+            return;
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
 }
 
 /// Elsewhere FFmpeg is started directly, or through a program that becomes it.
