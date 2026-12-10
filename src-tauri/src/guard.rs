@@ -15,13 +15,11 @@ pub fn is_app_url(url: &Url, dev_url: Option<&Url>, windows: bool) -> bool {
     });
     // The addresses Tauri serves the app under: a scheme of its own, which WebView2 does not
     // support.
-    let (schemes, host): (&[&str], _) = if windows {
-        (&["http", "https"], "tauri.localhost")
-    } else {
-        (&["tauri"], "localhost")
+    let is_app = match (url.scheme(), url.host_str(), url.port()) {
+        ("http" | "https", Some("tauri.localhost"), None) => windows,
+        ("tauri", Some("localhost"), None) => !windows,
+        _ => false,
     };
-    let is_app =
-        schemes.contains(&url.scheme()) && url.host_str() == Some(host) && url.port().is_none();
     is_dev || is_app
 }
 

@@ -123,8 +123,8 @@
  *     `form-action`, `base-uri`, `object-src` and `frame-ancestors`.
  * 55. The one window is created by the app, which is where its guards are set, and not from
  *     src-tauri/tauri.conf.json: `app.windows`, its `create`.
- * 56. src-tauri/src/lib.rs guards where the webview goes and that it opens no window: calls to
- *     `on_navigation` and `on_new_window`.
+ * 56. src-tauri/src/lib.rs guards where the webview goes and that it opens no window and saves no
+ *     file: calls to `on_navigation`, `on_new_window` and `on_download`.
  */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -1279,10 +1279,10 @@ describe("the webview cannot send data out", () => {
     assert.equal(config.app.windows[0].create, false);
   });
 
-  it("src-tauri/src/lib.rs guards where the webview goes and that it opens no window", async () => {
+  it("src-tauri/src/lib.rs guards where the webview goes and that it opens no window and saves no file", async () => {
     const code = await shellSource();
 
-    for (const guard of [".on_navigation(", ".on_new_window("]) {
+    for (const guard of [".on_navigation(", ".on_new_window(", ".on_download("]) {
       assert.ok(code.includes(guard), `no call to ${guard}…) in src-tauri/src/lib.rs`);
     }
   });

@@ -452,8 +452,8 @@ async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSour
         let media = probe(&toolchain(&app)?.ffprobe.path, &runner, source)?;
         let found = preview::source_for(&cache_dir(&app)?, source, &media)?;
         match (found.kind, &found.path) {
-            // The webview may load files of the cache only. A file that is played as it is
-            // is let in here, this one file and nothing around it, until the app ends.
+            // Apart from what was dropped, the webview may load files of the cache only. A file
+            // that is played as it is is let in here, this one file, until the app ends.
             (PreviewKind::Direct, _) => {
                 app.asset_protocol_scope()
                     .allow_file(source)
@@ -620,13 +620,14 @@ fn start_logging(app: &tauri::App) {
 /// leaving the app's own pages and from opening further windows; see [`guard`].
 fn open_window(app: &tauri::App) -> tauri::Result<()> {
     let config = app.config();
+    // A release carries the address from tauri.conf.json too, but there it is not the app's.
     let dev_url = config.build.dev_url.clone().filter(|_| tauri::is_dev());
     let window = config
         .app
         .windows
         .first()
         .expect("tauri.conf.json describes a window");
-    WebviewWindowBuilder::from_config(app, window)?
+    let mut builder = WebviewWindowBuilder::from_config(app, window)?
         .on_navigation(move |url| {
             let stays = is_app_url(url, dev_url.as_ref(), cfg!(windows));
             if !stays {
@@ -635,8 +636,14 @@ fn open_window(app: &tauri::App) -> tauri::Result<()> {
             }
             stays
         })
-        .on_new_window(|_, _| NewWindowResponse::Deny)
-        .build()?;
+        .on_new_window(|_, _| NewWindowResponse::Deny);
+    // WebView2 and WebKitGTK save a download without asking, and it is no navigation: a page
+    // could put an `ffmpeg.exe` of its own on the disk. On macOS wry refuses a download before
+    // its request is sent, but only as long as there is no handler.
+    if !cfg!(target_os = "macos") {
+        builder = builder.on_download(|_, _| false);
+    }
+    builder.build()?;
     Ok(())
 }
 
@@ -650,8 +657,9 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(ToolchainCache::default())
         .manage(ChosenPaths::default())
-        // The window's own event, which the webview cannot send. The UI hears of the drop too
-        // and asks for the files; it is answered on this thread, so never before this is done.
+        // The window's own event, which the webview cannot send. Tauri tells the UI of the drop
+        // just before it calls this, but the UI's request for the files comes through the same
+        // event loop, so only after this is done.
         .on_window_event(|window, event| {
             if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
                 window.state::<ChosenPaths>().add(paths.iter().cloned());
@@ -663,6 +671,8 @@ pub fn run() {
             load_settings(app);
             start_thumbnail_worker(app);
             start_proxy_worker(app);
+            // INVARIANT: the window comes last. Its page calls commands, and those need the state
+            // that the steps above manage.
             open_window(app)?;
             Ok(())
         })

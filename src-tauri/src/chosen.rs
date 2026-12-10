@@ -69,8 +69,7 @@ pub fn is_device_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix(r"\\?\") else {
         return false;
     };
-    let drive = rest.starts_with(|first: char| first.is_ascii_alphabetic())
-        && rest.as_bytes().get(1) == Some(&b':');
+    let drive = matches!(rest.as_bytes(), [b'a'..=b'z', b':', ..]);
     !drive && !rest.starts_with(r"unc\")
 }
 

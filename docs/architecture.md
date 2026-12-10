@@ -59,7 +59,9 @@ name are limited too, see [Importing files](#importing-files)):
   another base URL (`base-uri`) and being framed (`frame-ancestors`).
 - The policy does not say where the window may go, and an address can carry data too. The shell
   therefore opens the window itself (`"create": false` in `tauri.conf.json`), refuses every
-  address that is not the app's own (`src-tauri/src/guard.rs`) and opens no further window.
+  address that is not the app's own (`src-tauri/src/guard.rs`) and opens no further window. It
+  refuses downloads as well.
+- Not done yet: WebRTC and the like, which neither of the two covers (#118).
 
 ### `ui`: the interface
 
@@ -248,8 +250,10 @@ film runs for two minutes or two hours.
 
 `request_thumbnails` returns at once. The answer is an event, `thumbnails://ready` with the
 paths of the picture files or `thumbnails://failed` with the error, and the UI loads the files
-through Tauri's asset protocol. The protocol's scope is `$APPCACHE/thumbs/**` only: the webview
-can load what is in the thumbnail cache and nothing else from the disk.
+through Tauri's asset protocol. The protocol serves only what is in its
+scope: `$APPCACHE/thumbs/**`, `$APPCACHE/proxies/**`, the single covers and videos the shell adds,
+and whatever the user drops on the window, which Tauri adds by itself, a folder with all it holds
+(#119).
 
 One picture gets 30 seconds. A poster that takes longer fails the file with `ffmpeg_failed`; a
 strip frame that takes longer ends the strip there, so that one odd file cannot hold up the
@@ -299,7 +303,6 @@ The Editor plays the file that was opened from the Library. Why it works this wa
 - The proxy worker is a second `KeyedWorker`, apart from the one for thumbnails: a proxy takes
   minutes for a film and must not keep the Library's pictures waiting. Both will move into the
   job queue of M3.
-- The asset protocol's static scope is `$APPCACHE/thumbs/**` and `$APPCACHE/proxies/**`.
 - Not done yet: the cache is never emptied (#41).
 
 ## Errors and logging
