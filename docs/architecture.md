@@ -195,7 +195,9 @@ The UI reads at most four files at a time (`PROBE_CONCURRENCY` in
 `ui/src/library/LibraryProvider.tsx`). Each read is one ffprobe process on a blocking thread, so
 a hundred dropped files neither flood the machine nor block a command. The shell finds FFmpeg
 once and keeps it (`ToolchainCache`); `ffmpeg_status` always searches again and replaces what
-is kept, and saving the settings makes the next use search again.
+is kept, and saving the settings makes the next use search again. A search that fails is kept
+too, for five seconds (`FAILURE_MEMORY`): an import of many files without FFmpeg searches, and
+logs its warning, once and not once per file.
 
 A file that cannot be read is not an error of the app. It stays in the list with the reason.
 

@@ -637,6 +637,18 @@ mod tests {
     //! 10. The log line carries no path: an error whose message and detail name
     //!     `/Users/alice/Films/secret.mkv` logs a line that contains neither `alice` nor
     //!     `secret.mkv`, nor the error's message or detail.
+    //!
+    //! `check_with` and `probe_with` over the `ToolchainCache` (a failed search is remembered for
+    //! `toolchain::FAILURE_MEMORY`; issue #79)
+    //! 11. A fresh check searches again, and what it finds is used afterwards: the checked and
+    //!     the used `Toolchain`, number of `locate` runs.
+    //! 12. A fresh check that fails forgets the toolchain found before: the next use gets the
+    //!     check's failure, not the old toolchain, without searching again: error kind, number of
+    //!     `locate` runs.
+    //! 13. Three files read right after a failed search do not search again: number of `locate`
+    //!     runs, `kind` of each of the three errors, programs run.
+    //! 14. A fresh check right after a failed search searches again, and what it finds is used
+    //!     afterwards: the checked and the used `Toolchain`, number of `locate` runs.
 
     use super::*;
     use crate::toolchain::ToolchainCache;
@@ -800,6 +812,19 @@ mod tests {
         }
     }
 
+    /// A `locate` that counts its runs and finds no FFmpeg.
+    fn counting_not_found(
+        runs: &AtomicUsize,
+    ) -> impl FnOnce() -> Result<Toolchain, FfmpegError> + '_ {
+        move || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Err(FfmpegError::NotFound {
+                settings_dir: None,
+                searched: vec![PathBuf::from("/usr/bin")],
+            })
+        }
+    }
+
     #[test]
     fn a_fresh_check_searches_again_and_what_it_finds_is_used_afterwards() {
         let cache = ToolchainCache::default();
@@ -820,16 +845,56 @@ mod tests {
         let runs = AtomicUsize::new(0);
         cache.get_or_locate(counting(&runs)).unwrap();
 
-        let error = check_with(&cache, || {
-            Err(FfmpegError::NotFound {
-                settings_dir: None,
-                searched: Vec::new(),
-            })
-        })
-        .expect_err("nothing found");
-        cache.get_or_locate(counting(&runs)).unwrap();
+        let error = check_with(&cache, counting_not_found(&runs)).expect_err("nothing found");
+        // Right after the check: its failure is remembered, the toolchain before it is gone.
+        let next = cache.get_or_locate(counting(&runs));
 
         assert_eq!(error.kind(), ErrorKind::FfmpegNotFound);
+        assert_eq!(
+            next.map_err(|error| error.kind()),
+            Err(ErrorKind::FfmpegNotFound)
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "searched after the check");
+    }
+
+    #[test]
+    fn three_files_read_right_after_a_failed_search_do_not_search_again() {
+        let files = [
+            source_file("first.mp4"),
+            source_file("second.mp4"),
+            source_file("third.mp4"),
+        ];
+        let cache = ToolchainCache::default();
+        let runner = FakeRunner::new(Ok(MP4_H264_AAC));
+        let runs = AtomicUsize::new(0);
+
+        let kinds: Vec<ErrorKind> = files
+            .iter()
+            .map(|(_dir, path)| {
+                probe_with(&cache, counting_not_found(&runs), &runner, path)
+                    .expect_err("no FFmpeg")
+                    .kind
+            })
+            .collect();
+
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "searched again");
+        assert_eq!(kinds, [ErrorKind::FfmpegNotFound; 3]);
+        assert_eq!(runner.programs_run(), Vec::<PathBuf>::new(), "programs run");
+    }
+
+    #[test]
+    fn a_fresh_check_right_after_a_failed_search_searches_again() {
+        let cache = ToolchainCache::default();
+        let runs = AtomicUsize::new(0);
+        cache
+            .get_or_locate(counting_not_found(&runs))
+            .expect_err("nothing found");
+
+        let checked = check_with(&cache, counting(&runs)).unwrap();
+        let used = cache.get_or_locate(counting(&runs)).unwrap();
+
+        assert_eq!(checked, located());
+        assert_eq!(used, located());
         assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
