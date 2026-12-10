@@ -3,8 +3,9 @@
 //! A folder is searched for files with a video extension (`vc_core::media::VIDEO_EXTENSIONS`);
 //! a file the user named is kept whatever it is, so that probing it can say why it is no video.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -45,29 +46,63 @@ pub struct Expanded {
 struct Search {
     limits: Limits,
     files: Vec<String>,
-    /// The paths in `files`, to keep each only once.
-    seen: HashSet<String>,
+    /// What the paths in `files` are (see [`identity`]), to keep each file only once.
+    seen: HashSet<PathBuf>,
     entries: usize,
     truncated: bool,
+}
+
+/// What `path` is on disk, whatever way it was spelled: with links followed, `.` and `..`
+/// taken out and, where the file system ignores case, the case the name is stored in. A path
+/// that leads nowhere is only its own text.
+fn identity(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The size of an MPEG transport stream packet. Each starts with [`TS_SYNC`].
+const TS_PACKET: usize = 188;
+const TS_SYNC: u8 = 0x47;
+
+/// Whether the file at `path` starts as an MPEG transport stream does: with the sync byte, and
+/// with it again where the second packet starts, if the file is that long.
+///
+/// `.ts` is also what TypeScript files are called. Without this look a dropped source folder
+/// would list every one of them as a video that cannot be read.
+fn looks_like_transport_stream(path: &Path) -> bool {
+    let mut start = Vec::with_capacity(TS_PACKET + 1);
+    let read = fs::File::open(path)
+        .and_then(|file| file.take(TS_PACKET as u64 + 1).read_to_end(&mut start));
+    read.is_ok()
+        && start.first() == Some(&TS_SYNC)
+        && start.get(TS_PACKET).is_none_or(|byte| *byte == TS_SYNC)
+}
+
+/// The order files of a folder are listed in: by path without regard to case. The path itself
+/// is the second key, so that names that differ only in case keep a fixed order.
+fn sort_key(path: &str) -> (String, &str) {
+    (path.to_lowercase(), path)
 }
 
 impl Search {
     /// Adds `file` unless it is there already, or notes that the file limit is reached.
     fn keep(&mut self, file: String) {
-        if self.seen.contains(&file) {
+        let identity = identity(Path::new(&file));
+        if self.seen.contains(&identity) {
             return;
         }
         if self.files.len() >= self.limits.max_files {
             self.truncated = true;
             return;
         }
-        self.seen.insert(file.clone());
+        self.seen.insert(identity);
         self.files.push(file);
     }
 
     /// Collects the video files in `folder` and below, sorted by path without regard to case.
     fn folder(&mut self, folder: &Path) {
-        let mut found: Vec<String> = Vec::new();
+        // The files found, by what they are: a file reached under two names in this search (a
+        // link beside it) is listed once, under the name that sorts first.
+        let mut found: HashMap<PathBuf, String> = HashMap::new();
         // Folders still to read, with their level below `folder`.
         let mut pending: Vec<(PathBuf, usize)> = vec![(folder.to_owned(), 0)];
         'search: while let Some((dir, depth)) = pending.pop() {
@@ -104,6 +139,12 @@ impl Search {
                 if !is_file || !has_video_extension(&path) {
                     continue;
                 }
+                let is_ts = path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("ts"));
+                if is_ts && !looks_like_transport_stream(&path) {
+                    continue;
+                }
                 // The UI gets paths as text. A name that is no text cannot be sent, shown or
                 // handed to FFmpeg, so it is left out.
                 let Some(text) = path.to_str() else {
@@ -111,7 +152,14 @@ impl Search {
                 };
                 // Listed already, for example given by itself next to its folder. It must not
                 // use up the limit a second time.
-                if self.seen.contains(text) {
+                let identity = identity(&path);
+                if self.seen.contains(&identity) {
+                    continue;
+                }
+                if let Some(listed) = found.get_mut(&identity) {
+                    if sort_key(text) < sort_key(listed) {
+                        *listed = text.to_owned();
+                    }
                     continue;
                 }
                 // Which files made it by now is the order the system lists them in, not the
@@ -120,13 +168,15 @@ impl Search {
                     self.truncated = true;
                     break 'search;
                 }
-                found.push(text.to_owned());
+                found.insert(identity, text.to_owned());
             }
         }
-        // The path itself as second key: names that differ only in case keep a fixed order.
-        found.sort_by_cached_key(|path| (path.to_lowercase(), path.clone()));
-        for file in found {
-            self.keep(file);
+        let mut found: Vec<(PathBuf, String)> = found.into_iter().collect();
+        found.sort_by_cached_key(|(_, path)| (path.to_lowercase(), path.clone()));
+        for (identity, file) in found {
+            // No limit to look at here: the walk stopped before it found more than fit.
+            self.seen.insert(identity);
+            self.files.push(file);
         }
     }
 }
@@ -224,6 +274,35 @@ mod tests {
     //! 21. A given folder whose own name starts with `.` is searched (the user named it), still
     //!     skipping hidden entries inside it: `files`.
     //! 22. A given hidden file is kept: `files`, `truncated`.
+    //!
+    //! `.ts` files (issue #82): `.ts` is also TypeScript, so a folder search keeps a `.ts` file
+    //! only if it looks like an MPEG transport stream (byte 0 is 0x47, and byte 188 is 0x47 or
+    //! the file is shorter than 189 bytes).
+    //! 23. A folder with TypeScript text, an empty `.ts`, a transport stream, a short stream
+    //!     start and an `.mp4` lists the stream, the short start and the `.mp4` only: `files`.
+    //! 24. At the edges of the check, a 188-byte `.ts` starting with 0x47 is kept and a 189-byte
+    //!     one whose byte 188 is not 0x47 is not: `files`.
+    //! 25. A `.ts` file the user names is kept whatever it holds (text, empty): `files`,
+    //!     `truncated`.
+    //! 26. `.m2ts` and `.mts` files in a folder are kept whatever they hold: `files`.
+    //!
+    //! Duplicates by canonical path (issue #82), shown as first spelled:
+    //! 27. `dir/film.mp4` and `dir/./film.mp4` given are one entry, spelled as given first, in
+    //!     either order: `files`.
+    //! 28. A given link to a file and the file itself are one entry, spelled as given first
+    //!     (Unix only): `files`.
+    //! 29. A folder holding a file and a link to it lists one entry, the spelling that sorts
+    //!     first (`alias.mp4`) (Unix only): `files`.
+    //! 30. A folder given directly and again through a link to it lists its files once, spelled
+    //!     through the first (Unix only): `files`, `truncated`.
+    //! 31. `film.mp4` and `FILM.MP4` given are one entry on a file system that ignores case
+    //!     (nothing is asserted where it does not): `files`.
+    //! 32. Paths that cannot be canonicalised (missing files) are compared by their text: two
+    //!     different ones stay two, the same one given twice is one: `files`.
+    //! 33. A file given in another spelling before its folder does not count twice against
+    //!     `max_files`: `files`, `truncated`.
+    //! 34. A link to a folder that the user names is searched, its files spelled through the
+    //!     link (Unix only): `files`.
 
     use super::*;
     use std::fs;
@@ -240,17 +319,34 @@ mod tests {
             .unwrap()
     }
 
-    /// Creates the file `relative` (and its parent folders) under `root`, and returns its path.
     /// Creates the file `relative` (written with `/`) below `root` and returns its path.
     fn touch(root: &Path, relative: &str) -> PathBuf {
+        write(root, relative, b"x")
+    }
+
+    /// Creates the file `relative` (written with `/`) below `root` holding `bytes`, and returns
+    /// its path.
+    fn write(root: &Path, relative: &str, bytes: &[u8]) -> PathBuf {
         // Part by part: joined as one text, the path would keep its `/` on Windows and differ
         // from the `\` the search returns.
         let path = relative
             .split('/')
             .fold(root.to_owned(), |path, part| path.join(part));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, b"x").unwrap();
+        fs::write(&path, bytes).unwrap();
         path
+    }
+
+    /// The MPEG transport stream sync byte, at the start of every 188-byte packet.
+    const SYNC: u8 = 0x47;
+
+    /// `len` bytes of zeros with the sync byte at each offset in `syncs`.
+    fn bytes_with_sync_at(len: usize, syncs: &[usize]) -> Vec<u8> {
+        let mut bytes = vec![0u8; len];
+        for &at in syncs {
+            bytes[at] = SYNC;
+        }
+        bytes
     }
 
     fn text(path: &Path) -> String {
@@ -696,6 +792,200 @@ mod tests {
                 files: texts(&[hidden]),
                 truncated: false
             }
+        );
+    }
+
+    // ----- .ts files (issue #82) -----
+
+    #[test]
+    fn a_ts_file_found_in_a_folder_is_kept_only_if_it_looks_like_a_transport_stream() {
+        let root = folder();
+        let r = root.path();
+        write(r, "app.ts", b"export const a = 1;");
+        write(r, "empty.ts", b"");
+        let clip = write(r, "clip.ts", &bytes_with_sync_at(376, &[0, 188]));
+        let short = write(r, "short.ts", &[SYNC, 0x00, 0x11, 0x10]);
+        let film = touch(r, "film.mp4");
+
+        let result = expanded(&[r.to_owned()]);
+
+        assert_eq!(result.files, texts(&[clip, film, short]));
+    }
+
+    #[test]
+    fn the_transport_stream_check_holds_at_188_and_189_bytes() {
+        let root = folder();
+        let r = root.path();
+        // Shorter than 189 bytes: there is no second packet start to look at.
+        let one_packet = write(r, "a188.ts", &bytes_with_sync_at(188, &[0]));
+        // Byte 188 exists and is not the sync byte.
+        write(r, "b189-no-sync.ts", &bytes_with_sync_at(189, &[0]));
+        let second_packet = write(r, "c189-sync.ts", &bytes_with_sync_at(189, &[0, 188]));
+
+        let result = expanded(&[r.to_owned()]);
+
+        assert_eq!(result.files, texts(&[one_packet, second_packet]));
+    }
+
+    #[test]
+    fn a_ts_file_the_user_names_is_kept_whatever_it_holds() {
+        let root = folder();
+        let typescript = write(root.path(), "app.ts", b"export const a = 1;");
+        let empty = write(root.path(), "empty.ts", b"");
+        let given = [typescript, empty];
+
+        let result = expanded(&given);
+
+        assert_eq!(
+            result,
+            Expanded {
+                files: texts(&given),
+                truncated: false
+            }
+        );
+    }
+
+    #[test]
+    fn m2ts_and_mts_files_in_a_folder_are_kept_whatever_they_hold() {
+        let root = folder();
+        let disc = write(root.path(), "disc.m2ts", b"export const a = 1;");
+        let camera = write(root.path(), "camera.mts", b"");
+
+        let result = expanded(&[root.path().to_owned()]);
+
+        assert_eq!(result.files, texts(&[camera, disc]));
+    }
+
+    // ----- duplicates by canonical path (issue #82) -----
+
+    #[test]
+    fn a_file_given_in_two_spellings_is_one_entry_spelled_as_given_first() {
+        let root = folder();
+        let plain = touch(root.path(), "film.mp4");
+        let dotted = root.path().join(".").join("film.mp4");
+
+        let plain_first = expanded(&[plain.clone(), dotted.clone()]);
+        let dotted_first = expanded(&[dotted.clone(), plain.clone()]);
+
+        assert_eq!(plain_first.files, texts(&[plain]));
+        assert_eq!(dotted_first.files, texts(&[dotted]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_given_link_to_a_file_and_the_file_are_one_entry_spelled_as_given_first() {
+        use std::os::unix::fs::symlink;
+        let root = folder();
+        let film = touch(root.path(), "film.mp4");
+        let link = root.path().join("link.mp4");
+        symlink(&film, &link).unwrap();
+
+        let result = expanded(&[link.clone(), film]);
+
+        assert_eq!(result.files, texts(&[link]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_holding_a_file_and_a_link_to_it_lists_the_spelling_that_sorts_first() {
+        use std::os::unix::fs::symlink;
+        let root = folder();
+        let film = touch(root.path(), "film.mp4");
+        let alias = root.path().join("alias.mp4");
+        symlink(&film, &alias).unwrap();
+
+        let result = expanded(&[root.path().to_owned()]);
+
+        assert_eq!(result.files, texts(&[alias]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_given_again_through_a_link_to_it_lists_its_files_once() {
+        use std::os::unix::fs::symlink;
+        let root = folder();
+        let a = touch(root.path(), "a.mp4");
+        let b = touch(root.path(), "season/b.mkv");
+        let elsewhere = folder();
+        let link = elsewhere.path().join("films");
+        symlink(root.path(), &link).unwrap();
+
+        let result = expanded(&[root.path().to_owned(), link]);
+
+        assert_eq!(
+            result,
+            Expanded {
+                files: texts(&[a, b]),
+                truncated: false
+            }
+        );
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_are_one_entry_where_the_file_system_ignores_case() {
+        let root = folder();
+        let lower = touch(root.path(), "film.mp4");
+        let upper = root.path().join("FILM.MP4");
+        if !upper.exists() {
+            // The file system tells case apart: these are two different names, nothing to test.
+            return;
+        }
+
+        let result = expanded(&[lower.clone(), upper]);
+
+        assert_eq!(result.files, texts(&[lower]));
+    }
+
+    #[test]
+    fn missing_files_are_compared_by_their_text() {
+        let root = folder();
+        let gone = root.path().join("gone.mp4");
+        let other = root.path().join("other.mp4");
+
+        let result = expanded(&[gone.clone(), other.clone(), gone.clone()]);
+
+        assert_eq!(result.files, texts(&[gone, other]));
+    }
+
+    #[test]
+    fn a_file_given_in_another_spelling_before_its_folder_counts_once_against_max_files() {
+        let root = folder();
+        touch(root.path(), "a.mp4");
+        let b = touch(root.path(), "b.mp4");
+        let dotted_a = root.path().join(".").join("a.mp4");
+
+        // Two distinct files and room for two.
+        let result = expand_with(
+            &[dotted_a.clone(), root.path().to_owned()],
+            &limits(16, 2, 1000),
+        )
+        .unwrap();
+
+        assert_eq!(
+            result,
+            Expanded {
+                files: texts(&[dotted_a, b]),
+                truncated: false
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_folder_that_the_user_names_is_searched() {
+        use std::os::unix::fs::symlink;
+        let root = folder();
+        touch(root.path(), "film.mp4");
+        touch(root.path(), "season/clip.mkv");
+        let elsewhere = folder();
+        let link = elsewhere.path().join("films");
+        symlink(root.path(), &link).unwrap();
+
+        let result = expanded(std::slice::from_ref(&link));
+
+        assert_eq!(
+            result.files,
+            texts(&[link.join("film.mp4"), link.join("season").join("clip.mkv")])
         );
     }
 }

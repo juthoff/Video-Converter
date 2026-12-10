@@ -184,7 +184,9 @@ disk cannot run away:
 | files returned by one call | 10,000 |
 | directory entries looked at by one call | 200,000 |
 | hidden entries (name starts with `.`) | skipped |
-| links to folders | not followed, since one could lead back up the tree |
+| links to folders | not followed, since one could lead back up the tree; a link the user names is searched |
+| `.ts` files found in a folder | kept only if they start as an MPEG transport stream does (sync byte `0x47` at 0 and 188), since TypeScript files have the same extension; one the user names is always kept |
+| the same file under two paths | listed once, under the path met first: files are compared by what they are on disk (links followed, `.` removed, case as stored) |
 | names that are not valid text | skipped, since they cannot be sent to the UI or to FFmpeg |
 
 When a limit cuts the result short the UI says so. Network paths are accepted here: films on
