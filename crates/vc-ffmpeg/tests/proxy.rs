@@ -1,0 +1,409 @@
+//! Builds preview proxies with the real `ffmpeg` and `ffprobe` on PATH.
+//!
+//! The sources are `vc-testkit` clips (two seconds, 320 × 180), read with `probe` as the app
+//! reads them. The cancel scenario writes a longer film of its own, so that the work is still
+//! running when the cancel comes.
+//!
+//! Scenarios and the attributes they check:
+//! 1. The proxy of the MKV with H.264 and AC-3 is an MP4 with faststart and exactly one H.264
+//!    `yuv420p` video stream and one stereo AAC stream, as many video frames as the source, the
+//!    source's height (it is below 540), and plays directly: container names, `mp4_layout`,
+//!    kind, codec, pixel format and channels of every stream, packet counts of both files,
+//!    `height`, `playback()`; returned path, `.part` files left.
+//! 2. The progress reported while it is built lies within 0..=1 and never goes back: the
+//!    fractions received.
+//! 3. The QuickTime file with ProRes and PCM gets a proxy that plays directly: kinds and codecs
+//!    of the streams, `playback()`.
+//! 4. The source file is left as it was: its size and modification time before and after.
+//! 5. A token cancelled once FFmpeg has started writing gives no proxy and leaves no file:
+//!    `Ok(None)`, entries of the proxy folder.
+//! 6. A transport stream without sound that starts after 10 s and has B-frames (written by the
+//!    test) gives a proxy with the same video frames, counted from zero (ADR 0009): its first
+//!    video frame is at 0, and every frame lies as far from the first as in the source: number
+//!    of frames and of packets, time of the first frame, times of all frames against the
+//!    source's minus its first. (Not covered: sound that starts before the video. The proxy's
+//!    first frame then lies one frame's length after 0, which is still open.)
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use vc_core::media::{MediaInfo, Mp4Layout, StreamKind};
+use vc_core::preview::{playback, proxy_height, Playback};
+use vc_ffmpeg::error::FfmpegError;
+use vc_ffmpeg::job::CancelToken;
+use vc_ffmpeg::probe::{probe, PROBE_TIMEOUT};
+use vc_ffmpeg::proxy::build;
+use vc_ffmpeg::run::SystemRunner;
+use vc_testkit::Clip;
+
+const FFMPEG: &str = "ffmpeg";
+const FFPROBE: &str = "ffprobe";
+
+fn probed(path: &Path) -> MediaInfo {
+    let runner = SystemRunner {
+        timeout: PROBE_TIMEOUT,
+    };
+    probe(Path::new(FFPROBE), &runner, path)
+        .unwrap_or_else(|error| panic!("{path:?}: {error} ({:?})", error.detail()))
+}
+
+/// Builds the proxy of `source` into `out`, with a token nobody cancels.
+fn make(source: &Path, out: &Path) -> (Result<Option<PathBuf>, FfmpegError>, Vec<f64>) {
+    let media = probed(source);
+    let mut fractions = Vec::new();
+    let result = build(
+        Path::new(FFMPEG),
+        source,
+        &media,
+        out,
+        &CancelToken::default(),
+        &mut |fraction| fractions.push(fraction),
+    );
+    (result, fractions)
+}
+
+fn made(source: &Path, out: &Path) -> (PathBuf, Vec<f64>) {
+    let (result, fractions) = make(source, out);
+    let path = result
+        .unwrap_or_else(|error| panic!("{error}: {:?}", error.detail()))
+        .expect("not cancelled");
+    (path, fractions)
+}
+
+/// The names of the entries of `dir`; none when there is no `dir`.
+fn entries(dir: &Path) -> Vec<String> {
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    read.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// How many packets the first video stream of `path` has, as `ffprobe` counts them.
+fn video_packets(path: &Path) -> u64 {
+    let output = Command::new(FFPROBE)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_packets",
+            "-show_entries",
+            "stream=nb_read_packets",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffprobe could not be started: {error}"));
+    assert!(
+        output.status.success(),
+        "ffprobe could not read {path:?}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("{path:?}: packet count {text:?}"))
+}
+
+/// Kind, codec, pixel format and channels of every stream, in order.
+#[allow(clippy::type_complexity)] // one row of facts per stream, read only by the test beside it
+fn streams(info: &MediaInfo) -> Vec<(StreamKind, Option<&str>, Option<&str>, Option<u32>)> {
+    info.streams
+        .iter()
+        .map(|stream| {
+            (
+                stream.kind,
+                stream.codec.as_deref(),
+                stream
+                    .video
+                    .as_ref()
+                    .and_then(|video| video.pixel_format.as_deref()),
+                stream.audio.as_ref().and_then(|audio| audio.channels),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_proxy_of_an_mkv_with_ac3_is_an_h264_aac_mp4_with_every_frame_that_plays_directly() {
+    let source = vc_testkit::clip(Clip::MkvH264Ac3);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+
+    let (path, _) = made(&source, &out);
+
+    assert_eq!(path, out);
+    let proxy = probed(&out);
+    assert!(
+        proxy.container.split(',').any(|name| name == "mp4"),
+        "{:?}",
+        proxy.container
+    );
+    assert_eq!(
+        proxy.mp4_layout,
+        Some(Mp4Layout {
+            faststart: true,
+            fragmented: false
+        })
+    );
+    assert_eq!(
+        streams(&proxy),
+        [
+            (StreamKind::Video, Some("h264"), Some("yuv420p"), None),
+            (StreamKind::Audio, Some("aac"), None, Some(2)),
+        ]
+    );
+    assert_eq!(video_packets(&out), video_packets(&source), "video frames");
+    let source_height = probed(&source)
+        .main_video()
+        .and_then(|stream| stream.video.as_ref())
+        .map(|video| video.height)
+        .expect("premise: the source has a video");
+    assert!(source_height <= 540, "premise: {source_height}");
+    let height = proxy
+        .main_video()
+        .and_then(|stream| stream.video.as_ref())
+        .map(|video| video.height);
+    assert_eq!(height, Some(source_height));
+    assert_eq!(height, Some(proxy_height(source_height)));
+    assert_eq!(playback(&proxy), Playback::Direct);
+    assert!(
+        entries(dir.path().join("proxies").as_path())
+            .iter()
+            .all(|name| !name.ends_with(".part")),
+        "{:?}",
+        entries(&dir.path().join("proxies"))
+    );
+}
+
+#[test]
+fn the_progress_lies_within_0_and_1_and_never_goes_back() {
+    let source = vc_testkit::clip(Clip::MkvH264Ac3);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+
+    let (_, fractions) = made(&source, &out);
+
+    assert!(!fractions.is_empty(), "no progress was reported");
+    assert!(
+        fractions
+            .iter()
+            .all(|fraction| (0.0..=1.0).contains(fraction)),
+        "{fractions:?}"
+    );
+    assert!(
+        fractions.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{fractions:?}"
+    );
+}
+
+#[test]
+fn a_quicktime_file_with_prores_and_pcm_gets_a_proxy_that_plays_directly() {
+    let source = vc_testkit::clip(Clip::MovProresPcm);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+    assert_ne!(
+        playback(&probed(&source)),
+        Playback::Direct,
+        "premise: the source needs a proxy"
+    );
+
+    made(&source, &out);
+
+    let proxy = probed(&out);
+    let kinds: Vec<(StreamKind, Option<&str>)> = proxy
+        .streams
+        .iter()
+        .map(|stream| (stream.kind, stream.codec.as_deref()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (StreamKind::Video, Some("h264")),
+            (StreamKind::Audio, Some("aac"))
+        ]
+    );
+    assert_eq!(playback(&proxy), Playback::Direct);
+}
+
+#[test]
+fn the_source_file_is_left_as_it_was() {
+    let source = vc_testkit::clip(Clip::MkvH264Ac3);
+    let before = fs::metadata(&source).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+
+    made(&source, &out);
+
+    let after = fs::metadata(&source).unwrap();
+    assert_eq!(after.len(), before.len(), "size");
+    assert_eq!(
+        after.modified().unwrap(),
+        before.modified().unwrap(),
+        "modification time"
+    );
+}
+
+/// Writes 30 seconds of 1280 × 720 test picture with AC-3 sound as a Matroska file to `path`:
+/// long enough that building its proxy takes a while.
+fn write_long_film(path: &Path) {
+    #[rustfmt::skip] // one option and its value per line
+    let args = [
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", "lavfi", "-i", "testsrc2=duration=30:size=1280x720:rate=25",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=30",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "ac3",
+        "-f", "matroska",
+    ];
+    let output = Command::new(FFMPEG)
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+    assert!(
+        output.status.success(),
+        "ffmpeg could not write the film:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_token_cancelled_once_ffmpeg_writes_gives_no_proxy_and_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("long.mkv");
+    write_long_film(&source);
+    let media = probed(&source);
+    let folder = dir.path().join("proxies");
+    let out = folder.join("0123456789abcdef.mp4");
+    let cancel = CancelToken::default();
+    let (sender, receiver) = mpsc::channel();
+    let (from, to, token) = (source.clone(), out.clone(), cancel.clone());
+    thread::spawn(move || {
+        let result = build(Path::new(FFMPEG), &from, &media, &to, &token, &mut |_| {});
+        let _ = sender.send(result);
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while entries(&folder).is_empty() {
+        assert!(Instant::now() < deadline, "ffmpeg never started writing");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    cancel.cancel();
+    let result = receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("build did not return after cancel");
+
+    assert!(matches!(result, Ok(None)), "{result:?}");
+    assert_eq!(entries(&folder), Vec::<String>::new());
+}
+
+/// Runs `ffprobe` on the first video stream of `path` with `args` and returns its output.
+fn ffprobe_video(path: &Path, args: &[&str]) -> String {
+    let output = Command::new(FFPROBE)
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(args)
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffprobe could not be started: {error}"));
+    assert!(
+        output.status.success(),
+        "ffprobe could not read {path:?}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The times of the video frames of `path` in the order they are shown, in seconds, as the
+/// decoder hands them out.
+fn frame_times(path: &Path) -> Vec<f64> {
+    ffprobe_video(path, &["-show_entries", "frame=best_effort_timestamp_time"])
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            line.trim()
+                .trim_end_matches(',')
+                .parse()
+                .unwrap_or_else(|_| panic!("{path:?}: frame time {line:?}"))
+        })
+        .collect()
+}
+
+/// How many B-frames the video of `path` has.
+fn b_frames(path: &Path) -> usize {
+    ffprobe_video(path, &["-show_entries", "frame=pict_type"])
+        .lines()
+        .filter(|line| line.trim().trim_end_matches(',') == "B")
+        .count()
+}
+
+/// Writes 2.4 seconds of 320 × 180 H.264 with B-frames, and no sound, as an MPEG transport
+/// stream to `path`, its timestamps shifted to start after 10 seconds.
+fn write_late_transport_stream(path: &Path) {
+    #[rustfmt::skip] // one option and its value per line
+    let args = [
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", "lavfi", "-i", "testsrc2=duration=2.4:size=320x180:rate=25",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-bf", "3",
+        "-pix_fmt", "yuv420p",
+        "-output_ts_offset", "10",
+        "-f", "mpegts",
+    ];
+    let output = Command::new(FFMPEG)
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+    assert!(
+        output.status.success(),
+        "ffmpeg could not write the stream:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_source_that_starts_late_with_b_frames_gives_a_proxy_counted_from_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("late.ts");
+    write_late_transport_stream(&source);
+    let source_times = frame_times(&source);
+    let first = *source_times
+        .first()
+        .expect("premise: the source has frames");
+    assert!(first >= 10.0, "premise: the source starts at {first} s");
+    assert!(b_frames(&source) > 0, "premise: the source has B-frames");
+    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+
+    made(&source, &out);
+
+    let proxy_times = frame_times(&out);
+    assert_eq!(proxy_times.len(), source_times.len(), "video frames");
+    assert_eq!(video_packets(&out), video_packets(&source), "video packets");
+    assert!(
+        proxy_times[0].abs() < 1e-6,
+        "the proxy's first frame is at {} s",
+        proxy_times[0]
+    );
+    for (index, (proxy, source)) in proxy_times.iter().zip(&source_times).enumerate() {
+        assert!(
+            (proxy - (source - first)).abs() < 1e-3,
+            "frame {index}: {proxy} s in the proxy, {} s from the source's first",
+            source - first
+        );
+    }
+}

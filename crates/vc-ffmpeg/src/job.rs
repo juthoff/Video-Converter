@@ -4,7 +4,7 @@
 //! [`crate::run`] is for questions FFmpeg answers at once; this is for work.
 
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,7 +95,20 @@ pub fn run(
     priority: Priority,
     cancel: &CancelToken,
 ) -> Result<JobEnd, FfmpegError> {
-    run_until(program, args, priority, cancel, None)
+    run_until(program, args, priority, cancel, None, None)
+}
+
+/// [`run`] for a job that says how far it is: every line it prints to its standard output
+/// reaches `on_line` while it runs, in order and without the line ending. What it prints as
+/// errors is still the reason when it fails.
+pub fn run_with_output(
+    program: &Path,
+    args: &[String],
+    priority: Priority,
+    cancel: &CancelToken,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<JobEnd, FfmpegError> {
+    run_until(program, args, priority, cancel, None, Some(on_line))
 }
 
 /// [`run`] for work with a known size: a job still running after `limit` is killed and
@@ -113,6 +126,7 @@ pub fn run_within(
         priority,
         cancel,
         Some(Instant::now() + limit),
+        None,
     )
 }
 
@@ -122,6 +136,7 @@ fn run_until(
     priority: Priority,
     cancel: &CancelToken,
     deadline: Option<Instant>,
+    mut on_line: Option<&mut dyn FnMut(&str)>,
 ) -> Result<JobEnd, FfmpegError> {
     if cancel.is_cancelled() {
         return Ok(JobEnd::Cancelled);
@@ -131,7 +146,11 @@ fn run_until(
     command
         .args(starter_args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if on_line.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped());
     configure_process(&mut command, priority);
     let failed = |source: io::Error| FfmpegError::Io {
@@ -142,7 +161,17 @@ fn run_until(
 
     // Read while the job runs: one that fills the pipe would otherwise wait for ever.
     let stderr = read_in_background(child.stderr.take());
+    let lines = on_line
+        .is_some()
+        .then(|| lines_in_background(child.stdout.take()));
     let status = loop {
+        if let (Some(lines), Some(on_line)) = (&lines, on_line.as_mut()) {
+            // Only what is there already, and not more than the channel holds: the checks below
+            // must come round even when the job prints faster than `on_line` takes lines.
+            for line in lines.try_iter().take(WAITING_LINES) {
+                on_line(&line);
+            }
+        }
         // INVARIANT: the cancel is looked at before the time limit and before the exit: a job
         // that is cancelled and also over time, or has just ended, counts as cancelled.
         if cancel.is_cancelled() {
@@ -162,6 +191,13 @@ fn run_until(
             }
         }
     };
+    if let (Some(lines), Some(on_line)) = (&lines, on_line.as_mut()) {
+        // What the job printed last, up to the closing of its pipe. Like the error output
+        // below, a pipe kept open by a process the job left behind is not waited for long.
+        while let Ok(line) = lines.recv_timeout(OUTPUT_GRACE) {
+            on_line(&line);
+        }
+    }
     if status.success() {
         return Ok(JobEnd::Finished);
     }
@@ -204,6 +240,49 @@ fn read_in_background<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiv
         }
         // Nobody listens any more after a cancel; that is fine.
         let _ = sender.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
+    receiver
+}
+
+/// How many printed lines may wait to be handed over. A job that prints faster than its lines
+/// are taken waits on its pipe, which bounds the memory.
+const WAITING_LINES: usize = 1024;
+
+/// The most of one printed line that is handed over, in bytes. A longer line is cut there and
+/// the rest of it dropped, so that output without line endings cannot fill the memory;
+/// FFmpeg's `-progress` lines are far shorter.
+const MAX_LINE_BYTES: u64 = 64 * 1024;
+
+/// Reads `pipe` line by line on a thread of its own. The thread ends with the pipe, or when
+/// nobody takes the lines any more.
+fn lines_in_background<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<String> {
+    let (sender, receiver) = mpsc::sync_channel(WAITING_LINES);
+    thread::spawn(move || {
+        let Some(pipe) = pipe else { return };
+        let mut reader = BufReader::new(pipe);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            // By reference: `take` consumes what it is given, and the reader's buffer already
+            // holds the start of the lines that follow.
+            match (&mut reader)
+                .take(MAX_LINE_BYTES)
+                .read_until(b'\n', &mut bytes)
+            {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            // Cut at the limit: the rest of the line is read past. At the end of the pipe
+            // there is nothing left to skip.
+            if !bytes.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
+                return;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let line = text.trim_end_matches(['\n', '\r']).to_owned();
+            if sender.send(line).is_err() {
+                return;
+            }
+        }
     });
     receiver
 }
@@ -276,6 +355,34 @@ mod tests {
     //! 19. A token cancelled before the call wins over a limit that is already over, and
     //!     nothing is started: `Ok(JobEnd::Cancelled)`, the file the program would have written
     //!     does not exist.
+    //!
+    //! `run_with_output`
+    //! 20. Every line the program writes to stdout reaches `on_line` in order and without its
+    //!     line ending, empty lines included, at either priority: lines received, result.
+    //! 21. A line reaches `on_line` while the job still runs: time of the first callback against
+    //!     the time the call returned, for a script that prints, sleeps a second and prints again.
+    //! 22. Lines printed just before the exit are not lost, the last one without a line ending
+    //!     too, also a thousand of them: lines received.
+    //! 23. What the program writes to stderr does not reach `on_line`: lines received.
+    //! 24. A hundred thousand lines on stdout do not block the job: result within 10 seconds,
+    //!     number of lines received.
+    //! 25. A failing job is a failed job with the trimmed stderr as reason, not stdout, and its
+    //!     stdout lines still arrive: error variant, `reason`, lines received.
+    //! 26. A token cancelled while the program runs (from `on_line` itself) kills and reaps it
+    //!     within about a second: `Ok(JobEnd::Cancelled)`, time from cancel to return, the
+    //!     process id no longer exists.
+    //! 27. A token cancelled before the call starts nothing and calls `on_line` never:
+    //!     `Ok(JobEnd::Cancelled)`, lines received, the file the program would have written does
+    //!     not exist.
+    //! 28. A line longer than `MAX_LINE_BYTES` (64 KiB) reaches `on_line` cut to that length, and
+    //!     the line after it still arrives whole; so does such a line that ends the output
+    //!     without a line ending: lines received, length and contents of the long one.
+    //! 29. A line of exactly `MAX_LINE_BYTES` and one a byte shorter arrive whole, with no empty
+    //!     line made of the line ending after them: lines received, their lengths.
+    //! 30. A job that prints faster than a slow `on_line` takes lines is still killed and reaped
+    //!     promptly when cancelled (from `on_line`): at most the rest of one batch of
+    //!     `WAITING_LINES` reaches `on_line` after the cancel: `Ok(JobEnd::Cancelled)`, time from
+    //!     cancel to return, lines received after the cancel, the process id no longer exists.
 
     use super::*;
     use crate::error::FfmpegError;
@@ -737,6 +844,298 @@ mod tests {
             // Long enough for a program that was started anyway to have written the file.
             thread::sleep(Duration::from_millis(200));
             assert!(!marker.exists(), "the program was started");
+        }
+
+        // ----- run_with_output -----
+
+        type Outcome = (Result<JobEnd, FfmpegError>, Vec<String>);
+
+        /// Runs `script` with `/bin/sh -c` through `run_with_output` and collects the lines.
+        fn sh_output(script: &str, priority: Priority, cancel: &CancelToken) -> Outcome {
+            let mut lines = Vec::new();
+            let result = run_with_output(
+                Path::new("/bin/sh"),
+                &strings(&["-c", script]),
+                priority,
+                cancel,
+                &mut |line: &str| lines.push(line.to_owned()),
+            );
+            (result, lines)
+        }
+
+        /// [`sh_output`] on a thread of its own, waiting at most `limit` for it, so that a job
+        /// that blocks fails the test instead of hanging it.
+        fn sh_output_within(script: &str, limit: Duration) -> Outcome {
+            let cancel = CancelToken::default();
+            let (sender, receiver) = mpsc::channel();
+            let token = cancel.clone();
+            let script = script.to_owned();
+            thread::spawn(move || {
+                let _ = sender.send(sh_output(&script, Priority::Normal, &token));
+            });
+            receiver.recv_timeout(limit).unwrap_or_else(|_| {
+                cancel.cancel();
+                panic!("the job did not end within {limit:?}")
+            })
+        }
+
+        #[test]
+        fn every_stdout_line_reaches_on_line_in_order_without_its_line_ending() {
+            for priority in PRIORITIES {
+                let (result, lines) = sh_output(
+                    "printf 'frame=1\\nout_time_us=40000\\n\\nprogress=end\\n'",
+                    priority,
+                    &CancelToken::default(),
+                );
+
+                assert!(
+                    matches!(result, Ok(JobEnd::Finished)),
+                    "{priority:?}: {result:?}"
+                );
+                assert_eq!(
+                    lines,
+                    ["frame=1", "out_time_us=40000", "", "progress=end"],
+                    "{priority:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_line_reaches_on_line_while_the_job_still_runs() {
+            let started = Instant::now();
+            let mut arrivals: Vec<(String, Duration)> = Vec::new();
+
+            let result = run_with_output(
+                Path::new("/bin/sh"),
+                &strings(&["-c", "echo first; sleep 1; echo second"]),
+                Priority::Normal,
+                &CancelToken::default(),
+                &mut |line: &str| arrivals.push((line.to_owned(), started.elapsed())),
+            );
+            let returned = started.elapsed();
+
+            assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
+            let lines: Vec<&str> = arrivals.iter().map(|(line, _)| line.as_str()).collect();
+            assert_eq!(lines, ["first", "second"]);
+            let first = arrivals[0].1;
+            assert!(
+                first + Duration::from_millis(500) < returned,
+                "the first line arrived after {first:?}, the call returned after {returned:?}"
+            );
+        }
+
+        #[test]
+        fn lines_printed_just_before_the_exit_are_not_lost() {
+            let (result, lines) = sh_output(
+                "echo one; printf 'two\\nthree'; exit 0",
+                Priority::Normal,
+                &CancelToken::default(),
+            );
+
+            assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
+            assert_eq!(lines, ["one", "two", "three"]);
+
+            let (result, lines) = sh_output(
+                "i=0; while [ $i -lt 1000 ]; do echo \"line $i\"; i=$((i+1)); done; exit 0",
+                Priority::Normal,
+                &CancelToken::default(),
+            );
+
+            assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
+            let expected: Vec<String> = (0..1000).map(|i| format!("line {i}")).collect();
+            assert_eq!(lines, expected);
+        }
+
+        #[test]
+        fn stderr_does_not_reach_on_line() {
+            let (result, lines) = sh_output(
+                "echo out; echo err >&2; echo more",
+                Priority::Normal,
+                &CancelToken::default(),
+            );
+
+            assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
+            assert_eq!(lines, ["out", "more"]);
+        }
+
+        #[test]
+        fn a_hundred_thousand_lines_on_stdout_do_not_block_the_job() {
+            let (result, lines) = sh_output_within(
+                "yes progress=continue | head -n 100000",
+                Duration::from_secs(10),
+            );
+
+            assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
+            assert_eq!(lines.len(), 100_000);
+        }
+
+        #[test]
+        fn a_failing_job_has_stderr_as_its_reason_and_its_stdout_lines_still_arrive() {
+            let (result, lines) = sh_output(
+                "echo 'out_time_us=40000'; echo '  oops  ' >&2; echo 'progress=end'; exit 1",
+                Priority::Normal,
+                &CancelToken::default(),
+            );
+
+            assert_eq!(reason_of(result), "oops");
+            assert_eq!(lines, ["out_time_us=40000", "progress=end"]);
+        }
+
+        #[test]
+        fn a_token_cancelled_from_on_line_kills_and_reaps_the_job_within_a_second() {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("pid");
+            // `exec`: the process that sleeps is the one that was started.
+            let script = format!(
+                "echo $$ > '{}'; echo started; exec /bin/sleep 30",
+                pid_file.display()
+            );
+            let (sender, receiver) = mpsc::channel();
+            thread::spawn(move || {
+                let cancel = CancelToken::default();
+                let mut cancelled_at: Option<Instant> = None;
+                let mut lines = Vec::new();
+                let result = run_with_output(
+                    Path::new("/bin/sh"),
+                    &strings(&["-c", &script]),
+                    Priority::Normal,
+                    &cancel,
+                    &mut |line: &str| {
+                        lines.push(line.to_owned());
+                        cancelled_at.get_or_insert_with(Instant::now);
+                        cancel.cancel();
+                    },
+                );
+                let took = cancelled_at.map(|at| at.elapsed());
+                let _ = sender.send((result, lines, took));
+            });
+            let pid = wait_for_line(&pid_file);
+
+            let (result, lines, took) = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("run_with_output did not return after cancel");
+
+            assert!(matches!(result, Ok(JobEnd::Cancelled)), "{result:?}");
+            assert_eq!(lines, ["started"]);
+            let took = took.expect("on_line was never called");
+            assert!(took < Duration::from_secs(2), "took {took:?}");
+            assert!(!process_exists(&pid), "process {pid} is left over");
+        }
+
+        #[test]
+        fn a_token_cancelled_before_the_call_starts_nothing_and_calls_on_line_never() {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("started");
+            let cancel = CancelToken::default();
+            cancel.cancel();
+
+            let (result, lines) = sh_output(
+                &format!("touch '{}'; echo started", marker.display()),
+                Priority::Normal,
+                &cancel,
+            );
+
+            assert!(matches!(result, Ok(JobEnd::Cancelled)), "{result:?}");
+            assert_eq!(lines, Vec::<String>::new());
+            // Long enough for a program that was started anyway to have written the file.
+            thread::sleep(Duration::from_millis(200));
+            assert!(!marker.exists(), "the program was started");
+        }
+
+        /// The length of `MAX_LINE_BYTES` as the length of a `String`.
+        fn max_line() -> usize {
+            usize::try_from(MAX_LINE_BYTES).unwrap()
+        }
+
+        #[test]
+        fn a_line_longer_than_the_limit_is_cut_there_and_the_next_line_arrives_whole() {
+            let (result, lines) = sh_output_within(
+                "head -c 200000 /dev/zero | tr '\\0' a; echo; echo next",
+                Duration::from_secs(10),
+            );
+
+            assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
+            assert_eq!(lines.len(), 2, "{} lines", lines.len());
+            assert_eq!(lines[0].len(), max_line());
+            assert!(lines[0].bytes().all(|byte| byte == b'a'), "only the start");
+            assert_eq!(lines[1], "next");
+
+            let (result, lines) = sh_output_within(
+                "echo first; head -c 200000 /dev/zero | tr '\\0' b",
+                Duration::from_secs(10),
+            );
+
+            assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
+            let lengths: Vec<usize> = lines.iter().map(String::len).collect();
+            assert_eq!(lengths, [5, max_line()], "without a line ending at the end");
+            assert_eq!(lines[0], "first");
+        }
+
+        #[test]
+        fn lines_of_exactly_the_limit_and_one_byte_less_arrive_whole() {
+            let script = format!(
+                "head -c {at} /dev/zero | tr '\\0' a; echo; \
+                 head -c {below} /dev/zero | tr '\\0' b; echo; echo next",
+                at = MAX_LINE_BYTES,
+                below = MAX_LINE_BYTES - 1,
+            );
+
+            let (result, lines) = sh_output_within(&script, Duration::from_secs(10));
+
+            assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
+            let lengths: Vec<usize> = lines.iter().map(String::len).collect();
+            assert_eq!(lengths, [max_line(), max_line() - 1, 4]);
+            assert!(lines[0].bytes().all(|byte| byte == b'a'));
+            assert!(lines[1].bytes().all(|byte| byte == b'b'));
+            assert_eq!(lines[2], "next");
+        }
+
+        #[test]
+        fn a_job_printing_faster_than_on_line_takes_lines_is_still_cancelled_promptly() {
+            /// Lines taken before the cancel: well past the first batch.
+            const BEFORE_CANCEL: usize = 3 * WAITING_LINES;
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("pid");
+            // `exec`: the process that prints is the one that was started. `yes` never stops.
+            let script = format!(
+                "echo $$ > '{}'; exec yes progress=continue",
+                pid_file.display()
+            );
+            let (sender, receiver) = mpsc::channel();
+            thread::spawn(move || {
+                let cancel = CancelToken::default();
+                let mut taken = 0_usize;
+                let mut cancelled_at: Option<Instant> = None;
+                let result = run_with_output(
+                    Path::new("/bin/sh"),
+                    &strings(&["-c", &script]),
+                    Priority::Normal,
+                    &cancel,
+                    &mut |_line: &str| {
+                        // Slow: `yes` prints many lines in this time.
+                        thread::sleep(Duration::from_micros(100));
+                        taken += 1;
+                        if taken == BEFORE_CANCEL {
+                            cancelled_at = Some(Instant::now());
+                            cancel.cancel();
+                        }
+                    },
+                );
+                let took = cancelled_at.map(|at| at.elapsed());
+                let _ = sender.send((result, taken, took));
+            });
+            let pid = wait_for_line(&pid_file);
+
+            let (result, taken, took) = receiver
+                .recv_timeout(Duration::from_secs(20))
+                .expect("run_with_output did not return after cancel");
+
+            assert!(matches!(result, Ok(JobEnd::Cancelled)), "{result:?}");
+            let took = took.expect("never cancelled");
+            assert!(took < Duration::from_secs(3), "took {took:?}");
+            let after = taken - BEFORE_CANCEL;
+            assert!(after < WAITING_LINES, "{after} lines after the cancel");
+            assert!(!process_exists(&pid), "process {pid} is left over");
         }
     }
 }
