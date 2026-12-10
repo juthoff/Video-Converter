@@ -1,13 +1,14 @@
 //! Makes the small copy of a cover picture that the rows of the Library show. A cover is often
 //! a picture of several megabytes, shown 64 pixels wide.
 
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::cache;
 use crate::error::FfmpegError;
 use crate::job::CancelToken;
-use crate::thumbnail::{create_folder, file_argument, is_real, make_picture, Frame};
+use crate::thumbnail::{file_argument, make_picture, prepare, Frame};
 
 /// The copy fits into a square of this many pixels: twice what a row shows, for screens with
 /// twice the pixels.
@@ -43,7 +44,7 @@ fn small_cover_args(cover: &Path, format: &str) -> Result<Vec<String>, FfmpegErr
         "1",
         // A small file can stand for a picture that fills the memory.
         "-max_pixels",
-        "100000000",
+        "40000000",
         // INVARIANT: FFmpeg is told what the file is and does not guess. Any file may be named
         // `cover.jpg`, and a playlist by that name would have FFmpeg open what it lists.
         "-protocol_whitelist",
@@ -80,21 +81,24 @@ pub fn small_cover(
     cancel: &CancelToken,
 ) -> Result<Option<PathBuf>, FfmpegError> {
     let copy = dir.join(SMALL_COVER_NAME);
-    if is_real(dir, fs::Metadata::is_dir) && is_real(&copy, fs::Metadata::is_file) {
+    if cache::is_folder(dir) && cache::is_file(&copy) {
         return Ok(Some(copy));
     }
-    let failed = |source: io::Error| FfmpegError::Io {
-        context: format!("Could not make a small copy of {}", cover.display()),
-        source,
-    };
+    // It was a file when it was found. Opening a pipe that took its place would never end.
+    if cover.exists() && !cover.is_file() {
+        return Ok(None);
+    }
     let mut start = Vec::new();
     File::open(cover)
         .and_then(|file| file.take(12).read_to_end(&mut start))
-        .map_err(failed)?;
+        .map_err(|source| FfmpegError::Io {
+            context: format!("Could not read {}", cover.display()),
+            source,
+        })?;
     let Some(format) = picture_format(&start) else {
         return Ok(None);
     };
-    create_folder(dir).map_err(failed)?;
+    prepare(dir)?;
     let args = small_cover_args(cover, format)?;
     let made = make_picture(ffmpeg, &args, dir, SMALL_COVER_NAME, cancel)?;
     Ok(matches!(made, Frame::Written).then_some(copy))
@@ -110,8 +114,11 @@ mod tests {
     //!    `Ok(None)` (FFmpeg does not exist), the folder does not exist.
     //! 4. A copy that is there is returned without starting FFmpeg: returned path.
     //! 5. A cover that is gone is an I/O error: error variant.
+    //! 6. A pipe in the place of the cover is no picture, and is not waited for (Unix only):
+    //!    `Ok(None)` within 10 seconds.
 
     use super::*;
+    use std::fs;
 
     #[test]
     fn pictures_are_known_by_how_they_start() {
@@ -143,7 +150,7 @@ mod tests {
             "-nostdin",
             "-v", "error",
             "-threads", "1",
-            "-max_pixels", "100000000",
+            "-max_pixels", "40000000",
             "-protocol_whitelist", "file",
             "-f", "png_pipe",
             "-i", &input,
@@ -210,5 +217,29 @@ mod tests {
         );
 
         assert!(matches!(copy, Err(FfmpegError::Io { .. })), "{copy:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_the_place_of_the_cover_is_no_picture() {
+        let around = tempfile::tempdir().unwrap();
+        let cover = around.path().join("cover.jpg");
+        let made = std::process::Command::new("mkfifo").arg(&cover).status();
+        assert!(made.unwrap().success(), "premise: a pipe");
+        let dir = around.path().join("thumbs").join("0123456789abcdef");
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let no_ffmpeg = cover.with_file_name("no-such-ffmpeg");
+            let _ = sender.send(small_cover(
+                &no_ffmpeg,
+                &cover,
+                &dir,
+                &CancelToken::default(),
+            ));
+        });
+
+        let copy = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(matches!(copy, Ok(Ok(None))), "{copy:?}");
     }
 }

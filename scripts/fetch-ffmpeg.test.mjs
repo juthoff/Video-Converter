@@ -1132,7 +1132,7 @@ describe("the repository's files", () => {
 
     const assetProtocol = config.app.security.assetProtocol;
     assert.equal(assetProtocol?.enable, true, `assetProtocol: ${JSON.stringify(assetProtocol) ?? "absent"}`);
-    assert.deepEqual(assetProtocol.scope, ["$APPCACHE/thumbs/*/*.jpg", "$APPCACHE/proxies/**"]);
+    assert.deepEqual(assetProtocol.scope, ["$APPCACHE/thumbs/*/*.jpg", "$APPCACHE/proxies/*.mp4"]);
   });
 
   it("the CSP still lets images come from the asset protocol", async () => {

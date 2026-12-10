@@ -11,7 +11,10 @@ use vc_core::media::cover_file_names;
 /// shows when the UI loads it.
 pub fn find_cover(source: &Path) -> Option<PathBuf> {
     // A bare name has the empty folder as its parent, which would mean the working directory.
-    let folder = source.parent().filter(|_| source.is_absolute())?;
+    // And a folder the user chose says nothing about the one around it, which they did not.
+    let folder = source
+        .parent()
+        .filter(|_| source.is_absolute() && !source.is_dir())?;
     cover_file_names()
         .into_iter()
         .map(|name| folder.join(name))
@@ -32,6 +35,7 @@ mod tests {
     //!    returned paths.
     //! 7. A source without a folder (a bare name, the root) has no cover and does not panic:
     //!    `None`.
+    //! 8. A folder has no cover, neither the one in it nor the one beside it: `None`.
 
     use super::*;
     use std::fs;
@@ -121,6 +125,16 @@ mod tests {
         assert_eq!(find_cover(&first), Some(cover.clone()));
         assert_eq!(find_cover(&second), Some(cover));
         assert_eq!(find_cover(&below), None);
+    }
+
+    #[test]
+    fn a_folder_has_no_cover() {
+        let dir = folder();
+        let films = dir.path().join("films");
+        touch(&films.join("cover.jpg"));
+        touch(&dir.path().join("cover.jpg"));
+
+        assert_eq!(find_cover(&films), None);
     }
 
     #[test]

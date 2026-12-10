@@ -465,12 +465,14 @@ fn build_proxy(
     on_progress: &mut dyn FnMut(f64),
 ) -> Result<Option<PathBuf>, CommandError> {
     let out = preview::proxy_file(&cache_dir(app)?, source)?;
+    let stamp = thumbnails::stamp_of(source)?;
     let toolchain = toolchain(app)?;
     Ok(vc_ffmpeg::proxy::build(
         &toolchain.ffmpeg.path,
         source,
         media,
         &out,
+        &stamp,
         cancel,
         on_progress,
     )?)

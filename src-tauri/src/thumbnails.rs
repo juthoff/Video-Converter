@@ -55,6 +55,12 @@ pub(crate) fn source_key(source: &Path) -> Result<String, CommandError> {
     identify(source, cache_key)
 }
 
+/// What is noted with everything cached for `source`, since two files may go by the same key:
+/// its `vc_core::preview::source_stamp`.
+pub(crate) fn stamp_of(source: &Path) -> Result<String, CommandError> {
+    identify(source, source_stamp)
+}
+
 /// What `name` makes of the path, size and modification time (in milliseconds) of `source`.
 fn identify(
     source: &Path,
@@ -82,7 +88,7 @@ pub fn make(
     cancel: &CancelToken,
 ) -> Result<Option<Thumbnails>, CommandError> {
     let dir = thumbs_dir(cache_dir, source)?;
-    let stamp = identify(source, source_stamp)?;
+    let stamp = stamp_of(source)?;
     if let Some(found) = cached(&dir, &stamp) {
         return Ok(Some(found));
     }

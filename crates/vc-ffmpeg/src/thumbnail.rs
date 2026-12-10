@@ -4,13 +4,13 @@
 //! Every picture is one short FFmpeg run that seeks to a keyframe and decodes that single
 //! frame, so a strip costs the same for a two-hour film as for a clip.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use vc_core::preview::{poster_time, strip_times, POSTER_HEIGHT, STRIP_FRAMES, STRIP_HEIGHT};
 
+use crate::cache;
 use crate::error::FfmpegError;
 use crate::job::{self, CancelToken, JobEnd, Priority};
 
@@ -28,7 +28,7 @@ const POSTER_NAME: &str = "poster.jpg";
 /// The file that marks a cache folder as finished. Its first line says which file the pictures
 /// are of, the others list the strip's file names; a folder without it holds the leftovers of a
 /// run that was interrupted.
-const COMPLETE_NAME: &str = "complete";
+pub(crate) const COMPLETE_NAME: &str = "complete";
 
 /// The file name of strip frame `index`.
 // INVARIANT: two digits, which is all `is_strip_name` accepts: `cached` drops any other name
@@ -123,55 +123,21 @@ pub(crate) enum Frame {
 // The 30 seconds are also stated in `docs/architecture.md` ("Thumbnails"); change both.
 const FRAME_TIME_LIMIT: Duration = Duration::from_secs(30);
 
-/// Whether `path` is there and is `kind` itself, not a link to one.
-pub(crate) fn is_real(path: &Path, kind: fn(&fs::Metadata) -> bool) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|found| kind(&found))
-}
-
-/// Creates the folder `dir` and the one it lies in, unless they are there.
-///
-/// Both are the app's own, so a link in the place of one was planted by somebody else, to make
-/// the app write where the link leads: an error.
-pub(crate) fn create_folder(dir: &Path) -> io::Result<()> {
-    let around = dir.parent().unwrap_or(dir);
-    if let Some(cache) = around.parent() {
-        fs::create_dir_all(cache)?;
-    }
-    for folder in [around, dir] {
-        match fs::create_dir(folder) {
-            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-            _ if is_real(folder, fs::Metadata::is_dir) => {}
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    format!("{} is not a folder", folder.display()),
-                ))
-            }
+/// Gets `dir`, a folder in the folder of all thumbnails, ready for new pictures: creates both
+/// unless they are there, and takes away the mark that the ones in it are finished.
+pub(crate) fn prepare(dir: &Path) -> Result<(), FfmpegError> {
+    let prepared = || {
+        let thumbs = dir.parent().unwrap_or(dir);
+        if let Some(cache) = thumbs.parent() {
+            fs::create_dir_all(cache)?;
         }
-    }
-    Ok(())
-}
-
-/// Puts a file with `contents` in `dir`, through `name.part` so that a file with the final name
-/// is always whole. A link that has either name is replaced, not followed.
-fn store(dir: &Path, name: &str, contents: &[u8]) -> Result<(), FfmpegError> {
-    let target = dir.join(name);
-    let part = dir.join(format!("{name}.part"));
-    // What an interrupted run left there, or a link.
-    let _ = fs::remove_file(&part);
-    // `create_new` never opens what is there already, neither a file nor through a link.
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part)
-        .and_then(|mut file| file.write_all(contents))
-        .and_then(|()| fs::rename(&part, &target));
-    written.map_err(|source| {
-        let _ = fs::remove_file(&part);
-        FfmpegError::Io {
-            context: format!("Could not store {}", target.display()),
-            source,
-        }
+        cache::create_folder(thumbs)?;
+        cache::create_folder(dir)?;
+        cache::remove(&dir.join(COMPLETE_NAME))
+    };
+    prepared().map_err(|source| FfmpegError::Io {
+        context: format!("Could not create the preview folder {}", dir.display()),
+        source,
     })
 }
 
@@ -208,7 +174,7 @@ pub(crate) fn make_picture(
     );
     match end? {
         JobEnd::Finished if picture.is_empty() => Ok(Frame::Missing),
-        JobEnd::Finished => store(dir, name, &picture).map(|()| Frame::Written),
+        JobEnd::Finished => cache::store(&dir.join(name), &picture).map(|()| Frame::Written),
         JobEnd::Cancelled => Ok(Frame::Cancelled),
         JobEnd::TimedOut => Ok(Frame::TimedOut),
     }
@@ -228,10 +194,7 @@ pub fn generate(
     stamp: &str,
     cancel: &CancelToken,
 ) -> Result<Option<Thumbnails>, FfmpegError> {
-    create_folder(dir).map_err(|source| FfmpegError::Io {
-        context: format!("Could not create the preview folder {}", dir.display()),
-        source,
-    })?;
+    prepare(dir)?;
 
     let poster_at = poster_time(duration);
     let mut poster = write_frame(
@@ -293,7 +256,7 @@ pub fn generate(
         .into_iter()
         .chain(names.iter().map(String::as_str))
         .collect();
-    store(dir, COMPLETE_NAME, complete.join("\n").as_bytes())?;
+    cache::store(&dir.join(COMPLETE_NAME), complete.join("\n").as_bytes())?;
     Ok(Some(Thumbnails {
         poster: dir.join(POSTER_NAME),
         strip: names.iter().map(|name| dir.join(name)).collect(),
@@ -303,13 +266,11 @@ pub fn generate(
 /// The pictures in `dir`, if an earlier [`generate`] finished there for the file that `stamp`
 /// says, and they are all still in place, the files themselves and not links to some.
 pub fn cached(dir: &Path, stamp: &str) -> Option<Thumbnails> {
-    let is_file = |path: &Path| is_real(path, fs::Metadata::is_file);
-    let complete = dir.join(COMPLETE_NAME);
     let poster = dir.join(POSTER_NAME);
-    if !is_real(dir, fs::Metadata::is_dir) || !is_file(&complete) || !is_file(&poster) {
+    if !cache::is_folder(dir) || !cache::is_file(&poster) {
         return None;
     }
-    let complete = fs::read_to_string(complete).ok()?;
+    let complete = cache::read_text(&dir.join(COMPLETE_NAME))?;
     let mut lines = complete.lines();
     if lines.next() != Some(stamp) {
         return None;
@@ -318,11 +279,12 @@ pub fn cached(dir: &Path, stamp: &str) -> Option<Thumbnails> {
         // INVARIANT: only names of strip frames are joined to the folder. The file could have
         // been changed by anyone, and a name like `../x` must not lead out of the folder.
         .filter(|name| is_strip_name(name))
+        .take(STRIP_FRAMES)
         .map(|name| dir.join(name))
         .collect();
     strip
         .iter()
-        .all(|frame| is_file(frame))
+        .all(|frame| cache::is_file(frame))
         .then_some(Thumbnails { poster, strip })
 }
 

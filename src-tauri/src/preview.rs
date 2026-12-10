@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use vc_core::media::MediaInfo;
 use vc_core::preview::{playback, Playback, ProxyReason};
+use vc_ffmpeg::proxy::is_cached;
 
 use crate::error::CommandError;
-use crate::thumbnails::source_key;
+use crate::thumbnails::{source_key, stamp_of};
 
 /// The event that says how far a proxy is. Its payload is [`ProxyProgress`].
 pub const PROGRESS_EVENT: &str = "proxy://progress";
@@ -84,8 +85,7 @@ pub fn proxy_file(cache_dir: &Path, source: &Path) -> Result<PathBuf, CommandErr
 /// What the player is given for `source`, whose contents are `media`.
 ///
 /// A proxy from an earlier session is found here, which is what makes the second opening of a
-/// file quick. A proxy file is only ever put in place whole (see `vc_ffmpeg::proxy::build`),
-/// so one that is there can be played.
+/// file quick.
 pub fn source_for(
     cache_dir: &Path,
     source: &Path,
@@ -104,9 +104,7 @@ pub fn source_for(
     let proxy = proxy_file(cache_dir, source)?;
     Ok(PreviewSource {
         kind: PreviewKind::Proxy,
-        path: proxy
-            .is_file()
-            .then(|| proxy.to_string_lossy().into_owned()),
+        path: is_cached(&proxy, &stamp_of(source)?).then(|| proxy.to_string_lossy().into_owned()),
         reason: Some(reason),
     })
 }
@@ -140,6 +138,8 @@ mod tests {
     //!     there as `null`: `kind`, `path`, `reason`, the keys of the object.
     //! 11. A proxy made before the source changed is not used for it: `path`.
     //! 12. A file that needs a proxy and is missing is an I/O error: `kind`.
+    //! 13. A proxy that was made from another file is not used, should that file have the same
+    //!     key: `path`.
 
     use super::*;
     use crate::error::CommandError;
@@ -180,6 +180,13 @@ mod tests {
 
     fn file_of(setup: &Setup) -> PathBuf {
         proxy_file(&setup.cache, &setup.source).unwrap_or_else(|error| panic!("{error:?}"))
+    }
+
+    /// Puts a proxy at `proxy` as a build does for the file that `stamp` says.
+    fn put(proxy: &Path, stamp: &str) {
+        fs::create_dir_all(proxy.parent().unwrap()).unwrap();
+        fs::write(proxy, b"a proxy").unwrap();
+        fs::write(proxy.with_extension("mp4.source"), stamp).unwrap();
     }
 
     fn text(path: &Path) -> String {
@@ -386,8 +393,7 @@ mod tests {
     fn a_file_whose_proxy_is_in_the_cache_is_played_from_the_proxy() {
         let setup = setup(b"a film");
         let proxy = file_of(&setup);
-        fs::create_dir_all(proxy.parent().unwrap()).unwrap();
-        fs::write(&proxy, b"a proxy").unwrap();
+        put(&proxy, &stamp_of(&setup.source).unwrap());
 
         assert_eq!(
             source_json(&setup, &needs_proxy()),
@@ -421,10 +427,20 @@ mod tests {
     fn a_proxy_made_before_the_source_changed_is_not_used() {
         let setup = setup(b"a film");
         let proxy = file_of(&setup);
-        fs::create_dir_all(proxy.parent().unwrap()).unwrap();
-        fs::write(&proxy, b"a proxy of the old film").unwrap();
+        put(&proxy, &stamp_of(&setup.source).unwrap());
 
         fs::write(&setup.source, b"a film, edited since").unwrap();
+
+        assert_eq!(source_json(&setup, &needs_proxy())["path"], json!(null));
+    }
+
+    #[test]
+    fn a_proxy_of_another_file_under_the_same_key_is_not_used() {
+        let setup = setup(b"a film");
+        let other = setup.source.with_file_name("other.mkv");
+        fs::write(&other, b"another film").unwrap();
+
+        put(&file_of(&setup), &stamp_of(&other).unwrap());
 
         assert_eq!(source_json(&setup, &needs_proxy())["path"], json!(null));
     }

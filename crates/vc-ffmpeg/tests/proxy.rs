@@ -43,6 +43,9 @@ use vc_testkit::Clip;
 const FFMPEG: &str = "ffmpeg";
 const FFPROBE: &str = "ffprobe";
 
+/// What says which file a proxy is made from.
+const STAMP: &str = "12 34 \"/videos/film.mkv\"";
+
 fn probed(path: &Path) -> MediaInfo {
     let runner = SystemRunner {
         timeout: PROBE_TIMEOUT,
@@ -60,6 +63,7 @@ fn make(source: &Path, out: &Path) -> (Result<Option<PathBuf>, FfmpegError>, Vec
         source,
         &media,
         out,
+        STAMP,
         &CancelToken::default(),
         &mut |fraction| fractions.push(fraction),
     );
@@ -290,11 +294,14 @@ fn a_token_cancelled_once_ffmpeg_writes_gives_no_proxy_and_leaves_no_file() {
     let (sender, receiver) = mpsc::channel();
     let (from, to, token) = (source.clone(), out.clone(), cancel.clone());
     thread::spawn(move || {
-        let result = build(Path::new(FFMPEG), &from, &media, &to, &token, &mut |_| {});
+        let ffmpeg = Path::new(FFMPEG);
+        let result = build(ffmpeg, &from, &media, &to, STAMP, &token, &mut |_| {});
         let _ = sender.send(result);
     });
+    let part = folder.join("0123456789abcdef.mp4.part");
     let deadline = Instant::now() + Duration::from_secs(30);
-    while entries(&folder).is_empty() {
+    // The file itself is there before FFmpeg starts.
+    while !fs::metadata(&part).is_ok_and(|file| file.len() > 0) {
         assert!(Instant::now() < deadline, "ffmpeg never started writing");
         thread::sleep(Duration::from_millis(5));
     }

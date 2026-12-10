@@ -3,8 +3,8 @@
 //!
 //! Scenarios and the attributes they check:
 //! 1. The pictures of the thumbnail cache and the proxies are let in: `is_allowed` of the path.
-//! 2. What else lies there is not (`complete`, `.part` files, pictures further down or up), and
-//!    neither is the rest of the cache: `is_allowed` of the path.
+//! 2. What else lies there is not (`complete`, `.part` and `.source` files, pictures and proxies
+//!    further down or up), and neither is the rest of the cache: `is_allowed` of the path.
 
 use std::path::PathBuf;
 
@@ -45,6 +45,9 @@ fn nothing_else_is_let_in() {
         "thumbs/0123456789abcdef/poster.jpg.part",
         "thumbs/0123456789abcdef/below/poster.jpg",
         "thumbs/poster.jpg",
+        "proxies/0123456789abcdef.mp4.part",
+        "proxies/0123456789abcdef.mp4.source",
+        "proxies/below/0123456789abcdef.mp4",
         "settings.json",
     ] {
         let path = cached(&app, path);

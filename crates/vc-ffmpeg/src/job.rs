@@ -262,7 +262,12 @@ fn run_until(
     }
     if status.success() {
         if let (Some(printed), Stdout::Kept(kept)) = (&printed, stdout) {
-            *kept = printed.recv_timeout(OUTPUT_GRACE).unwrap_or_default();
+            let Ok(whole) = printed.recv_timeout(OUTPUT_GRACE) else {
+                return Err(FfmpegError::JobFailed {
+                    reason: "What it printed could not be read to the end.".to_owned(),
+                });
+            };
+            *kept = whole;
             if kept.len() > MAX_PRINTED_BYTES {
                 return Err(FfmpegError::JobFailed {
                     reason: "It printed more than is kept.".to_owned(),
@@ -482,6 +487,9 @@ mod tests {
     //! 37. A program that prints exactly `MAX_PRINTED_BYTES` has finished, one that prints a byte
     //!     more has failed, and neither is blocked: result within 10 seconds, length of
     //!     `printed`.
+    //! 38. A program that ends well while a process it left behind keeps its output open has
+    //!     failed, since nobody knows whether that was all: error variant, `printed` stays as it
+    //!     was, time from start to return under 3 seconds.
     //!
     //! `run_with_output`
     //! 20. Every line the program writes to stdout reaches `on_line` in order and without its
@@ -914,6 +922,25 @@ mod tests {
 
             assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
             assert_eq!(printed, b"\xFF\xD8\x00\r\n\x00end");
+        }
+
+        #[test]
+        fn output_that_does_not_end_with_the_program_is_a_failure() {
+            let started = Instant::now();
+
+            let (result, printed) = sh_printed(
+                "echo half; /bin/sleep 5 & exit 0",
+                &CancelToken::default(),
+                Duration::from_secs(10),
+            );
+
+            assert!(
+                matches!(result, Err(FfmpegError::JobFailed { .. })),
+                "{result:?}"
+            );
+            assert_eq!(printed, b"before");
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(3), "took {took:?}");
         }
 
         #[test]

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use vc_core::media::MediaInfo;
 use vc_core::preview::proxy_height;
 
+use crate::cache;
 use crate::error::FfmpegError;
 use crate::job::{self, CancelToken, JobEnd, Priority};
 use crate::progress;
@@ -70,23 +71,31 @@ pub fn proxy_args(
     Ok(args)
 }
 
-/// `out` with `.part` added: where the proxy is written until it is whole.
-fn part_file(out: &Path) -> PathBuf {
-    let mut name = out.as_os_str().to_owned();
-    name.push(".part");
-    PathBuf::from(name)
+/// The file that says which source the proxy `out` was made from. It is put there last, so it
+/// also says that the proxy is whole.
+fn mark_file(out: &Path) -> PathBuf {
+    cache::with_ending(out, ".source")
+}
+
+/// Whether `out` is a proxy that an earlier [`build`] made from the file that `stamp` says.
+pub fn is_cached(out: &Path, stamp: &str) -> bool {
+    out.parent().is_some_and(cache::is_folder)
+        && cache::is_file(out)
+        && cache::read_text(&mark_file(out)).is_some_and(|marked| marked == stamp)
 }
 
 /// Makes the proxy of `source` at `out` and returns `out`, or `None` when `cancel` was set.
 ///
-/// `on_progress` hears how far the work is, from 0 to 1, as long as the length of the file is
-/// known. The proxy is written beside `out` and renamed when it is whole, so a file at `out`
-/// is always a finished proxy; whatever happens, no part file is left behind.
+/// `stamp` is one line that says which file `source` is ([`vc_core::preview::source_stamp`]),
+/// for [`is_cached`]. `on_progress` hears how far the work is, from 0 to 1, as long as the length
+/// of the file is known. The proxy is written beside `out` and renamed when it is whole;
+/// whatever happens, no part file is left behind.
 pub fn build(
     ffmpeg: &Path,
     source: &Path,
     media: &MediaInfo,
     out: &Path,
+    stamp: &str,
     cancel: &CancelToken,
     on_progress: &mut dyn FnMut(f64),
 ) -> Result<Option<PathBuf>, FfmpegError> {
@@ -94,14 +103,20 @@ pub fn build(
         return Ok(None);
     }
     let io_error = |context: String| move |source: io::Error| FfmpegError::Io { context, source };
-    if let Some(folder) = out.parent() {
-        fs::create_dir_all(folder)
-            .map_err(io_error(format!("Could not create {}", folder.display())))?;
-    }
     // INVARIANT: one build per `out` at a time, since two would write the same part file. The
     // shell's proxy worker runs one piece after the other, which is what keeps this true.
-    let part = part_file(out);
+    let part = cache::with_ending(out, ".part");
     let args = proxy_args(source, media, &part)?;
+    if let Some(folder) = out.parent() {
+        folder
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| cache::create_folder(folder))
+            .map_err(io_error(format!("Could not create {}", folder.display())))?;
+    }
+    // FFmpeg has to open the file by itself: an MP4 is not written from start to end. It gets
+    // one that is already there, so that it does not follow a link planted in its place.
+    cache::new_file(&part).map_err(io_error(format!("Could not create {}", part.display())))?;
     let mut last = None;
     let mut on_line = |line: &str| {
         let Some(fraction) =
@@ -118,9 +133,12 @@ pub fn build(
     let end = job::run_with_output(ffmpeg, &args, Priority::Low, cancel, &mut on_line);
     let written = fs::metadata(&part).is_ok_and(|file| file.len() > 0);
     let result = match end {
-        Ok(JobEnd::Finished) if written => fs::rename(&part, out)
-            .map(|()| Some(out.to_owned()))
-            .map_err(io_error(format!("Could not write {}", out.display()))),
+        // The old mark goes first: it says nothing about the new proxy.
+        Ok(JobEnd::Finished) if written => cache::remove(&mark_file(out))
+            .and_then(|()| fs::rename(&part, out))
+            .map_err(io_error(format!("Could not write {}", out.display())))
+            .and_then(|()| cache::store(&mark_file(out), stamp.as_bytes()))
+            .map(|()| Some(out.to_owned())),
         Ok(JobEnd::Finished) => Err(FfmpegError::JobFailed {
             reason: "FFmpeg ended without writing the preview.".to_owned(),
         }),
@@ -177,6 +195,16 @@ mod tests {
     //!     under `out_time_us` and `out_time_ms`, the same time in the next block, and two times
     //!     past the end that both clamp to 1; other lines between them change nothing: fractions
     //!     received.
+    //! 18. A link in the place of the proxy, of its part file or of its mark is replaced, and
+    //!     what it leads to is left alone: contents of that file, kinds of the entries.
+    //! 19. A folder for proxies that is a link is refused before FFmpeg starts: error variant,
+    //!     runs, what is in the linked folder.
+    //!
+    //! `is_cached` (fake ffmpeg)
+    //! 20. A proxy is there for the file it was made from, and for no other one, not before it
+    //!     was made, and not once its mark is gone: returned value.
+    //! 21. A proxy whose mark, file or folder is a link is not there: returned value.
+    //! 22. A build that fails over an older proxy leaves that one there: returned value.
 
     use super::*;
     use crate::error::FfmpegError;
@@ -520,7 +548,7 @@ mod tests {
     #[cfg(unix)]
     mod build_with_a_fake_ffmpeg {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{symlink, PermissionsExt};
         use std::sync::mpsc;
         use std::thread;
         use std::time::{Duration, Instant};
@@ -528,6 +556,12 @@ mod tests {
 
         /// What the fake writes as the proxy when it writes one.
         const FAKE_MP4: &[u8] = b"fake mp4";
+
+        /// What says which file the proxies are made from.
+        const STAMP: &str = "12 34 \"/videos/film.mkv\"";
+
+        /// What a finished build leaves in its folder.
+        const FINISHED: [&str; 2] = ["0123456789abcdef.mp4", "0123456789abcdef.mp4.source"];
 
         /// What the fake does.
         #[derive(Debug, Clone, Copy)]
@@ -663,6 +697,7 @@ echo '--end--' >> "$log"
                 &fake.source,
                 media,
                 &fake.out,
+                STAMP,
                 &CancelToken::default(),
                 &mut |fraction| fractions.push(fraction),
             );
@@ -689,7 +724,7 @@ echo '--end--' >> "$log"
             let expected = proxy_args(&fake.source, &media, &fake.part()).unwrap();
             assert_eq!(runs(&fake), vec![expected]);
             assert_eq!(fs::read(&fake.out).unwrap(), FAKE_MP4);
-            assert_eq!(fake.files(), ["0123456789abcdef.mp4"]);
+            assert_eq!(fake.files(), FINISHED);
         }
 
         #[test]
@@ -756,11 +791,13 @@ echo '--end--' >> "$log"
                 cancel.clone(),
             );
             thread::spawn(move || {
-                let result = build(&program, &source, &film_1080p(), &out, &token, &mut |_| {});
+                let media = film_1080p();
+                let result = build(&program, &source, &media, &out, STAMP, &token, &mut |_| {});
                 let _ = sender.send(result);
             });
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !fake.part().exists() {
+            // The file itself is there before FFmpeg starts.
+            while !fs::metadata(fake.part()).is_ok_and(|file| file.len() > 0) {
                 assert!(Instant::now() < deadline, "ffmpeg never started writing");
                 thread::sleep(Duration::from_millis(10));
             }
@@ -788,6 +825,7 @@ echo '--end--' >> "$log"
                 &fake.source,
                 &film_1080p(),
                 &fake.out,
+                STAMP,
                 &cancel,
                 &mut |_| {},
             );
@@ -800,10 +838,11 @@ echo '--end--' >> "$log"
         #[test]
         fn an_existing_out_is_kept_when_the_build_fails_and_replaced_when_it_succeeds() {
             for (act, expected) in [
-                (Act::Fail, &b"an older proxy"[..]),
-                (Act::NoFile, &b"an older proxy"[..]),
-                (Act::Write, FAKE_MP4),
+                (Act::Fail, (&b"an older proxy"[..], &FINISHED[..1])),
+                (Act::NoFile, (&b"an older proxy"[..], &FINISHED[..1])),
+                (Act::Write, (FAKE_MP4, &FINISHED[..])),
             ] {
+                let (expected, files) = expected;
                 let fake = fake(act);
                 fs::create_dir_all(fake.out.parent().unwrap()).unwrap();
                 fs::write(&fake.out, b"an older proxy").unwrap();
@@ -811,8 +850,99 @@ echo '--end--' >> "$log"
                 let _ = built(&fake, &film_1080p());
 
                 assert_eq!(fs::read(&fake.out).unwrap(), expected, "{act:?}");
-                assert_eq!(fake.files(), ["0123456789abcdef.mp4"], "{act:?}");
+                assert_eq!(fake.files(), files, "{act:?}");
             }
+        }
+
+        // ----- links and marks -----
+
+        /// `path` with `ending` added to its name.
+        fn with(path: &Path, ending: &str) -> PathBuf {
+            PathBuf::from(format!("{}{ending}", path.display()))
+        }
+
+        #[test]
+        fn a_planted_link_is_replaced_and_not_written_through() {
+            for ending in ["", ".part", ".source", ".source.part"] {
+                let fake = fake(Act::Write);
+                let precious = fake.source.with_file_name("precious.txt");
+                fs::write(&precious, "precious").unwrap();
+                fs::create_dir_all(fake.out.parent().unwrap()).unwrap();
+                symlink(&precious, with(&fake.out, ending)).unwrap();
+
+                let (result, _) = built(&fake, &film_1080p());
+
+                assert!(matches!(result, Ok(Some(_))), "{ending:?}: {result:?}");
+                assert_eq!(fs::read_to_string(&precious).unwrap(), "precious");
+                assert_eq!(fake.files(), FINISHED, "{ending:?}");
+                for name in FINISHED {
+                    let entry = fake.out.with_file_name(name);
+                    let kind = fs::symlink_metadata(&entry).unwrap().file_type();
+                    assert!(kind.is_file(), "{ending:?}: {name}");
+                }
+                assert!(is_cached(&fake.out, STAMP), "{ending:?}");
+            }
+        }
+
+        #[test]
+        fn nothing_is_made_where_the_folder_is_a_link() {
+            let fake = fake(Act::Write);
+            let elsewhere = fake.source.with_file_name("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            let folder = fake.out.parent().unwrap();
+            fs::create_dir_all(folder.parent().unwrap()).unwrap();
+            symlink(&elsewhere, folder).unwrap();
+
+            let (result, _) = built(&fake, &film_1080p());
+
+            assert!(matches!(result, Err(FfmpegError::Io { .. })), "{result:?}");
+            assert_eq!(runs(&fake), Vec::<Vec<String>>::new(), "ffmpeg ran");
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn a_proxy_is_there_for_the_file_it_was_made_from_only() {
+            let fake = fake(Act::Write);
+            assert!(!is_cached(&fake.out, STAMP), "before it was made");
+
+            let (result, _) = built(&fake, &film_1080p());
+
+            assert!(matches!(result, Ok(Some(_))), "{result:?}");
+            assert!(is_cached(&fake.out, STAMP));
+            assert!(!is_cached(&fake.out, "12 34 \"/videos/other.mkv\""));
+            fs::remove_file(with(&fake.out, ".source")).unwrap();
+            assert!(!is_cached(&fake.out, STAMP), "without its mark");
+        }
+
+        #[test]
+        fn a_proxy_that_is_reached_through_a_link_is_not_there() {
+            for linked in ["folder", "", ".source"] {
+                let fake = fake(Act::Write);
+                let (result, _) = built(&fake, &film_1080p());
+                assert!(matches!(result, Ok(Some(_))), "premise: {result:?}");
+                let at = match linked {
+                    "folder" => fake.out.parent().unwrap().to_owned(),
+                    ending => with(&fake.out, ending),
+                };
+                let moved = fake.source.with_file_name("moved");
+                fs::rename(&at, &moved).unwrap();
+                symlink(&moved, &at).unwrap();
+
+                assert!(!is_cached(&fake.out, STAMP), "{linked:?}");
+            }
+        }
+
+        #[test]
+        fn a_build_that_fails_leaves_an_older_proxy_there() {
+            let fake = fake(Act::Fail);
+            fs::create_dir_all(fake.out.parent().unwrap()).unwrap();
+            fs::write(&fake.out, b"an older proxy").unwrap();
+            fs::write(with(&fake.out, ".source"), STAMP).unwrap();
+
+            let (result, _) = built(&fake, &film_1080p());
+
+            assert!(result.is_err(), "premise: {result:?}");
+            assert!(is_cached(&fake.out, STAMP));
         }
 
         #[test]

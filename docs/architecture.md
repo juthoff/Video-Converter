@@ -216,7 +216,7 @@ without a copy of the numbers.
 send any. The shell therefore keeps what the user dropped or picked (`ChosenPaths` in
 `src-tauri/src/chosen.rs`), fed only by the window's own drop event and the dialogs opened from
 Rust. Every command that uses a file (`expand_paths`, `probe_file`, `request_thumbnails`,
-`open_preview`, `find_cover`) refuses a path that is neither one of those nor inside a chosen
+`open_preview`, `find_cover`, `small_cover`) refuses a path that is neither one of those nor inside a chosen
 folder, and any path with `..` in it. Network paths the user chose are accepted, since films on a
 NAS are a normal source; Windows device paths (`\\.\`) never are. A choice counts until the app
 ends.
@@ -257,8 +257,8 @@ film runs for two minutes or two hours.
 `request_thumbnails` returns at once. The answer is an event, `thumbnails://ready` with the
 paths of the picture files or `thumbnails://failed` with the error, and the UI loads the files
 through Tauri's asset protocol. The protocol serves only what is in its
-scope: `$APPCACHE/thumbs/*/*.jpg`, `$APPCACHE/proxies/**`, the single covers and videos the shell adds,
-and whatever the user drops on the window, which Tauri adds by itself, a folder with all it holds
+scope: `$APPCACHE/thumbs/*/*.jpg`, `$APPCACHE/proxies/*.mp4`, the single covers and videos the
+shell adds, and whatever the user drops on the window, which Tauri adds by itself, a folder with all it holds
 (#119).
 
 One picture gets 30 seconds. A poster that takes longer fails the file with `ffmpeg_failed`; a
@@ -283,7 +283,8 @@ for all files of a folder.
   have megabytes. `small_cover(path)` makes it on the thumbnail worker, in the folder that the
   cover's own key names (`<cache>/thumbs/<key>/cover.jpg`), at most 128 pixels wide and high.
   Until it is made, and where the file named like a cover is no picture, the row shows the
-  frame.
+  frame. Removing a file from the Library does not stop the copy of its cover, which is the
+  work of a moment.
 - Any file may be named like a cover. FFmpeg gets only one that starts like a JPEG, PNG or WebP
   picture, is told which of them it is, and may open files only: a playlist by that name cannot
   make it load something else.
@@ -306,6 +307,12 @@ The Editor plays the file that was opened from the Library. Why it works this wa
   the UI, which says it in a sentence.
 - A proxy is `<app cache>/proxies/<key>.mp4`, with the key the thumbnails use. It is written as
   `<key>.mp4.part` and renamed when whole, so a file with the final name can always be played.
+  `<key>.mp4.source`, written last, names the file it was made from: one with the same key does
+  not get that proxy, and a proxy without it is made again.
+- Links planted in the cache are dealt with as for the thumbnails: a link in the place of the
+  proxy's files is replaced, and a `proxies/` folder that is a link is refused. FFmpeg opens the
+  part file itself, so a program that swaps that file for a link in the moment between is not
+  covered either.
 - The proxy keeps every frame of the source, in order and with the same distances in time,
   counted from zero. The player shows the start time of
   the frame on screen and steps by seeking to the middle of a frame (`ui/src/player/timecode.ts`).
