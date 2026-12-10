@@ -109,11 +109,15 @@ pub fn proxy_args(
     }
     match audio {
         Some(_) => {
-            if let Some(lead) = lead {
-                let shifted = format!("atrim=start={lead},asetpts=PTS-round({lead}/TB)");
-                add(&["-af", &shifted]);
-            }
-            add(&["-c:a", "aac", "-ac", "2", "-b:a", "128k"]);
+            // Where the source has no sound for a while, silence is put in: not every player
+            // would wait, and then the sound would come too early from there on.
+            let filters = match &lead {
+                Some(lead) => {
+                    format!("atrim=start={lead},asetpts=PTS-round({lead}/TB),aresample=async=1")
+                }
+                None => "aresample=async=1".to_owned(),
+            };
+            add(&["-af", &filters, "-c:a", "aac", "-ac", "2", "-b:a", "128k"]);
         }
         None => add(&["-an"]),
     }
@@ -265,8 +269,8 @@ mod tests {
     //! 8. A source or output that is not UTF-8 is refused (Unix only): error variant, `path`.
     //! 25. A video that starts after FFmpeg's zero is moved there, and the sound by as much; which
     //!     zero that is depends on the container: the values after `-vf` and `-af`.
-    //! 26. A video that starts first, or of which that is not known, is not moved: the value
-    //!     after `-vf`, no `-af`.
+    //! 26. A video that starts first, or of which that is not known, is not moved: the values
+    //!     after `-vf` and `-af`.
     //! 27. PQ and HLG video is tone-mapped by an FFmpeg that can, and else gets normal colours
     //!     only: the value after `-vf`.
     //! 28. BT.2020 video that is not HDR gets normal colours; any other video is left as it is,
@@ -485,6 +489,7 @@ mod tests {
             "-pix_fmt", "yuv420p",
             "-g", "12",
             "-fps_mode", "passthrough",
+            "-af", "aresample=async=1",
             "-c:a", "aac",
             "-ac", "2",
             "-b:a", "128k",
@@ -580,6 +585,7 @@ mod tests {
             "-map_metadata", "-1",
             "-map_chapters", "-1",
             "-vn",
+            "-af", "aresample=async=1",
             "-c:a", "aac",
             "-ac", "2",
             "-b:a", "128k",
@@ -642,7 +648,7 @@ mod tests {
             );
             assert_eq!(
                 value_after(&args, "-af"),
-                format!("atrim=start={lead},asetpts=PTS-round({lead}/TB)")
+                format!("atrim=start={lead},asetpts=PTS-round({lead}/TB),aresample=async=1")
             );
         }
     }
@@ -666,7 +672,7 @@ mod tests {
             let args = args_for(&film);
 
             assert_eq!(value_after(&args, "-vf"), "scale=-2:540", "{film:?}");
-            assert!(!args.contains(&"-af".to_owned()), "{args:?}");
+            assert_eq!(value_after(&args, "-af"), "aresample=async=1", "{film:?}");
         }
     }
 

@@ -313,6 +313,8 @@ The Editor plays the file that was opened from the Library. Why it works this wa
   proxy's files is replaced, and a `proxies/` folder that is a link is refused. FFmpeg opens the
   part file itself, so a program that swaps that file for a link in the moment between is not
   covered either.
+- Where the sound of the source has a gap, the proxy has silence, so that no player has to keep
+  the sound after it in sync by itself.
 - A proxy has normal colours (BT.709). HDR video (PQ or HLG) is tone-mapped if FFmpeg has the
   filters `zscale` and `tonemap`, which is looked up with its version; Homebrew's has no `zscale`.
   Without them, HDR gets the right colours but stays flat and dim, and BT.2020 video that is not

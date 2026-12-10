@@ -29,7 +29,23 @@ export function Player({
   const [failed, setFailed] = useState(false);
   const total = duration ?? ownDuration;
 
-  const readTime = () => setTime(video.current?.currentTime ?? 0);
+  // While the pointer holds the slider, the thumb follows the pointer. The video comes after it,
+  // and its times, which are behind, would pull the thumb back.
+  const held = useRef(false);
+  const readTime = () => {
+    if (!held.current) setTime(video.current?.currentTime ?? 0);
+  };
+  const hold = () => {
+    held.current = true;
+    // On the window: the pointer may be off the slider when it is let go.
+    const letGo = () => {
+      held.current = false;
+      window.removeEventListener("pointerup", letGo);
+      window.removeEventListener("pointercancel", letGo);
+    };
+    window.addEventListener("pointerup", letGo);
+    window.addEventListener("pointercancel", letGo);
+  };
   const readDuration = () => {
     const seconds = video.current?.duration;
     // A stream without a known end reports NaN or Infinity.
@@ -110,8 +126,11 @@ export function Player({
           max={total ?? 0}
           step="any"
           value={time}
+          onPointerDown={hold}
           onChange={(event) => {
-            if (video.current !== null) video.current.currentTime = Number(event.target.value);
+            const seconds = Number(event.target.value);
+            setTime(seconds);
+            if (video.current !== null) video.current.currentTime = seconds;
           }}
         />
         {/* `<output>` is a polite live region; the time changes several times a second. */}

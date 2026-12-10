@@ -31,6 +31,9 @@
 //!    directly, and shows a grey that is neither black nor white and a red that is red; also
 //!    through tone mapping, where this FFmpeg can do that (issue #100): color tags, `playback()`,
 //!    mean brightness and colours.
+//! 9. A second without any sound in the middle of it is filled with silence, so that no player
+//!    has to, and the sound after it stays where it was (issue #101): the longest time between
+//!    two audio packets, the time at which a tone sets in.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -509,6 +512,74 @@ fn mean_color(path: &Path) -> [u8; 3] {
     output.stdout[..]
         .try_into()
         .unwrap_or_else(|_| panic!("{path:?}: {}", String::from_utf8_lossy(&output.stderr)))
+}
+
+/// Writes 6 seconds of video to `path`, as a Matroska file, whose sound has nothing at all
+/// between 1 and 2 seconds. It is silent up to 4 seconds, and then a tone.
+fn write_with_a_gap_in_the_sound(path: &Path) {
+    #[rustfmt::skip] // one option and its value per line
+    let args = [
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", "lavfi", "-i", "testsrc2=duration=6:size=320x180:rate=25",
+        "-f", "lavfi", "-i", "aevalsrc='if(gte(t,4),0.5*sin(2*PI*440*t),0)':duration=6",
+        "-af", "aselect='not(between(t,1,2))'",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "ac3",
+        "-f", "matroska",
+    ];
+    let output = Command::new(FFMPEG)
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+    assert!(
+        output.status.success(),
+        "ffmpeg could not write {path:?}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The times of the audio packets of `path`, in seconds.
+fn sound_times(path: &Path) -> Vec<f64> {
+    let output = Command::new(FFPROBE)
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffprobe could not be started: {error}"));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().trim_end_matches(',').parse().ok())
+        .collect()
+}
+
+/// The longest time between two of `times`.
+fn longest_gap(times: &[f64]) -> f64 {
+    times
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn a_gap_in_the_sound_is_filled_and_what_follows_stays_in_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("gap.mkv");
+    write_with_a_gap_in_the_sound(&source);
+    let gap = longest_gap(&sound_times(&source));
+    assert!(gap > 0.9, "premise: a gap, {gap} s");
+    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+
+    made(&source, &out);
+
+    let gap = longest_gap(&sound_times(&out));
+    assert!(gap < 0.05, "{gap} s without sound");
+    let heard = sound_sets_in(&out);
+    assert!((heard - 4.0).abs() < 0.05, "the tone sets in at {heard} s");
 }
 
 #[test]

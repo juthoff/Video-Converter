@@ -51,6 +51,9 @@
  *
  * Position
  * 17. Moving "Position" seeks the video there: `currentTime`.
+ * 17a. Between pressing the pointer on "Position" and letting go of it anywhere (or the system
+ *     taking it away), the thumb and the timecode follow the pointer and not the video; before
+ *     and after that the video: value, output text.
  *
  * Errors
  * 18. A video that cannot be played says so in an alert: role `alert` and its text.
@@ -413,6 +416,45 @@ describe("Player position", () => {
     fireEvent.change(position(), { target: { value: "4.2" } });
 
     expect(video().currentTime).toBeCloseTo(4.2, 9);
+  });
+
+  it.each(["pointerUp", "pointerCancel"] as const)(
+    "keeps the thumb under the pointer while the video plays on, until %s",
+    (letGo) => {
+      renderPlayer();
+      startsPlaying();
+      fireEvent.pointerDown(position());
+      fireEvent.change(position(), { target: { value: "4.2" } });
+
+      arriveAt(1.4, "timeupdate");
+      arriveAt(1.6, "seeked");
+
+      expect(position()).toHaveValue("4.2");
+      expect(timecode()).toHaveTextContent("00:00:04.200");
+
+      fireEvent.change(position(), { target: { value: "5" } });
+
+      expect(position()).toHaveValue("5");
+      expect(timecode()).toHaveTextContent("00:00:05.000");
+
+      // Outside the slider: the pointer may be anywhere by then.
+      fireEvent[letGo](document.body);
+
+      expect(position()).toHaveValue("5");
+
+      arriveAt(5.2, "timeupdate");
+
+      expect(position()).toHaveValue("5.2");
+    },
+  );
+
+  it("follows the video when the pointer was pressed elsewhere", () => {
+    renderPlayer();
+
+    fireEvent.pointerDown(video());
+    arriveAt(1.4, "timeupdate");
+
+    expect(position()).toHaveValue("1.4");
   });
 });
 
