@@ -108,7 +108,7 @@ pub fn run(
     priority: Priority,
     cancel: &CancelToken,
 ) -> Result<JobEnd, FfmpegError> {
-    run_until(program, args, priority, cancel, None, None)
+    run_until(program, args, priority, cancel, None, Stdout::Dropped)
 }
 
 /// [`run`] for a job that says how far it is: every line it prints to its standard output
@@ -121,17 +121,32 @@ pub fn run_with_output(
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<JobEnd, FfmpegError> {
-    run_until(program, args, priority, cancel, None, Some(on_line))
+    run_until(
+        program,
+        args,
+        priority,
+        cancel,
+        None,
+        Stdout::Lines(on_line),
+    )
 }
 
-/// [`run`] for work with a known size: a job still running after `limit` is killed and
-/// collected like a cancelled one, and reported as [`JobEnd::TimedOut`].
+/// The most a job may print to its standard output where that is kept: far more than any small
+/// picture.
+const MAX_PRINTED_BYTES: usize = 8 * 1024 * 1024;
+
+/// [`run`] for work with a known size, whose result is what it prints to its standard output.
+///
+/// A job still running after `limit` is killed and collected like a cancelled one, and reported
+/// as [`JobEnd::TimedOut`]. What a finished one printed replaces what is in `printed`; one that
+/// printed more than [`MAX_PRINTED_BYTES`] has failed.
 pub fn run_within(
     program: &Path,
     args: &[String],
     priority: Priority,
     cancel: &CancelToken,
     limit: Duration,
+    printed: &mut Vec<u8>,
 ) -> Result<JobEnd, FfmpegError> {
     run_until(
         program,
@@ -139,8 +154,17 @@ pub fn run_within(
         priority,
         cancel,
         Some(Instant::now() + limit),
-        None,
+        Stdout::Kept(printed),
     )
+}
+
+/// What becomes of what a job prints to its standard output.
+enum Stdout<'a> {
+    Dropped,
+    /// Handed over line by line while the job runs.
+    Lines(&'a mut dyn FnMut(&str)),
+    /// Put here as it is when the job has finished.
+    Kept(&'a mut Vec<u8>),
 }
 
 fn run_until(
@@ -149,7 +173,7 @@ fn run_until(
     priority: Priority,
     cancel: &CancelToken,
     deadline: Option<Instant>,
-    mut on_line: Option<&mut dyn FnMut(&str)>,
+    mut stdout: Stdout<'_>,
 ) -> Result<JobEnd, FfmpegError> {
     if cancel.is_cancelled() {
         return Ok(JobEnd::Cancelled);
@@ -159,10 +183,9 @@ fn run_until(
     command
         .args(starter_args)
         .stdin(Stdio::null())
-        .stdout(if on_line.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
+        .stdout(match stdout {
+            Stdout::Dropped => Stdio::null(),
+            Stdout::Lines(_) | Stdout::Kept(_) => Stdio::piped(),
         })
         .stderr(Stdio::piped());
     configure_process(&mut command, priority);
@@ -173,10 +196,16 @@ fn run_until(
     let mut child = command.spawn().map_err(failed)?;
 
     // Read while the job runs: one that fills the pipe would otherwise wait for ever.
-    let stderr = read_in_background(child.stderr.take());
-    let lines = on_line
-        .is_some()
-        .then(|| lines_in_background(child.stdout.take()));
+    let stderr = read_in_background(child.stderr.take(), MAX_STDERR_BYTES);
+    let (lines, printed) = match stdout {
+        Stdout::Dropped => (None, None),
+        Stdout::Lines(_) => (Some(lines_in_background(child.stdout.take())), None),
+        Stdout::Kept(_) => {
+            // One more than allowed, which shows that there was more.
+            let limit = MAX_PRINTED_BYTES as u64 + 1;
+            (None, Some(read_in_background(child.stdout.take(), limit)))
+        }
+    };
     let end = |child: &mut Child| {
         stop(child);
         // An FFmpeg that a launcher started is told to end but cannot be waited for. It has
@@ -186,7 +215,7 @@ fn run_until(
         }
     };
     let status = loop {
-        if let (Some(lines), Some(on_line)) = (&lines, on_line.as_mut()) {
+        if let (Some(lines), Stdout::Lines(on_line)) = (&lines, &mut stdout) {
             // Only what is there already, and not more than the channel holds: the checks below
             // must come round even when the job prints faster than `on_line` takes lines.
             for line in lines.try_iter().take(WAITING_LINES) {
@@ -212,7 +241,7 @@ fn run_until(
             }
         }
     };
-    if let (Some(lines), Some(on_line)) = (&lines, on_line.as_mut()) {
+    if let (Some(lines), Stdout::Lines(on_line)) = (&lines, &mut stdout) {
         // What the job printed last, up to the closing of its pipe. Like the error output
         // below, a pipe kept open by a process the job left behind is not waited for long:
         // one grace in total, however many lines such a process keeps printing.
@@ -232,13 +261,22 @@ fn run_until(
         }
     }
     if status.success() {
+        if let (Some(printed), Stdout::Kept(kept)) = (&printed, stdout) {
+            *kept = printed.recv_timeout(OUTPUT_GRACE).unwrap_or_default();
+            if kept.len() > MAX_PRINTED_BYTES {
+                return Err(FfmpegError::JobFailed {
+                    reason: "It printed more than is kept.".to_owned(),
+                });
+            }
+        }
         return Ok(JobEnd::Finished);
     }
     // The reader ends when the pipe closes, which the exit of the job did. A job that left a
     // process of its own behind keeps the pipe open, so the wait is limited.
-    let printed = stderr.recv_timeout(OUTPUT_GRACE).unwrap_or_default();
+    let complaints = stderr.recv_timeout(OUTPUT_GRACE).unwrap_or_default();
+    let complaints = String::from_utf8_lossy(&complaints);
     Err(FfmpegError::JobFailed {
-        reason: tail(printed.trim(), MAX_REASON_CHARS).to_owned(),
+        reason: tail(complaints.trim(), MAX_REASON_CHARS).to_owned(),
     })
 }
 
@@ -300,20 +338,24 @@ fn end_tree(id: u32) {
 #[cfg(not(windows))]
 fn end_tree(_id: u32) {}
 
-/// Reads `pipe` to its end on a thread of its own and hands over the text when done.
-fn read_in_background<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<String> {
+/// Reads `pipe` to its end on a thread of its own and hands over the first `limit` bytes when
+/// done.
+fn read_in_background<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    limit: u64,
+) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(pipe) = pipe {
-            let mut limited = pipe.take(MAX_STDERR_BYTES);
+            let mut limited = pipe.take(limit);
             let _ = limited.read_to_end(&mut bytes);
             // Past the limit the rest is read and dropped, so the job is not left blocked on
             // a full pipe.
             let _ = io::copy(&mut limited.into_inner(), &mut io::sink());
         }
         // Nobody listens any more after a cancel; that is fine.
-        let _ = sender.send(String::from_utf8_lossy(&bytes).into_owned());
+        let _ = sender.send(bytes);
     });
     receiver
 }
@@ -432,6 +474,14 @@ mod tests {
     //! 19. A token cancelled before the call wins over a limit that is already over, and
     //!     nothing is started: `Ok(JobEnd::Cancelled)`, the file the program would have written
     //!     does not exist.
+    //! 35. What a finished program printed to stdout is kept as it is, bytes that are no text
+    //!     included, and replaces what was there; what it printed as errors is not in it:
+    //!     `printed`.
+    //! 36. Of what a program printed that failed, was cancelled or timed out nothing is kept:
+    //!     `printed` stays as it was.
+    //! 37. A program that prints exactly `MAX_PRINTED_BYTES` has finished, one that prints a byte
+    //!     more has failed, and neither is blocked: result within 10 seconds, length of
+    //!     `printed`.
     //!
     //! `run_with_output`
     //! 20. Every line the program writes to stdout reaches `on_line` in order and without its
@@ -831,7 +881,84 @@ mod tests {
                 priority,
                 cancel,
                 limit,
+                &mut Vec::new(),
             )
+        }
+
+        /// Runs `script` as [`sh_limited`] does, given `limit`, and returns what was kept of its
+        /// output too; "before" was there before.
+        fn sh_printed(
+            script: &str,
+            cancel: &CancelToken,
+            limit: Duration,
+        ) -> (Result<JobEnd, FfmpegError>, Vec<u8>) {
+            let mut printed = b"before".to_vec();
+            let result = run_within(
+                Path::new("/bin/sh"),
+                &strings(&["-c", script]),
+                Priority::Low,
+                cancel,
+                limit,
+                &mut printed,
+            );
+            (result, printed)
+        }
+
+        #[test]
+        fn what_a_finished_program_printed_is_kept_as_it_is() {
+            let (result, printed) = sh_printed(
+                r"printf '\377\330\000\r\n\000end'; echo complaint >&2",
+                &CancelToken::default(),
+                Duration::from_secs(10),
+            );
+
+            assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
+            assert_eq!(printed, b"\xFF\xD8\x00\r\n\x00end");
+        }
+
+        #[test]
+        fn nothing_is_kept_of_a_program_that_did_not_finish() {
+            let never = CancelToken::default();
+            let limit = Duration::from_millis(300);
+
+            let (failed, of_failed) =
+                sh_printed("echo half; exit 1", &never, Duration::from_secs(10));
+            let (late, of_late) = sh_printed("echo half; exec /bin/sleep 30", &never, limit);
+            let cancel = CancelToken::default();
+            thread::spawn({
+                let cancel = cancel.clone();
+                move || {
+                    thread::sleep(Duration::from_millis(300));
+                    cancel.cancel();
+                }
+            });
+            let (cancelled, of_cancelled) = sh_printed(
+                "echo half; exec /bin/sleep 30",
+                &cancel,
+                Duration::from_secs(10),
+            );
+
+            assert!(failed.is_err(), "{failed:?}");
+            assert!(matches!(late, Ok(JobEnd::TimedOut)), "{late:?}");
+            assert!(matches!(cancelled, Ok(JobEnd::Cancelled)), "{cancelled:?}");
+            assert_eq!([of_failed, of_late, of_cancelled], [b"before"; 3]);
+        }
+
+        #[test]
+        fn a_program_that_prints_more_than_is_kept_has_failed() {
+            for (bytes, fits) in [(MAX_PRINTED_BYTES, true), (MAX_PRINTED_BYTES + 1, false)] {
+                let (result, printed) = sh_printed(
+                    &format!("head -c {bytes} /dev/zero"),
+                    &CancelToken::default(),
+                    Duration::from_secs(10),
+                );
+
+                match result {
+                    Ok(JobEnd::Finished) if fits => assert_eq!(printed.len(), bytes),
+                    Err(FfmpegError::JobFailed { .. }) if !fits => {}
+                    other => panic!("{bytes}: {other:?}"),
+                }
+            }
         }
 
         #[test]

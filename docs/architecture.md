@@ -251,7 +251,8 @@ film runs for two minutes or two hours.
 | can be cancelled | `cancel_thumbnails` drops a waiting file and stops the FFmpeg of the one in work; removing a file from the Library does that, and so does the exit of the app, which waits up to two seconds for it |
 | a flood stays cheap | at most 10,000 files wait, as many as one import takes in; a request past that is dropped, and its file keeps the placeholder |
 | made once | the pictures live in `<cache>/thumbs/<key>/`, the key a hash of the file's path, size and modification time; a `complete` file marks a folder as finished |
-| never half a picture | FFmpeg writes `<name>.part`, which is renamed when the run succeeded |
+| never half a picture | the app writes `<name>.part`, which is renamed when it is whole |
+| never written through a planted link | FFmpeg prints the picture (at most 8 MiB) and is given no file to write. The app makes `<name>.part` as a new file, which fails where something is in its place, and the renaming replaces a link. A `thumbs/` or key folder that is a link is refused, and so is a cache entry with links in it. Not covered: another program that swaps a folder for a link between that check and the write |
 
 `request_thumbnails` returns at once. The answer is an event, `thumbnails://ready` with the
 paths of the picture files or `thumbnails://failed` with the error, and the UI loads the files

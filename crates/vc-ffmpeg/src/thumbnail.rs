@@ -4,8 +4,8 @@
 //! Every picture is one short FFmpeg run that seeks to a keyframe and decodes that single
 //! frame, so a strip costs the same for a two-hour film as for a clip.
 
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -53,16 +53,10 @@ pub(crate) fn file_argument(path: &Path) -> Result<String, FfmpegError> {
         })
 }
 
-/// The arguments that write the first keyframe of `source` at or after `time` (in seconds) to
-/// `out` as a JPEG `height` pixels high. FFmpeg fails when there is no keyframe from `time` on.
-pub fn frame_args(
-    source: &Path,
-    time: f64,
-    height: u32,
-    out: &Path,
-) -> Result<Vec<String>, FfmpegError> {
+/// The arguments that print the first keyframe of `source` at or after `time` (in seconds) as a
+/// JPEG `height` pixels high. FFmpeg fails when there is no keyframe from `time` on.
+pub fn frame_args(source: &Path, time: f64, height: u32) -> Result<Vec<String>, FfmpegError> {
     let source = file_argument(source)?;
-    let out = file_argument(out)?;
     let time = if time.is_finite() && time > 0.0 {
         time
     } else {
@@ -73,7 +67,6 @@ pub fn frame_args(
         "-nostdin",
         "-v",
         "error",
-        "-y",
         // Before `-i` this limits the decoder, which would otherwise take every core for one
         // small picture.
         "-threads",
@@ -104,10 +97,11 @@ pub fn frame_args(
         // After `-i` this limits the encoder.
         "-threads",
         "1",
-        // Named, because the output's name ends in `.part` and says nothing.
         "-f",
         "mjpeg",
-        &out,
+        // INVARIANT: FFmpeg gets no file to write. It would follow a link that another program
+        // planted in the cache, so only `store` creates files there.
+        "pipe:1",
     ];
     Ok(args.map(str::to_owned).into())
 }
@@ -128,8 +122,59 @@ enum Frame {
 // The 30 seconds are also stated in `docs/architecture.md` ("Thumbnails"); change both.
 const FRAME_TIME_LIMIT: Duration = Duration::from_secs(30);
 
-/// Writes one frame to `dir/name`, through `dir/name.part` so that a file with the final name
-/// is always whole.
+/// Whether `path` is there and is `kind` itself, not a link to one.
+fn is_real(path: &Path, kind: fn(&fs::Metadata) -> bool) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|found| kind(&found))
+}
+
+/// Creates the folder `dir` and the one it lies in, unless they are there.
+///
+/// Both are the app's own, so a link in the place of one was planted by somebody else, to make
+/// the app write where the link leads: an error.
+fn create_folder(dir: &Path) -> io::Result<()> {
+    let around = dir.parent().unwrap_or(dir);
+    if let Some(cache) = around.parent() {
+        fs::create_dir_all(cache)?;
+    }
+    for folder in [around, dir] {
+        match fs::create_dir(folder) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ if is_real(folder, fs::Metadata::is_dir) => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{} is not a folder", folder.display()),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Puts a file with `contents` in `dir`, through `name.part` so that a file with the final name
+/// is always whole. A link that has either name is replaced, not followed.
+fn store(dir: &Path, name: &str, contents: &[u8]) -> Result<(), FfmpegError> {
+    let target = dir.join(name);
+    let part = dir.join(format!("{name}.part"));
+    // What an interrupted run left there, or a link.
+    let _ = fs::remove_file(&part);
+    // `create_new` never opens what is there already, neither a file nor through a link.
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .and_then(|mut file| file.write_all(contents))
+        .and_then(|()| fs::rename(&part, &target));
+    written.map_err(|source| {
+        let _ = fs::remove_file(&part);
+        FfmpegError::Io {
+            context: format!("Could not store {}", target.display()),
+            source,
+        }
+    })
+}
+
+/// Makes one frame and stores it as `dir/name`.
 fn write_frame(
     ffmpeg: &Path,
     source: &Path,
@@ -139,28 +184,21 @@ fn write_frame(
     name: &str,
     cancel: &CancelToken,
 ) -> Result<Frame, FfmpegError> {
-    let part = dir.join(format!("{name}.part"));
-    let args = frame_args(source, time, height, &part)?;
-    let end = job::run_within(ffmpeg, &args, Priority::Low, cancel, FRAME_TIME_LIMIT);
-    let written = fs::metadata(&part).is_ok_and(|file| file.len() > 0);
-    match end {
-        Ok(JobEnd::Finished) if written => {
-            let target = dir.join(name);
-            fs::rename(&part, &target).map_err(|source| FfmpegError::Io {
-                context: format!("Could not store the picture {}", target.display()),
-                source,
-            })?;
-            Ok(Frame::Written)
-        }
-        other => {
-            let _ = fs::remove_file(&part);
-            match other {
-                Ok(JobEnd::Finished) => Ok(Frame::Missing),
-                Ok(JobEnd::Cancelled) => Ok(Frame::Cancelled),
-                Ok(JobEnd::TimedOut) => Ok(Frame::TimedOut),
-                Err(error) => Err(error),
-            }
-        }
+    let args = frame_args(source, time, height)?;
+    let mut picture = Vec::new();
+    let end = job::run_within(
+        ffmpeg,
+        &args,
+        Priority::Low,
+        cancel,
+        FRAME_TIME_LIMIT,
+        &mut picture,
+    );
+    match end? {
+        JobEnd::Finished if picture.is_empty() => Ok(Frame::Missing),
+        JobEnd::Finished => store(dir, name, &picture).map(|()| Frame::Written),
+        JobEnd::Cancelled => Ok(Frame::Cancelled),
+        JobEnd::TimedOut => Ok(Frame::TimedOut),
     }
 }
 
@@ -176,11 +214,10 @@ pub fn generate(
     dir: &Path,
     cancel: &CancelToken,
 ) -> Result<Option<Thumbnails>, FfmpegError> {
-    let io_error = |what: &str, source: io::Error| FfmpegError::Io {
-        context: format!("Could not {what} {}", dir.display()),
+    create_folder(dir).map_err(|source| FfmpegError::Io {
+        context: format!("Could not create the preview folder {}", dir.display()),
         source,
-    };
-    fs::create_dir_all(dir).map_err(|source| io_error("create the preview folder", source))?;
+    })?;
 
     let poster_at = poster_time(duration);
     let mut poster = write_frame(
@@ -238,8 +275,7 @@ pub fn generate(
         }
     }
 
-    fs::write(dir.join(COMPLETE_NAME), names.join("\n"))
-        .map_err(|source| io_error("finish the preview folder", source))?;
+    store(dir, COMPLETE_NAME, names.join("\n").as_bytes())?;
     Ok(Some(Thumbnails {
         poster: dir.join(POSTER_NAME),
         strip: names.iter().map(|name| dir.join(name)).collect(),
@@ -247,13 +283,15 @@ pub fn generate(
 }
 
 /// The pictures in `dir`, if an earlier [`generate`] finished there and they are all still
-/// in place.
+/// in place, the files themselves and not links to some.
 pub fn cached(dir: &Path) -> Option<Thumbnails> {
-    let listed = fs::read_to_string(dir.join(COMPLETE_NAME)).ok()?;
+    let is_file = |path: &Path| is_real(path, fs::Metadata::is_file);
+    let complete = dir.join(COMPLETE_NAME);
     let poster = dir.join(POSTER_NAME);
-    if !poster.is_file() {
+    if !is_real(dir, fs::Metadata::is_dir) || !is_file(&complete) || !is_file(&poster) {
         return None;
     }
+    let listed = fs::read_to_string(complete).ok()?;
     let strip: Vec<PathBuf> = listed
         .lines()
         // INVARIANT: only names of strip frames are joined to the folder. The file could have
@@ -263,15 +301,15 @@ pub fn cached(dir: &Path) -> Option<Thumbnails> {
         .collect();
     strip
         .iter()
-        .all(|frame| frame.is_file())
+        .all(|frame| is_file(frame))
         .then_some(Thumbnails { poster, strip })
 }
 
 #[cfg(test)]
 mod tests {
     //! Scenarios and the attributes they check (no real FFmpeg: `generate` runs a fake ffmpeg,
-    //! a shell script that logs its niceness and arguments and writes, or does not write, its
-    //! output, so those scenarios are Unix only; `tests/thumbnail.rs` runs the real one):
+    //! a shell script that logs its niceness and arguments and prints, or does not print, a
+    //! picture, so those scenarios are Unix only; `tests/thumbnail.rs` runs the real one):
     //!
     //! `frame_args`
     //! 1. One frame is read with a keyframe seek and written as a small JPEG: the whole list.
@@ -281,10 +319,10 @@ mod tests {
     //!    7200.
     //! 4. A negative, NaN or infinite time is written as 0.000: the value after `-ss`.
     //! 5. The height goes into the scale filter, the width follows it: the value after `-vf`.
-    //! 6. A source or output whose name looks like an option is still read and written through
-    //!    `file:`: the argument after `-i`, the last argument.
-    //! 7. A relative or empty source or output is refused naming it: error variant, `path`.
-    //! 8. A source or output that is not UTF-8 is refused (Unix only): error variant, `path`.
+    //! 6. A source whose name looks like an option is still read through `file:`: the argument
+    //!    after `-i`.
+    //! 7. A relative or empty source is refused naming it: error variant, `path`.
+    //! 8. A source that is not UTF-8 is refused (Unix only): error variant, `path`.
     //!
     //! `cached`
     //! 9. A complete entry is the poster and the listed strip files, in the listed order:
@@ -297,13 +335,13 @@ mod tests {
     //!     `Thumbnails`.
     //!
     //! `generate` (fake ffmpeg)
-    //! 13. A poster and 20 strip frames are written one after another through `.part` files,
+    //! 13. A poster and 20 strip frames are made one after another and leave no `.part` file,
     //!     each with `frame_args` at `poster_time` / `strip_times` and the poster or strip
     //!     height, into a folder that is created; `complete` lists the strip files; `cached`
     //!     then returns the same: returned `Thumbnails`, arguments of every run in order, runs
     //!     that overlapped, file contents, lines of `complete`, `.part` files left, `cached()`.
     //! 14. Every run is niced by 10 (low priority): niceness each run reports.
-    //! 15. A strip frame that fails, comes out empty or is not written is left out, and the
+    //! 15. A strip frame that fails or comes out empty is left out, and the
     //!     strip and `complete` list the others in order: `strip`, lines of `complete`.
     //! 16. A poster that fails, at its time and again at 0, is a failed job with FFmpeg's
     //!     complaint, and nothing is complete: error variant, `reason`, `complete` exists.
@@ -319,8 +357,8 @@ mod tests {
     //! 20. The decoder and the encoder get one thread each: `-threads` once before `-i` and once
     //!     after it, both with the value 1.
     //!
-    //! `generate`, poster retry (fake ffmpeg; it can act on an output at one `-ss` time only)
-    //! 21. A poster after the start that fails, comes out empty or is not written is taken again
+    //! `generate`, poster retry (fake ffmpeg; it can act on the poster at one `-ss` time only)
+    //! 21. A poster after the start that fails or comes out empty is taken again
     //!     at 0.000, and that one is the poster; the strip follows as usual: returned
     //!     `Thumbnails`, arguments of every run in order, poster contents, lines of `complete`,
     //!     `.part` files left.
@@ -333,6 +371,14 @@ mod tests {
     //!     it: result, time from cancel to return, number of runs, `.part` files left,
     //!     `complete` exists. (A second try with the cancelled token would start nothing either,
     //!     so this guards the outcome, not the absence of the attempt.)
+    //!
+    //! Links planted in the cache (issue #89, Unix only)
+    //! 25. Where a picture, its `.part` or `complete` is a link, the link is replaced and what it
+    //!     points to stays as it was: returned `Thumbnails`, contents of the link's target, kind
+    //!     of each file in the folder.
+    //! 26. Where the folder, or the one it lies in, is a link, nothing is made: error variant,
+    //!     entries of the link's target, number of runs.
+    //! 27. An entry that is, lies in or consists of links is no entry: `cached()`.
     //!
     //! Not covered here: a frame that times out (poster: failed job; strip: the strip ends, the
     //! frames before it kept). `FRAME_TIME_LIMIT` is 30 seconds and private, so a test would
@@ -363,13 +409,8 @@ mod tests {
     }
 
     fn args_for(time: f64, height: u32) -> Vec<String> {
-        frame_args(
-            &absolute("/videos/film.mkv"),
-            time,
-            height,
-            &absolute("/cache/t/strip-03.jpg.part"),
-        )
-        .unwrap_or_else(|error| panic!("{error}"))
+        frame_args(&absolute("/videos/film.mkv"), time, height)
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
     fn position(args: &[String], word: &str) -> usize {
@@ -415,18 +456,15 @@ mod tests {
     #[test]
     fn a_frame_is_read_with_a_keyframe_seek_and_written_as_a_small_jpeg() {
         let source = absolute("/videos/film.mkv");
-        let out = absolute("/cache/t/strip-03.jpg.part");
 
-        let args = frame_args(&source, 7.0, 90, &out).unwrap();
+        let args = frame_args(&source, 7.0, 90).unwrap();
 
         let input = file_arg(&source);
-        let output = file_arg(&out);
         #[rustfmt::skip] // one option and its value per line
         let expected = [
             "-hide_banner",
             "-nostdin",
             "-v", "error",
-            "-y",
             "-threads", "1",
             "-skip_frame", "nokey",
             "-ss", "7.000",
@@ -440,7 +478,7 @@ mod tests {
             "-q:v", "5",
             "-threads", "1",
             "-f", "mjpeg",
-            &output,
+            "pipe:1",
         ];
         assert_eq!(args, expected);
     }
@@ -503,31 +541,25 @@ mod tests {
     }
 
     #[test]
-    fn names_that_look_like_options_are_still_files() {
+    fn a_name_that_looks_like_an_option_is_still_a_file() {
         let source = absolute("/videos/-version.mp4");
-        let out = absolute("/cache/-y.jpg.part");
 
-        let args = frame_args(&source, 1.0, 90, &out).unwrap();
+        let args = frame_args(&source, 1.0, 90).unwrap();
 
         assert_eq!(value_after(&args, "-i"), file_arg(&source));
-        assert_eq!(args.last(), Some(&file_arg(&out)));
     }
 
     #[test]
     fn a_relative_or_empty_path_is_refused_naming_it() {
-        let good = absolute("/videos/film.mkv");
         for name in ["film.mkv", "-version", ""] {
             let relative = Path::new(name);
 
-            let as_source = frame_args(relative, 1.0, 90, &good).expect_err("relative source");
-            let as_output = frame_args(&good, 1.0, 90, relative).expect_err("relative output");
+            let error = frame_args(relative, 1.0, 90).expect_err("relative source");
 
-            for error in [as_source, as_output] {
-                assert!(
-                    matches!(&error, FfmpegError::InvalidPath { path } if path == relative),
-                    "{name:?}: {error:?}"
-                );
-            }
+            assert!(
+                matches!(&error, FfmpegError::InvalidPath { path } if path == relative),
+                "{name:?}: {error:?}"
+            );
         }
     }
 
@@ -537,17 +569,13 @@ mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         let bad = Path::new(OsStr::from_bytes(b"/videos/\xFFfilm.mkv"));
-        let good = Path::new("/cache/t/poster.jpg.part");
 
-        let as_source = frame_args(bad, 1.0, 90, good).expect_err("non-UTF-8 source");
-        let as_output = frame_args(good, 1.0, 90, bad).expect_err("non-UTF-8 output");
+        let error = frame_args(bad, 1.0, 90).expect_err("non-UTF-8 source");
 
-        for error in [as_source, as_output] {
-            assert!(
-                matches!(&error, FfmpegError::InvalidPath { path } if path == bad),
-                "{error:?}"
-            );
-        }
+        assert!(
+            matches!(&error, FfmpegError::InvalidPath { path } if path == bad),
+            "{error:?}"
+        );
     }
 
     // ----- cached -----
@@ -676,29 +704,27 @@ mod tests {
     #[cfg(unix)]
     mod generate_with_a_fake_ffmpeg {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{symlink, PermissionsExt};
         use std::process::Command;
         use std::sync::mpsc;
         use std::thread;
         use std::time::{Duration, Instant};
         use tempfile::TempDir;
 
-        /// What the fake writes when nothing special is asked of it: the start of a JPEG.
+        /// What the fake prints when nothing special is asked of it: the start of a JPEG.
         const FAKE_JPEG: &[u8] = b"\xFF\xD8\xFF\xE0fake";
 
-        /// What the fake does instead for one output file.
+        /// What the fake does instead for one picture.
         #[derive(Debug, Clone, Copy)]
         enum Act {
             /// Complains on stderr and exits with 1.
             Fail,
             /// Says this on stderr and exits with 1.
             Complain(&'static str),
-            /// Writes [`FAKE_JPEG`] as for any other file; to make an exception to a later act.
-            Write,
-            /// Writes an empty file and exits with 0, as FFmpeg does when a seek finds no frame.
+            /// Prints [`FAKE_JPEG`] as for any other; to make an exception to a later act.
+            Print,
+            /// Prints nothing and exits with 0, as FFmpeg does when a seek finds no frame.
             Empty,
-            /// Writes nothing at all and exits with 0.
-            NoFile,
             /// Sleeps for 30 seconds.
             Hang,
         }
@@ -714,10 +740,23 @@ mod tests {
             out: PathBuf,
         }
 
-        /// A fake ffmpeg that acts as `acts` says for the output files named there (without
-        /// `.part`), and writes [`FAKE_JPEG`] for every other one. A name given as
-        /// `name@time` stands for that file at that `-ss` value only. The first act that fits
-        /// a run is the one done.
+        /// The run that makes the picture `name`, as the fake sees it: the value after `-vf`,
+        /// `@` and the one after `-ss`. A strip frame is known by its time, as in a film of two
+        /// hours; the poster counts at any time.
+        fn run_of(name: &str) -> String {
+            match name.strip_prefix("strip-") {
+                Some(rest) => {
+                    let index: usize = rest.trim_end_matches(".jpg").parse().unwrap();
+                    let time = strip_times(Some(7200.0), STRIP_FRAMES)[index];
+                    format!("scale=-2:{STRIP_HEIGHT}@{time:.3}")
+                }
+                None => format!("scale=-2:{POSTER_HEIGHT}@*"),
+            }
+        }
+
+        /// A fake ffmpeg that acts as `acts` says for the pictures named there, and prints
+        /// [`FAKE_JPEG`] for every other one. `poster.jpg@time` stands for the poster at that
+        /// `-ss` value only. The first act that fits a run is the one done.
         fn fake(acts: &[(&str, Act)]) -> Fake {
             let dir = tempfile::tempdir().unwrap();
             let program = dir.path().join("fake-ffmpeg");
@@ -737,31 +776,32 @@ mod tests {
                 let action = match act {
                     Act::Fail => "echo 'no frame at this time' >&2; exit 1".to_owned(),
                     Act::Complain(text) => format!("echo '{text}' >&2; exit 1"),
-                    Act::Write => ":".to_owned(),
-                    Act::Empty => ": > \"$out\"; exit 0".to_owned(),
-                    Act::NoFile => "exit 0".to_owned(),
+                    Act::Print => ":".to_owned(),
+                    Act::Empty => "exit 0".to_owned(),
                     Act::Hang => "exec /bin/sleep 30".to_owned(),
                 };
-                let (name, time) = key.split_once('@').unwrap_or((key, "*"));
-                cases.push_str(&format!("  */{name}.part@{time}) {action} ;;\n"));
+                let run = match key.split_once('@') {
+                    Some((name, time)) => run_of(name).replace('*', time),
+                    None => run_of(key),
+                };
+                cases.push_str(&format!("  {run}) {action} ;;\n"));
             }
             let script = format!(
                 r#"#!/bin/sh
-# A fake ffmpeg: logs its niceness and its arguments, then writes its output or not.
+# A fake ffmpeg: logs its niceness and its arguments, then prints a picture or not.
 log='{log}'
 if mkdir '{lock}' 2>/dev/null; then trap "rmdir '{lock}'" EXIT; else echo overlap >> '{overlaps}'; fi
-prev=; ss=
+prev=; ss=; vf=
 for arg in "$@"; do
-  if [ "$prev" = -ss ]; then ss="$arg"; fi
-  prev="$arg"; out="$arg"
+  case "$prev" in -ss) ss="$arg" ;; -vf) vf="$arg" ;; esac
+  prev="$arg"
 done
-out="${{out#file:}}"
 echo "nice=$(ps -o nice= -p $$ | tr -d ' ')" >> "$log"
 for arg in "$@"; do printf '%s\n' "$arg" >> "$log"; done
 echo '--end--' >> "$log"
-case "$out@$ss" in
+case "$vf@$ss" in
 {cases}esac
-printf '\377\330\377\340fake' > "$out"
+printf '\377\330\377\340fake'
 "#,
                 log = log.display(),
                 lock = lock.display(),
@@ -818,15 +858,16 @@ printf '\377\330\377\340fake' > "$out"
 
         /// The arguments `generate` should run FFmpeg with, in order, for `duration`.
         fn expected_runs(fake: &Fake, duration: Option<f64>) -> Vec<Vec<String>> {
-            let poster = fake.out.join("poster.jpg.part");
-            let time = poster_time(duration);
-            let first = frame_args(&fake.source, time, POSTER_HEIGHT, &poster).unwrap();
-            let mut expected = vec![first];
-            for (index, time) in strip_times(duration, STRIP_FRAMES).iter().enumerate() {
-                let part = fake.out.join(format!("strip-{index:02}.jpg.part"));
-                expected.push(frame_args(&fake.source, *time, STRIP_HEIGHT, &part).unwrap());
-            }
-            expected
+            let poster = frame_args(&fake.source, poster_time(duration), POSTER_HEIGHT);
+            let strip = strip_times(duration, STRIP_FRAMES);
+            let strip = strip
+                .iter()
+                .map(|time| frame_args(&fake.source, *time, STRIP_HEIGHT));
+            [poster]
+                .into_iter()
+                .chain(strip)
+                .map(Result::unwrap)
+                .collect()
         }
 
         fn generated(fake: &Fake, duration: Option<f64>) -> Option<Thumbnails> {
@@ -859,7 +900,7 @@ printf '\377\330\377\340fake' > "$out"
         }
 
         #[test]
-        fn writes_a_poster_and_20_strip_frames_one_after_another_through_part_files() {
+        fn makes_a_poster_and_20_strip_frames_one_after_another() {
             let fake = fake(&[]);
 
             let found = generated(&fake, Some(7200.0));
@@ -889,16 +930,12 @@ printf '\377\330\377\340fake' > "$out"
         }
 
         #[test]
-        fn a_strip_frame_that_fails_comes_out_empty_or_is_not_written_is_left_out() {
-            let fake = fake(&[
-                ("strip-02.jpg", Act::Fail),
-                ("strip-05.jpg", Act::Empty),
-                ("strip-07.jpg", Act::NoFile),
-            ]);
+        fn a_strip_frame_that_fails_or_comes_out_empty_is_left_out() {
+            let fake = fake(&[("strip-02.jpg", Act::Fail), ("strip-05.jpg", Act::Empty)]);
 
             let found = generated(&fake, Some(7200.0));
 
-            let kept = strip_names((0..20).filter(|index| ![2, 5, 7].contains(index)));
+            let kept = strip_names((0..20).filter(|index| ![2, 5].contains(index)));
             assert_eq!(found, Some(thumbnails(&fake, &kept)));
             assert_eq!(complete_lines(&fake.out), Some(kept));
             // Every frame was tried.
@@ -1023,19 +1060,15 @@ printf '\377\330\377\340fake' > "$out"
                 poster_time(Some(7200.0)) > 0.0,
                 "premise: the poster is not at 0"
             );
-            for act in [Act::Fail, Act::Empty, Act::NoFile] {
-                let fake = fake(&[("poster.jpg@0.000", Act::Write), ("poster.jpg", act)]);
+            for act in [Act::Fail, Act::Empty] {
+                let fake = fake(&[("poster.jpg@0.000", Act::Print), ("poster.jpg", act)]);
 
                 let found = generated(&fake, Some(7200.0));
 
                 let names = strip_names(0..20);
                 assert_eq!(found, Some(thumbnails(&fake, &names)), "{act:?}");
                 let mut expected = expected_runs(&fake, Some(7200.0));
-                let part = fake.out.join("poster.jpg.part");
-                expected.insert(
-                    1,
-                    frame_args(&fake.source, 0.0, POSTER_HEIGHT, &part).unwrap(),
-                );
+                expected.insert(1, frame_args(&fake.source, 0.0, POSTER_HEIGHT).unwrap());
                 assert_eq!(run_args(&fake), expected, "{act:?}");
                 assert_eq!(
                     fs::read(fake.out.join("poster.jpg")).unwrap(),
@@ -1053,8 +1086,7 @@ printf '\377\330\377\340fake' > "$out"
             let at_start = "nothing at the start";
             let cases = [
                 (Act::Fail, Act::Complain(at_start), at_start),
-                (Act::NoFile, Act::Complain(at_start), at_start),
-                (Act::Fail, Act::NoFile, no_picture),
+                (Act::Empty, Act::Complain(at_start), at_start),
                 (Act::Fail, Act::Empty, no_picture),
             ];
             for (first, second, reason) in cases {
@@ -1112,6 +1144,76 @@ printf '\377\330\377\340fake' > "$out"
             assert_eq!(runs(&fake).len(), 1, "ffmpeg ran after the cancel");
             assert_eq!(part_files(&fake.out), Vec::<String>::new());
             assert_eq!(complete_lines(&fake.out), None);
+        }
+
+        // ----- links planted in the cache -----
+
+        #[test]
+        fn a_planted_link_is_replaced_and_not_written_through() {
+            let planted = ["poster.jpg", "strip-03.jpg", "complete"];
+            let links = planted
+                .iter()
+                .flat_map(|name| [(*name).to_owned(), format!("{name}.part")]);
+            for link in links {
+                let fake = fake(&[]);
+                let precious = fake.source.with_file_name("precious.txt");
+                fs::write(&precious, "precious").unwrap();
+                fs::create_dir_all(&fake.out).unwrap();
+                symlink(&precious, fake.out.join(&link)).unwrap();
+
+                let found = generated(&fake, Some(7200.0));
+
+                assert_eq!(
+                    found,
+                    Some(thumbnails(&fake, &strip_names(0..20))),
+                    "{link}"
+                );
+                assert_eq!(fs::read_to_string(&precious).unwrap(), "precious", "{link}");
+                for entry in fs::read_dir(&fake.out).unwrap() {
+                    let entry = entry.unwrap();
+                    assert!(entry.file_type().unwrap().is_file(), "{link}: {entry:?}");
+                }
+                assert_eq!(cached(&fake.out), found, "{link}");
+            }
+        }
+
+        #[test]
+        fn nothing_is_made_where_the_folder_or_the_one_around_it_is_a_link() {
+            for depth in 0..2 {
+                let fake = fake(&[]);
+                let elsewhere = fake.source.with_file_name("elsewhere");
+                fs::create_dir(&elsewhere).unwrap();
+                let link = fake.out.ancestors().nth(depth).unwrap();
+                fs::create_dir_all(link.parent().unwrap()).unwrap();
+                symlink(&elsewhere, link).unwrap();
+
+                let result = attempt(&fake, Some(7200.0));
+
+                assert!(
+                    matches!(result, Err(FfmpegError::Io { .. })),
+                    "{link:?}: {result:?}"
+                );
+                assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "{link:?}");
+                assert_eq!(runs(&fake).len(), 0, "{link:?}");
+            }
+        }
+
+        #[test]
+        fn an_entry_with_a_link_in_it_is_no_entry() {
+            for link in ["", "poster.jpg", "strip-00.jpg", "complete"] {
+                let fake = fake(&[]);
+                generated(&fake, None).expect("not cancelled");
+                assert!(cached(&fake.out).is_some(), "premise: an entry");
+                let at = match link {
+                    "" => fake.out.clone(),
+                    name => fake.out.join(name),
+                };
+                let moved = fake.source.with_file_name("moved");
+                fs::rename(&at, &moved).unwrap();
+                symlink(&moved, &at).unwrap();
+
+                assert_eq!(cached(&fake.out), None, "{link:?}");
+            }
         }
     }
 }
