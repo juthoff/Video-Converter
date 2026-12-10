@@ -125,7 +125,10 @@ export function formatSize(bytes: number | null): string {
   let text = "";
   for (const { name, decimals } of SIZE_UNITS) {
     value /= 1024;
-    const digits = value < 10 ? decimals : value < 100 ? 1 : 0;
+    const digitsFor = (shown: number) => (shown < 10 ? decimals : shown < 100 ? 1 : 0);
+    // Chosen a second time from the rounded value: 9.996 rounds to 10, which takes the digits
+    // of 10 ("10.0", not "10.00").
+    const digits = digitsFor(Number(value.toFixed(digitsFor(value))));
     text = `${value.toFixed(digits)} ${name}`;
     // The last unit takes whatever is left, however large. A value that rounds up to 1024 is
     // shown in the next unit, not as "1024 KB".
@@ -137,7 +140,8 @@ export function formatSize(bytes: number | null): string {
 /** Bits per second in the unit people quote: `128 kbit/s`, `1.5 Mbit/s`. */
 export function formatBitRate(bitsPerSecond: number | null): string {
   if (unusable(bitsPerSecond)) return UNKNOWN;
-  if (bitsPerSecond < 1000) return `${Math.round(bitsPerSecond)} bit/s`;
+  // 999.5 and up would round to "1000 bit/s".
+  if (bitsPerSecond < 999.5) return `${Math.round(bitsPerSecond)} bit/s`;
   // 999,500 and up would round to "1000 kbit/s".
   if (bitsPerSecond < 999_500) return `${Math.round(bitsPerSecond / 1000)} kbit/s`;
   return `${(bitsPerSecond / 1_000_000).toFixed(1)} Mbit/s`;

@@ -57,17 +57,34 @@ const SUBSAMPLINGS: ReadonlyMap<string, string> = new Map([
   ["444", "4:4:4"],
 ]);
 
+/**
+ * The subsampling digits of the semi-planar formats, by the start of their name: nv12, nv21,
+ * nv16, nv24, nv42, and the high-bit-depth p010, p016, p210, p216, p410, p416.
+ */
+const SEMI_PLANAR: ReadonlyMap<string, string> = new Map([
+  ["nv12", "420"],
+  ["nv21", "420"],
+  ["nv16", "422"],
+  ["nv24", "444"],
+  ["nv42", "444"],
+  ["p0", "420"],
+  ["p2", "422"],
+  ["p4", "444"],
+]);
+
 /** A pixel format in the terms people compare: bit depth and colour subsampling. */
 export function pixelFormatDescription(video: VideoProps): string | null {
   const format = video.pixelFormat;
   if (format === null) return null;
   // yuv420p, yuvj420p, yuva444p10le: after an optional `a` (alpha) and `j` (JPEG range) come
-  // the subsampling digits. Other families (nv12, rgb24, gray) give none.
-  const digits = /^yuva?j?(\d{3})p/.exec(format)?.[1] ?? null;
-  const words = [
-    video.bitDepth === null ? null : `${video.bitDepth}-bit`,
-    lookup(SUBSAMPLINGS, digits),
-  ].filter((word) => word !== null);
+  // the subsampling digits. The semi-planar formats do not spell them out, and rgb24 has none.
+  const digits =
+    /^yuva?j?(\d{3})p/.exec(format)?.[1] ??
+    lookup(SEMI_PLANAR, /^(nv\d\d|p\d)/.exec(format)?.[1] ?? null);
+  const layout = format.startsWith("gray") ? "grayscale" : lookup(SUBSAMPLINGS, digits);
+  const words = [video.bitDepth === null ? null : `${video.bitDepth}-bit`, layout].filter(
+    (word) => word !== null,
+  );
   if (words.length === 0) return null;
   // The `yuvj` formats are the same layouts with the full value range of JPEG.
   return words.join(" ") + (format.startsWith("yuvj") ? ", full range" : "");

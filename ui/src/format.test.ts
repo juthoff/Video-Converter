@@ -41,22 +41,27 @@
  * 19. A value that would round to 1024 of a unit is shown as 1 of the next one (KB to MB, MB to
  *     GB, GB to TB); one that rounds to 1023 stays: return value.
  * 20. TB is the last unit: 1024 TB and more stay in TB: return value.
+ * 21. The decimals follow the rounded value: one that rounds up to 10 of a unit gets one
+ *     decimal ("10.0 GB", not "10.00 GB"), one that rounds up to 100 gets none ("100 KB", not
+ *     "100.0 KB"); one just below stays as it is: return value.
  *
  * formatBitRate
- * 21. Bits per second in decimal units: bit/s and kbit/s whole, Mbit/s with one decimal:
+ * 22. Bits per second in decimal units: bit/s and kbit/s whole, Mbit/s with one decimal:
  *     return value.
- * 22. An unknown, negative or not-a-number bit rate is an en dash: return value.
- * 23. A rate that would round to 1000 kbit/s is shown in Mbit/s: return value.
+ * 23. An unknown, negative or not-a-number bit rate is an en dash: return value.
+ * 24. A rate that would round to 1000 kbit/s is shown in Mbit/s: return value.
+ * 25. A rate that would round to 1000 bit/s is shown as 1 kbit/s; one that rounds to 999 stays
+ *     in bit/s: return value.
  *
  * formatFrameRate
- * 24. A frame rate as a number with at most three decimals, trailing zeros dropped, and "fps":
+ * 26. A frame rate as a number with at most three decimals, trailing zeros dropped, and "fps":
  *     return value.
- * 25. No frame rate, one with denominator 0, or one with a negative numerator or denominator
+ * 27. No frame rate, one with denominator 0, or one with a negative numerator or denominator
  *     is an en dash; 0/1 is "0 fps": return value.
- * 26. A numerator or denominator that is not a finite number is an en dash: return value.
+ * 28. A numerator or denominator that is not a finite number is an en dash: return value.
  *
  * formatSampleRate
- * 27. Hertz as kHz without trailing zeros; no sample rate is an en dash: return value.
+ * 29. Hertz as kHz without trailing zeros; no sample rate is an en dash: return value.
  */
 import { describe, expect, it } from "vitest";
 import type { AudioProps, MediaInfo, MediaStream } from "./backend";
@@ -404,6 +409,26 @@ describe("formatSize", () => {
   ])("keeps %s bytes in TB as %s, there being no larger unit", (bytes, text) => {
     expect(formatSize(bytes)).toBe(text);
   });
+
+  it.each([
+    // 9.996 rounds to "10.00" with two decimals: ten and more get one.
+    [Math.round(9.996 * GB), "10.0 GB"],
+    [Math.round(9.996 * TB), "10.0 TB"],
+    // 99.96 rounds to "100.0" with one decimal: a hundred and more get none.
+    [Math.round(99.96 * KB), "100 KB"],
+    [Math.round(99.96 * MB), "100 MB"],
+    [Math.round(99.96 * GB), "100 GB"],
+  ])("shows %s bytes, which round up to 10 or 100 of a unit, as %s", (bytes, text) => {
+    expect(formatSize(bytes)).toBe(text);
+  });
+
+  it.each([
+    [Math.round(9.994 * GB), "9.99 GB"],
+    [Math.round(99.94 * KB), "99.9 KB"],
+    [Math.round(99.94 * MB), "99.9 MB"],
+  ])("shows %s bytes, just below 10 or 100 of a unit, as %s", (bytes, text) => {
+    expect(formatSize(bytes)).toBe(text);
+  });
 });
 
 describe("formatBitRate", () => {
@@ -433,6 +458,14 @@ describe("formatBitRate", () => {
     [999_500, "1.0 Mbit/s"],
     [999_999, "1.0 Mbit/s"],
   ])("shows %s bits per second, at the kbit/s to Mbit/s border, as %s", (bitsPerSecond, text) => {
+    expect(formatBitRate(bitsPerSecond)).toBe(text);
+  });
+
+  it.each([
+    [999.4, "999 bit/s"],
+    // Would be "1000 bit/s" in bit/s.
+    [999.5, "1 kbit/s"],
+  ])("shows %s bits per second, at the bit/s to kbit/s border, as %s", (bitsPerSecond, text) => {
     expect(formatBitRate(bitsPerSecond)).toBe(text);
   });
 });

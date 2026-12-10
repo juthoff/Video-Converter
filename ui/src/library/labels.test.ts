@@ -17,8 +17,8 @@
  * 8. A known subsampling without a bit depth is described by the subsampling alone, the JPEG
  *    range included.
  * 9. Formats with alpha (yuva…) are described like those without.
- * 10. Semi-planar and grey formats (nv12, p010le, gray) are described by their bit depth alone:
- *     only yuv names are read for a subsampling (current behaviour).
+ * 10. Semi-planar formats (nv12, nv16, nv24, p010le) are described by bit depth and
+ *     subsampling like the yuv ones; grey formats (gray, gray10le) by bit depth and "grayscale".
  *
  * codecTagDescription
  * 11. Known four-character codes get a description, hvc1 and hev1 telling Apple's view apart.
@@ -149,15 +149,20 @@ describe("pixelFormatDescription", () => {
   });
 
   it.each([
-    ["nv12", 8, "8-bit"],
-    ["p010le", 10, "10-bit"],
-    ["gray", 8, "8-bit"],
-  ])(
-    "describes %s with bit depth %s as %s, without a subsampling (current behaviour)",
-    (pixelFormat, bitDepth, description) => {
-      expect(pixelFormatDescription(videoProps(pixelFormat, bitDepth))).toBe(description);
-    },
-  );
+    ["nv12", 8, "8-bit 4:2:0"],
+    ["nv16", 8, "8-bit 4:2:2"],
+    ["nv24", 8, "8-bit 4:4:4"],
+    ["p010le", 10, "10-bit 4:2:0"],
+  ])("describes the semi-planar %s with bit depth %s as %s", (pixelFormat, bitDepth, text) => {
+    expect(pixelFormatDescription(videoProps(pixelFormat, bitDepth))).toBe(text);
+  });
+
+  it.each([
+    ["gray", 8, "8-bit grayscale"],
+    ["gray10le", 10, "10-bit grayscale"],
+  ])("describes the grey %s with bit depth %s as %s", (pixelFormat, bitDepth, text) => {
+    expect(pixelFormatDescription(videoProps(pixelFormat, bitDepth))).toBe(text);
+  });
 });
 
 describe("codecTagDescription", () => {
