@@ -340,9 +340,13 @@ mod tests {
 
     use super::*;
     use crate::error::FfmpegError;
+    // The scenarios with a fake ffmpeg are Unix only, and so are the imports and helpers that
+    // only they use: on Windows those would be flagged as unused.
+    #[cfg(unix)]
     use crate::job::CancelToken;
     use std::fs;
     use std::path::{Path, PathBuf};
+    #[cfg(unix)]
     use vc_core::preview::{poster_time, strip_times, POSTER_HEIGHT, STRIP_FRAMES, STRIP_HEIGHT};
 
     /// `path` as an absolute path on this platform: as is, or on drive `C:` on Windows.
@@ -379,6 +383,7 @@ mod tests {
     }
 
     /// The names of the strip files `indexes` stands for: `strip-00.jpg` …
+    #[cfg(unix)]
     fn strip_names(indexes: impl IntoIterator<Item = usize>) -> Vec<String> {
         indexes
             .into_iter()
@@ -387,12 +392,14 @@ mod tests {
     }
 
     /// The lines of `dir/complete`, or `None` when there is no such file.
+    #[cfg(unix)]
     fn complete_lines(dir: &Path) -> Option<Vec<String>> {
         let text = fs::read_to_string(dir.join("complete")).ok()?;
         Some(text.lines().map(str::to_owned).collect())
     }
 
     /// The names of the `.part` files in `dir`; none when there is no `dir`.
+    #[cfg(unix)]
     fn part_files(dir: &Path) -> Vec<String> {
         let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
