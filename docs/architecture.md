@@ -247,7 +247,7 @@ film runs for two minutes or two hours.
 
 | Rule | How |
 |---|---|
-| never slows an export or the window | one worker thread for all thumbnails (`KeyedWorker` in the shell), one FFmpeg at a time, at low priority (`nice` on macOS and Linux, a priority class on Windows), one decoder thread |
+| never slows an export or the window | one worker thread for all thumbnails (`KeyedWorker` in the shell), one FFmpeg at a time, at low priority (`nice` on macOS and Linux, by its full path and left out where there is none; a priority class on Windows), one decoder thread |
 | can be cancelled | `cancel_thumbnails` drops a waiting file and stops the FFmpeg of the one in work; removing a file from the Library does that |
 | made once | the pictures live in `<cache>/thumbs/<key>/`, the key a hash of the file's path, size and modification time; a `complete` file marks a folder as finished |
 | never half a picture | FFmpeg writes `<name>.part`, which is renamed when the run succeeded |

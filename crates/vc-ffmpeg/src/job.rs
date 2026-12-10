@@ -62,27 +62,40 @@ const MAX_REASON_CHARS: usize = 2000;
 // The reason of such a job is then the end of that beginning, not the end of all it printed.
 const MAX_STDERR_BYTES: u64 = 256 * 1024;
 
-/// The program and arguments that start `program` at `priority`.
+/// Where Unix systems keep `nice`. It is not looked up in `PATH`, where a folder anybody can
+/// write to may come first.
+const NICE: [&str; 2] = ["/usr/bin/nice", "/bin/nice"];
+
+/// The program that starts a job at `priority`, when one is needed: the first of `places` that
+/// exists.
 ///
 /// On Unix a low-priority job is started through `nice`, which lowers the priority and then
-/// becomes the program: same process, so cancelling still reaches it. Windows has no such
+/// becomes the program: same process, so cancelling still reaches it. On a system that keeps it
+/// elsewhere the job runs at normal priority, which beats not running. Windows has no such
 /// program; there the priority is set on the process when it is created.
-pub fn command_line(
-    program: &Path,
-    args: &[String],
-    priority: Priority,
-) -> (OsString, Vec<OsString>) {
-    let args = args.iter().map(OsString::from);
-    if cfg!(unix) && priority == Priority::Low {
-        let wrapped = ["-n", "10"]
-            .map(OsString::from)
-            .into_iter()
-            .chain([program.as_os_str().to_owned()])
-            .chain(args)
-            .collect();
-        return (OsString::from("nice"), wrapped);
+fn nice_for(priority: Priority, places: &[&'static str]) -> Option<&'static Path> {
+    if !cfg!(unix) || priority == Priority::Normal {
+        return None;
     }
-    (program.as_os_str().to_owned(), args.collect())
+    places
+        .iter()
+        .map(|place| Path::new(*place))
+        .find(|place| place.is_file())
+}
+
+/// The program and arguments that start `program`, through `nice` if there is one.
+fn command_line(program: &Path, args: &[String], nice: Option<&Path>) -> (OsString, Vec<OsString>) {
+    let args = args.iter().map(OsString::from);
+    let Some(nice) = nice else {
+        return (program.as_os_str().to_owned(), args.collect());
+    };
+    let wrapped = ["-n", "10"]
+        .map(OsString::from)
+        .into_iter()
+        .chain([program.as_os_str().to_owned()])
+        .chain(args)
+        .collect();
+    (nice.as_os_str().to_owned(), wrapped)
 }
 
 /// Runs `program` and waits until it ends or `cancel` is set, whichever comes first.
@@ -141,7 +154,7 @@ fn run_until(
     if cancel.is_cancelled() {
         return Ok(JobEnd::Cancelled);
     }
-    let (starter, starter_args) = command_line(program, args, priority);
+    let (starter, starter_args) = command_line(program, args, nice_for(priority, &NICE));
     let mut command = Command::new(starter);
     command
         .args(starter_args)
@@ -326,13 +339,16 @@ mod tests {
     //! 2. Clones share the state, also across threads, and separate tokens do not:
     //!    `is_cancelled()` of the original, the clone and another token.
     //!
-    //! `command_line`
-    //! 3. Normal priority runs the program with the arguments as they are: returned program and
+    //! `command_line` and `nice_for` (issue #90)
+    //! 3. Without a `nice` the program runs with the arguments as they are: returned program and
     //!    arguments.
-    //! 4. Low priority on Unix runs the program under `nice -n 10`: returned program and
-    //!    arguments.
-    //! 5. Low priority on Windows runs the program as it is (the priority class is set on the
-    //!    process): returned program and arguments.
+    //! 4. With one the program runs under its `-n 10`: returned program and arguments.
+    //! 5. Low priority on Unix finds a `nice` by its full path, normal priority wants none: the
+    //!    returned path, that it is absolute and a file.
+    //! 33. Of several places for `nice` the first that is a file is used, and none when none is
+    //!    (Unix): the returned path.
+    //! 34. Low priority on Windows needs no `nice` (the priority class is set on the process):
+    //!    the returned path.
     //!
     //! `run`
     //! 6. A program that exits with 0 has finished, at either priority: `Ok(JobEnd::Finished)`.
@@ -457,21 +473,20 @@ mod tests {
         let program = Path::new("/usr/local/bin/ffmpeg");
         let args = strings(&["-i", "file:/videos/a b.mp4", "-y"]);
 
-        let (command, arguments) = command_line(program, &args, Priority::Normal);
+        let (command, arguments) = command_line(program, &args, None);
 
         assert_eq!(command, OsString::from("/usr/local/bin/ffmpeg"));
         assert_eq!(arguments, os_strings(&["-i", "file:/videos/a b.mp4", "-y"]));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn low_priority_runs_the_program_under_nice_10_on_unix() {
+    fn nice_starts_the_program_at_niceness_10() {
         let program = Path::new("/usr/local/bin/ffmpeg");
         let args = strings(&["-i", "file:/videos/a b.mp4", "-y"]);
 
-        let (command, arguments) = command_line(program, &args, Priority::Low);
+        let (command, arguments) = command_line(program, &args, Some(Path::new("/usr/bin/nice")));
 
-        assert_eq!(command, OsString::from("nice"));
+        assert_eq!(command, OsString::from("/usr/bin/nice"));
         assert_eq!(
             arguments,
             os_strings(&[
@@ -485,19 +500,34 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn low_priority_finds_a_nice_by_its_full_path_on_unix() {
+        let nice = nice_for(Priority::Low, &NICE).expect("no nice on this system");
+
+        assert!(nice.is_absolute(), "{}", nice.display());
+        assert!(nice.is_file(), "{}", nice.display());
+        assert_eq!(nice_for(Priority::Normal, &NICE), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_nice_that_exists_is_used_and_none_when_there_is_none() {
+        assert_eq!(
+            nice_for(Priority::Low, &["/no such/nice", "/bin/sh", "/bin/ls"]),
+            Some(Path::new("/bin/sh"))
+        );
+        // A folder is no program.
+        assert_eq!(nice_for(Priority::Low, &["/no such/nice", "/bin"]), None);
+    }
+
     #[cfg(windows)]
     #[test]
-    fn low_priority_runs_the_program_as_it_is_on_windows() {
-        let program = Path::new("C:\\ffmpeg\\bin\\ffmpeg.exe");
-        let args = strings(&["-i", "file:C:\\videos\\a b.mp4", "-y"]);
+    fn low_priority_needs_no_nice_on_windows() {
+        let here = std::env::current_exe().unwrap();
+        let here: &'static str = here.to_str().unwrap().to_owned().leak();
 
-        let (command, arguments) = command_line(program, &args, Priority::Low);
-
-        assert_eq!(command, OsString::from("C:\\ffmpeg\\bin\\ffmpeg.exe"));
-        assert_eq!(
-            arguments,
-            os_strings(&["-i", "file:C:\\videos\\a b.mp4", "-y"])
-        );
+        assert_eq!(nice_for(Priority::Low, &[here]), None);
     }
 
     // ----- run -----
