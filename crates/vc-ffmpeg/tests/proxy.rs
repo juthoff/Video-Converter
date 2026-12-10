@@ -34,6 +34,8 @@
 //! 9. A second without any sound in the middle of it is filled with silence, so that no player
 //!    has to, and the sound after it stays where it was (issue #101): the longest time between
 //!    two audio packets, the time at which a tone sets in.
+//! 10. A file that is longer than it says gets no proxy, also when its sound starts so late that
+//!     FFmpeg reports no progress before that (issue #95): error variant, files left.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -580,6 +582,54 @@ fn a_gap_in_the_sound_is_filled_and_what_follows_stays_in_sync() {
     assert!(gap < 0.05, "{gap} s without sound");
     let heard = sound_sets_in(&out);
     assert!((heard - 4.0).abs() < 0.05, "the tone sets in at {heard} s");
+}
+
+#[test]
+fn a_file_longer_than_it_says_gets_no_proxy_also_when_its_sound_comes_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("late.mkv");
+    #[rustfmt::skip] // one option and its value per line
+    let args = [
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", "lavfi", "-i", "testsrc2=duration=20:size=320x180:rate=25",
+        "-itsoffset", "19",
+        "-f", "lavfi", "-i", "sine=duration=1",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-c:a", "ac3",
+        "-f", "matroska",
+    ];
+    let output = Command::new(FFMPEG)
+        .args(args)
+        .arg(&source)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+    assert!(
+        output.status.success(),
+        "ffmpeg could not write {source:?}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut media = probed(&source);
+    media.duration = Some(2.0);
+    let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+
+    let result = build(
+        ffmpeg(false),
+        &source,
+        &media,
+        &out,
+        "a stamp",
+        &CancelToken::default(),
+        &mut |_| {},
+    );
+
+    assert!(
+        matches!(&result, Err(FfmpegError::JobFailed { reason }) if reason.contains("longer")),
+        "{result:?}"
+    );
+    let left = fs::read_dir(out.parent().unwrap()).unwrap().count();
+    assert_eq!(left, 0, "files left");
 }
 
 #[test]

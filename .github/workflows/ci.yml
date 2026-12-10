@@ -75,6 +75,11 @@ jobs:
           tar -xf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
           echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
       - run: ffmpeg -version
+      # The tests try HDR tone mapping only with an FFmpeg that has this filter. Homebrew's does
+      # not, so at least this one must, or it would not be tried at all.
+      - name: Check that FFmpeg can do tone mapping (Linux)
+        if: runner.os == 'Linux'
+        run: ffmpeg -hide_banner -h filter=zscale | grep "^Filter zscale"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

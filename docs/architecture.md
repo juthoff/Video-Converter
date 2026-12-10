@@ -313,16 +313,19 @@ The Editor plays the file that was opened from the Library. Why it works this wa
   proxy's files is replaced, and a `proxies/` folder that is a link is refused. FFmpeg opens the
   part file itself, so a program that swaps that file for a link in the moment between is not
   covered either.
-- Where the sound of the source has a gap, the proxy has silence, so that no player has to keep
-  the sound after it in sync by itself.
+- Where the sound of the source stops for a while, the proxy has silence, so that no player has
+  to keep the sound after it in sync by itself. FFmpeg may ask for 256 MiB at once for that, which
+  is about ten minutes of silence; after a longer gap the sound comes too early.
 - A proxy has normal colours (BT.709). HDR video (PQ or HLG) is tone-mapped if FFmpeg has the
   filters `zscale` and `tonemap`, which is looked up with its version; Homebrew's has no `zscale`.
   Without them, HDR gets the right colours but stays flat and dim, and BT.2020 video that is not
-  HDR needs no more than that.
+  HDR needs no more than that. Such video is taken to have the usual BT.2020 matrix, whatever the
+  file says about it; the rare other ones get wrong colours.
 - A file may hold far more than it says. A proxy may take 4 MiB for every second of the file's
   length, at least 64 MiB and at most 4 GiB (`vc_core::preview::proxy_max_bytes`), and may be a
-  tenth and five seconds longer than the file says (`proxy_max_duration`). One that goes past
-  either ends as `ffmpeg_failed` and leaves nothing behind.
+  tenth and five seconds longer than the file says, up to a day (`proxy_max_duration`). One that
+  goes past either ends as `ffmpeg_failed` and leaves nothing behind. Its picture takes 4 Mbit/s
+  at most, since FFmpeg keeps it in memory until the first sound comes.
 - The proxy keeps every frame of the source, in order and with the same distances in time,
   counted from zero, also where the sound starts before the picture: both are then moved by the
   same time, and the sound before the first picture is left out. The player shows the start time

@@ -167,9 +167,10 @@ pub fn proxy_max_bytes(duration: Option<f64>) -> u64 {
 }
 
 /// How long a proxy may become, in seconds, for a file of this length: the length with a tenth
-/// and five seconds to spare, since containers round and guess. `None` for an unknown length.
-pub fn proxy_max_duration(duration: Option<f64>) -> Option<f64> {
-    usable(duration).map(|seconds| seconds * 1.1 + 5.0)
+/// and five seconds to spare, since containers round and guess, but no more than a day.
+pub fn proxy_max_duration(duration: Option<f64>) -> f64 {
+    const MOST: f64 = 24.0 * 60.0 * 60.0;
+    usable(duration).map_or(MOST, |seconds| (seconds * 1.1 + 5.0).min(MOST))
 }
 
 #[cfg(test)]
@@ -236,8 +237,8 @@ mod tests {
     //! `proxy_max_bytes` and `proxy_max_duration` (issue #95)
     //! 22. A proxy may take 4 MiB for every second, but always 64 MiB and never more than 4 GiB;
     //!     an unknown length gets the most: return value.
-    //! 23. It may be a tenth and 5 seconds longer than the file says; an unknown length gives no
-    //!     limit: return value.
+    //! 23. It may be a tenth and 5 seconds longer than the file says, and never longer than a day;
+    //!     an unknown length gets the day: return value.
 
     use super::*;
     use crate::media::{AudioProps, MediaInfo, Rational, Stream, StreamKind, VideoProps};
@@ -303,10 +304,15 @@ mod tests {
 
     #[test]
     fn a_proxy_may_be_a_tenth_and_5_seconds_longer_than_the_file() {
-        assert_time(proxy_max_duration(Some(2.0)).unwrap(), 7.2, "2 s");
-        assert_time(proxy_max_duration(Some(7200.0)).unwrap(), 7925.0, "2 h");
-        for unknown in [None, Some(0.0), Some(-1.0), Some(f64::NAN)] {
-            assert_eq!(proxy_max_duration(unknown), None, "{unknown:?}");
+        assert_time(proxy_max_duration(Some(2.0)), 7.2, "2 s");
+        assert_time(proxy_max_duration(Some(7200.0)), 7925.0, "2 h");
+        let endless = [None, Some(0.0), Some(-1.0), Some(f64::NAN), Some(1e300)];
+        for endless in endless {
+            assert_time(
+                proxy_max_duration(endless),
+                86_400.0,
+                &format!("{endless:?}"),
+            );
         }
     }
 

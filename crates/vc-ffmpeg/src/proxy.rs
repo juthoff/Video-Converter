@@ -16,6 +16,12 @@ use crate::locate::Toolchain;
 use crate::progress;
 use crate::thumbnail::file_argument;
 
+/// The most memory, in bytes, that FFmpeg may ask for at once. The picture of an 8K video fits.
+const MAX_ALLOC: u32 = 256 * 1024 * 1024;
+
+/// Four times [`PROXY_MAX_HEIGHT`](vc_core::preview::PROXY_MAX_HEIGHT): no film is that wide.
+const PROXY_MAX_WIDTH: u32 = 2160;
+
 /// The filters that turn HDR or wide-gamut video into normal video (BT.709), if it needs any:
 /// the 8 bits of a proxy hold neither, and not every webview shows them right.
 fn to_normal_colors(video: Option<&VideoProps>, tone_mapping: bool) -> Option<String> {
@@ -72,10 +78,13 @@ pub fn proxy_args(
     let lead = video_lead(media).map(|seconds| format!("{seconds:.6}"));
 
     // `-y`: `build` has created the file already, which FFmpeg writes over without a question.
-    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error", "-y", "-i"]
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error", "-y"]
         .map(str::to_owned)
         .into();
-    args.push(source);
+    // `aresample` below makes the silence for a whole gap at once, which takes gigabytes for an
+    // hour. With this much it fills about ten minutes of one, and the sound then comes too early.
+    args.extend(["-max_alloc".to_owned(), MAX_ALLOC.to_string()]);
+    args.extend(["-i".to_owned(), source]);
     for stream in [video, audio].into_iter().flatten() {
         args.extend(["-map".to_owned(), format!("0:{}", stream.index)]);
     }
@@ -86,8 +95,12 @@ pub fn proxy_args(
     match video {
         Some(video) => {
             let height = proxy_height(video.video.as_ref().map_or(0, |props| props.height));
-            // `-2`: the width follows the height, rounded to an even number as 4:2:0 needs.
-            let scale = format!("scale=-2:{height}");
+            // The width follows the height, as an even number, which 4:2:0 needs. It has a limit of
+            // its own, since every frame may have another shape.
+            let scale = format!(
+                "scale=w={PROXY_MAX_WIDTH}:h={height}:\
+                 force_original_aspect_ratio=decrease:force_divisible_by=2"
+            );
             let filters: Vec<String> = lead
                 .as_ref()
                 .map(|lead| format!("setpts=PTS-round({lead}/TB)"))
@@ -97,6 +110,9 @@ pub fn proxy_args(
                 .chain(to_normal_colors(video.video.as_ref(), tone_mapping))
                 .collect();
             add(&["-c:v", "libx264", "-preset", "veryfast", "-crf", "28"]);
+            // Until the first sound comes, FFmpeg keeps the encoded picture in memory, where
+            // `-fs` does not count it. This bounds how much that is per second.
+            add(&["-maxrate", "4M", "-bufsize", "8M"]);
             add(&["-vf", &filters.join(","), "-pix_fmt", "yuv420p"]);
             // INVARIANT: `-g 12` and `-fps_mode passthrough` are what make the timecode true.
             // Passthrough keeps every frame of the source with its own time, so frame N of the
@@ -125,7 +141,12 @@ pub fn proxy_args(
     // `-progress pipe:1` prints the lines `build` reads with `progress::out_time` on stdout;
     // `-nostats` and `-v error` keep stderr for the reason of a failure alone.
     add(&["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]);
-    // FFmpeg ends well when it reaches this size; `build` takes it for the failure it is.
+    // FFmpeg ends well when it reaches this length or size; `build` takes it for the failure it is.
+    // INVARIANT: more than the length at which `build` gives up, or a proxy that was cut off here
+    // would pass for a whole one. `build` cannot do without: FFmpeg says nothing about its
+    // progress until the first sound comes.
+    let max_duration = format!("{:.3}", proxy_max_duration(media.duration) + 1.0);
+    add(&["-t", &max_duration]);
     let max_bytes = proxy_max_bytes(media.duration).to_string();
     // The format is named because the part file's name does not end in `.mp4`.
     add(&["-fs", &max_bytes, "-f", "mp4"]);
@@ -204,7 +225,7 @@ pub fn build(
         let Some(time) = progress::out_time(line) else {
             return;
         };
-        if max_duration.is_some_and(|max| time > max) {
+        if time > max_duration {
             too_long = true;
             cancel.cancel();
             return;
@@ -332,6 +353,10 @@ mod tests {
             PathBuf::from(path)
         }
     }
+
+    /// How the picture of a source of 540 lines or more is scaled.
+    const SCALED: &str =
+        "scale=w=2160:h=540:force_original_aspect_ratio=decrease:force_divisible_by=2";
 
     fn file_arg(path: &Path) -> String {
         format!("file:{}", path.to_str().unwrap())
@@ -475,6 +500,7 @@ mod tests {
             "-nostdin",
             "-v", "error",
             "-y",
+            "-max_alloc", "268435456",
             "-i", &input,
             "-map", "0:0",
             "-map", "0:1",
@@ -485,7 +511,9 @@ mod tests {
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-crf", "28",
-            "-vf", "scale=-2:540",
+            "-maxrate", "4M",
+            "-bufsize", "8M",
+            "-vf", SCALED,
             "-pix_fmt", "yuv420p",
             "-g", "12",
             "-fps_mode", "passthrough",
@@ -496,6 +524,7 @@ mod tests {
             "-movflags", "+faststart",
             "-progress", "pipe:1",
             "-nostats",
+            "-t", "8.200",
             "-fs", "67108864",
             "-f", "mp4",
             &output,
@@ -537,6 +566,7 @@ mod tests {
             "-nostdin",
             "-v", "error",
             "-y",
+            "-max_alloc", "268435456",
             "-i", &input,
             "-map", "0:0",
             "-sn",
@@ -546,7 +576,9 @@ mod tests {
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-crf", "28",
-            "-vf", "scale=-2:540",
+            "-maxrate", "4M",
+            "-bufsize", "8M",
+            "-vf", SCALED,
             "-pix_fmt", "yuv420p",
             "-g", "12",
             "-fps_mode", "passthrough",
@@ -554,6 +586,7 @@ mod tests {
             "-movflags", "+faststart",
             "-progress", "pipe:1",
             "-nostats",
+            "-t", "8.200",
             "-fs", "67108864",
             "-f", "mp4",
             &output,
@@ -578,6 +611,7 @@ mod tests {
             "-nostdin",
             "-v", "error",
             "-y",
+            "-max_alloc", "268435456",
             "-i", &input,
             "-map", "0:0",
             "-sn",
@@ -592,6 +626,7 @@ mod tests {
             "-movflags", "+faststart",
             "-progress", "pipe:1",
             "-nostats",
+            "-t", "8.200",
             "-fs", "67108864",
             "-f", "mp4",
             &output,
@@ -608,7 +643,7 @@ mod tests {
 
             assert_eq!(
                 value_after(&args, "-vf"),
-                format!("scale=-2:{}", proxy_height(height)),
+                SCALED.replace("540", &proxy_height(height).to_string()),
                 "{height}"
             );
         }
@@ -644,7 +679,7 @@ mod tests {
 
             assert_eq!(
                 value_after(&args, "-vf"),
-                format!("setpts=PTS-round({lead}/TB),scale=-2:540")
+                format!("setpts=PTS-round({lead}/TB),{SCALED}")
             );
             assert_eq!(
                 value_after(&args, "-af"),
@@ -671,7 +706,7 @@ mod tests {
         ] {
             let args = args_for(&film);
 
-            assert_eq!(value_after(&args, "-vf"), "scale=-2:540", "{film:?}");
+            assert_eq!(value_after(&args, "-vf"), SCALED, "{film:?}");
             assert_eq!(value_after(&args, "-af"), "aresample=async=1", "{film:?}");
         }
     }
@@ -685,8 +720,10 @@ mod tests {
         film
     }
 
-    const PALE_BUT_RIGHT: &str =
-        "scale=-2:540,colorspace=all=bt709:ispace=bt2020ncl:iprimaries=bt2020:itrc=bt2020-10";
+    /// The value after `-vf` for wide-gamut video, and for HDR without tone mapping.
+    fn pale_but_right() -> String {
+        format!("{SCALED},colorspace=all=bt709:ispace=bt2020ncl:iprimaries=bt2020:itrc=bt2020-10")
+    }
 
     #[test]
     fn hdr_is_tone_mapped_by_an_ffmpeg_that_can() {
@@ -697,12 +734,15 @@ mod tests {
                 assert_eq!(
                     value_after(&args_with(&film, true), "-vf"),
                     format!(
-                        "scale=-2:540,zscale=tin={transfer}:pin=bt2020:min=bt2020nc:t=linear:\
+                        "{SCALED},zscale=tin={transfer}:pin=bt2020:min=bt2020nc:t=linear:\
                          npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,\
                          zscale=t=bt709:m=bt709:r=tv"
                     )
                 );
-                assert_eq!(value_after(&args_with(&film, false), "-vf"), PALE_BUT_RIGHT);
+                assert_eq!(
+                    value_after(&args_with(&film, false), "-vf"),
+                    pale_but_right()
+                );
             }
         }
     }
@@ -713,7 +753,7 @@ mod tests {
             for transfer in [Some("bt2020-10"), Some("bt709"), None] {
                 let film = colored(transfer, Some("bt2020"));
                 let args = args_with(&film, tone_mapping);
-                assert_eq!(value_after(&args, "-vf"), PALE_BUT_RIGHT, "{transfer:?}");
+                assert_eq!(value_after(&args, "-vf"), pale_but_right(), "{transfer:?}");
             }
             for film in [
                 colored(None, None),
@@ -721,7 +761,7 @@ mod tests {
                 colored(Some("smpte170m"), Some("smpte170m")),
             ] {
                 let args = args_with(&film, tone_mapping);
-                assert_eq!(value_after(&args, "-vf"), "scale=-2:540", "{film:?}");
+                assert_eq!(value_after(&args, "-vf"), SCALED, "{film:?}");
             }
         }
     }
