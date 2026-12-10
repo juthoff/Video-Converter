@@ -47,6 +47,11 @@ pub struct ThumbnailsFailed {
 /// The cache folder for the thumbnails of `source`, named after its path, size and
 /// modification time: a file that changed gets a new folder.
 pub fn thumbs_dir(cache_dir: &Path, source: &Path) -> Result<PathBuf, CommandError> {
+    Ok(cache_dir.join(THUMBS_DIR).join(source_key(source)?))
+}
+
+/// The name everything cached for `source` goes by: its `vc_core::preview::cache_key`.
+pub(crate) fn source_key(source: &Path) -> Result<String, CommandError> {
     let file = fs::metadata(source)?;
     let modified_ms = file
         .modified()
@@ -56,8 +61,11 @@ pub fn thumbs_dir(cache_dir: &Path, source: &Path) -> Result<PathBuf, CommandErr
         .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
-    let key = cache_key(&source.to_string_lossy(), file.len(), modified_ms);
-    Ok(cache_dir.join(THUMBS_DIR).join(key))
+    Ok(cache_key(
+        &source.to_string_lossy(),
+        file.len(),
+        modified_ms,
+    ))
 }
 
 /// The thumbnails of `source`: from the cache when they are there, otherwise made now with
