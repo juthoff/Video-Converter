@@ -28,6 +28,7 @@ use crate::settings_store::SettingsStore;
 use crate::thumbnails::{ThumbnailsFailed, ThumbnailsReady};
 use crate::toolchain::ToolchainCache;
 
+pub mod cover;
 pub mod error;
 pub mod import;
 pub mod keyed_worker;
@@ -402,6 +403,28 @@ async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSour
     .await?
 }
 
+/// Looks for a cover picture beside the file at `path` (`cover.jpg` and the like) and returns
+/// its path, or nothing when the folder has none. The picture is let into the asset
+/// protocol's scope, that one file, so that the webview can show it.
+#[tauri::command]
+async fn find_cover(app: tauri::AppHandle, path: String) -> Result<Option<String>, CommandError> {
+    full_path(&path)?;
+    blocking("The search for a cover", move || {
+        let Some(found) = cover::find_cover(Path::new(&path)) else {
+            return Ok(None);
+        };
+        // FIXME(#78): like `open_preview`, this takes any full path from the webview.
+        app.asset_protocol_scope()
+            .allow_file(&found)
+            .map_err(|error| {
+                CommandError::internal("The cover could not be opened.")
+                    .with_detail(error.to_string())
+            })?;
+        Ok(Some(found.to_string_lossy().into_owned()))
+    })
+    .await?
+}
+
 /// Says that the proxy of the file at `path` is no longer wanted. Work on it stops and
 /// nothing is left in the cache.
 #[tauri::command]
@@ -557,7 +580,8 @@ pub fn run() {
             request_thumbnails,
             cancel_thumbnails,
             open_preview,
-            cancel_preview
+            cancel_preview,
+            find_cover
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Video Converter")
