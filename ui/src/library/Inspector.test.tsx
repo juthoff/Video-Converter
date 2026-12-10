@@ -61,6 +61,25 @@
  *     picture: labels and value of the File group's rows, `src`, `alt`, class, `decoding` and
  *     the `dd` that holds the `img`, number of `.inspector-cover` elements. (That a file
  *     without a cover has no Cover row is also pinned by the File group of 1 and 7.)
+ *
+ * Bounds (a file can hold any number of tags, chapters and streams, and values of any length)
+ * 17. Of 500 tags of the file, chapters, streams, or tags of one stream, all are shown and
+ *     nothing says that there are more: labels or texts of the items, number of `.inspector-more`
+ *     elements.
+ * 18. Of 501, the first 500 are shown in order, and a paragraph of class `inspector-more` right
+ *     after that list says "and 1 more": labels or texts of the items, document order of group
+ *     headings, lists and such paragraphs, the paragraphs' text, tag name and ancestors.
+ * 19. Each stream's tags are counted for themselves, after its own rows: labels and values of
+ *     two streams, document order as in 18.
+ * 20. The number of what is left out is written in US English: "and 1,000 more".
+ * 21. A text of 2,000 characters is shown whole, and of one of 2,001 the first 2,000 followed by
+ *     "…": exact text of a value of the file, of a stream, of the value and the key of a tag of
+ *     either, and of a chapter's title.
+ * 22. The cut never leaves half of an emoji: one across it is left out whole, one that ends at
+ *     it is kept: exact text of a tag's value.
+ * 23. A file with 100,000 tags and one tag value of 1 MB shows 500 tags, the value cut off and
+ *     "and 99,500 more": number of `dt` elements in the Tags group, length of the value, text of
+ *     the paragraph.
  */
 import { act, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -1003,6 +1022,256 @@ describe("Inspector cover", () => {
 
     expect(fileGroup(inspector()).rows.map(([label]) => label)).not.toContain("Cover");
     expect(inspector().querySelectorAll(".inspector-cover")).toHaveLength(0);
+  });
+});
+
+describe("Inspector bounds", () => {
+  /** `count` of what `make` makes of 1, 2, 3 … */
+  function many<T>(count: number, make: (number: number) => T): T[] {
+    return Array.from({ length: count }, (_, index) => make(index + 1));
+  }
+
+  const tag = (number: number): Tag => ({ key: `key ${number}`, value: `value ${number}` });
+
+  /** Shows a file with as little known as the model allows, and `known`. */
+  function inspectMedia(known: Partial<MediaInfo>) {
+    backend.probeFile = () => Promise.resolve({ ...MINIMAL, streams: [], ...known });
+    return inspect(CLIP);
+  }
+
+  /** The group headings, the lists (as "list") and the texts about more, in document order. */
+  function outline(region: HTMLElement) {
+    return Array.from(region.querySelectorAll("h3, dl, ol, .inspector-more"), (element) =>
+      element.matches("dl, ol") ? "list" : element.textContent,
+    );
+  }
+
+  /** The paragraphs that say there is more. */
+  function mores(region: HTMLElement) {
+    return Array.from(region.querySelectorAll(".inspector-more"));
+  }
+
+  /** `text` with a long run of "a" as its length, so that a failure can be read: "a×1999 b". */
+  function compact(text: string | null | undefined) {
+    return text?.replace(/a{100,}/g, (run) => `a×${run.length} `);
+  }
+
+  /** The exact text of the `dd` behind the `dt` labelled `label`. */
+  function valueOf(region: HTMLElement, label: string) {
+    const term = Array.from(region.querySelectorAll("dt")).find(
+      (candidate) => candidate.textContent === label,
+    );
+    if (term === undefined) throw new Error(`there is no row "${label.slice(0, 40)}"`);
+    return term.nextElementSibling?.textContent;
+  }
+
+  /** What can be more than is shown: how a file gets `count` of it, and what is then read. */
+  const LISTS: {
+    name: string;
+    media: (count: number) => Partial<MediaInfo>;
+    /** The items shown, in document order. */
+    shown: (region: HTMLElement) => (string | null | undefined)[];
+    /** The text of item `number`. */
+    item: (number: number) => string;
+    /** What the region's outline ends with when there is one item more than is shown. */
+    end: string[];
+  }[] = [
+    {
+      name: "tags of the file",
+      media: (count) => ({ tags: many(count, tag) }),
+      shown: (region) =>
+        groups(region)
+          .find((each) => each.heading === "Tags")!
+          .rows.map(([label]) => label),
+      item: (number) => `key ${number}`,
+      end: ["Tags", "list", "and 1 more"],
+    },
+    {
+      name: "chapters",
+      media: (count) => ({
+        chapters: many(count, (number) => ({ start: 0, end: 1, title: `Chapter ${number}` })),
+      }),
+      shown: (region) =>
+        within(region)
+          .getAllByRole("listitem")
+          .map((item) => item.textContent),
+      item: (number) => `0:00 – 0:01 Chapter ${number}`,
+      end: ["Chapters", "list", "and 1 more"],
+    },
+    {
+      name: "streams",
+      media: (count) => ({
+        streams: many(count, (number) => bareStream(number, "subtitle", "subrip")),
+      }),
+      shown: (region) =>
+        groups(region)
+          .map((each) => each.heading)
+          .filter((heading) => heading.startsWith("Stream ")),
+      item: (number) => `Stream ${number}: Subtitle`,
+      end: ["Stream 500: Subtitle", "list", "and 1 more"],
+    },
+    {
+      name: "tags of a stream",
+      media: (count) => ({
+        streams: [{ ...bareStream(0, "subtitle", null), tags: many(count, tag) }],
+      }),
+      shown: (region) =>
+        groups(region)
+          .find((each) => each.heading === "Stream 0: Subtitle")!
+          // Without "Encrypted", the one row of the stream itself.
+          .rows.slice(1)
+          .map(([label]) => label),
+      item: (number) => `key ${number}`,
+      end: ["Stream 0: Subtitle", "list", "and 1 more"],
+    },
+  ];
+
+  it.each(LISTS)("shows all of 500 $name", async ({ media, shown, item }) => {
+    const region = await inspectMedia(media(500));
+
+    expect(shown(region)).toEqual(many(500, item));
+    expect(mores(region)).toEqual([]);
+  });
+
+  it.each(LISTS)(
+    "shows the first 500 of 501 $name and says that there is 1 more",
+    async ({ media, shown, item, end }) => {
+      const region = await inspectMedia(media(501));
+
+      expect(shown(region)).toEqual(many(500, item));
+      expect(outline(region).slice(-3)).toEqual(end);
+      expect(mores(region)).toHaveLength(1);
+      expect(mores(region)[0]?.tagName).toBe("P");
+      expect(mores(region)[0]?.closest("dl, ol")).toBeNull();
+    },
+  );
+
+  it("counts the tags of each stream for themselves", async () => {
+    const region = await inspectMedia({
+      streams: [
+        { ...bareStream(0, "audio", "opus"), title: "Long", tags: many(502, tag) },
+        { ...bareStream(1, "audio", "opus"), title: "Short", tags: many(2, tag) },
+      ],
+      tags: many(1, tag),
+    });
+
+    expect(outline(region)).toEqual([
+      "File",
+      "list",
+      "Stream 0: Audio",
+      "list",
+      "and 2 more",
+      "Stream 1: Audio",
+      "list",
+      "Tags",
+      "list",
+    ]);
+    const [, long, short] = groups(region);
+    // The stream's own rows do not count: Codec, Title and Encrypted.
+    expect(long?.rows).toHaveLength(3 + 500);
+    expect(long?.rows.slice(0, 3).map(([label]) => label)).toEqual(["Codec", "Title", "Encrypted"]);
+    expect(long?.rows.at(-1)).toEqual(["key 500", "value 500"]);
+    expect(short?.rows.slice(3)).toEqual([
+      ["key 1", "value 1"],
+      ["key 2", "value 2"],
+    ]);
+  });
+
+  it("writes the number of what is left out in US English", async () => {
+    const region = await inspectMedia({ tags: many(1500, tag) });
+
+    expect(mores(region).map((more) => more.textContent)).toEqual(["and 1,000 more"]);
+  });
+
+  /** Where a text of any length can come from, and where its exact text is then read. */
+  const TEXTS: {
+    name: string;
+    media: (text: string) => Partial<MediaInfo>;
+    read: (region: HTMLElement) => string | null | undefined;
+  }[] = [
+    {
+      name: "a value of the file",
+      media: (container) => ({ container }),
+      read: (region) => valueOf(region, "Container"),
+    },
+    {
+      name: "a stream's value",
+      media: (title) => ({ streams: [{ ...bareStream(0, "audio", "opus"), title }] }),
+      read: (region) => valueOf(region, "Title"),
+    },
+    {
+      name: "the value of a file's tag",
+      media: (value) => ({ tags: [{ key: "comment", value }] }),
+      read: (region) => valueOf(region, "comment"),
+    },
+    {
+      name: "the key of a file's tag",
+      media: (key) => ({ tags: [{ key, value: "its value" }] }),
+      read: (region) => Array.from(region.querySelectorAll("dt")).at(-1)?.textContent,
+    },
+    {
+      name: "the value of a stream's tag",
+      media: (value) => ({
+        streams: [{ ...bareStream(0, "audio", "opus"), tags: [{ key: "comment", value }] }],
+      }),
+      read: (region) => valueOf(region, "comment"),
+    },
+    {
+      name: "the key of a stream's tag",
+      media: (key) => ({
+        streams: [{ ...bareStream(0, "audio", "opus"), tags: [{ key, value: "its value" }] }],
+      }),
+      read: (region) => Array.from(region.querySelectorAll("dt")).at(-1)?.textContent,
+    },
+    {
+      name: "a chapter's title",
+      media: (title) => ({ chapters: [{ start: 0, end: 1, title }] }),
+      read: (region) =>
+        within(region)
+          .getByRole("listitem")
+          .textContent?.replace(/^0:00 – 0:01 /, ""),
+    },
+  ];
+
+  it.each(TEXTS)("shows $name whole up to 2,000 characters and cut off beyond", async ({ media, read }) => {
+    // Ends unlike it begins, so that a cut at the wrong end would show.
+    const longest = `${"a".repeat(1999)}b`;
+    backend.probeFile = (path) =>
+      Promise.resolve({
+        ...MINIMAL,
+        streams: [],
+        ...media(path === CLIP ? longest : `${longest}c`),
+      });
+
+    const whole = await inspect(CLIP, [CLIP, MOVIE]);
+    expect(compact(read(whole))).toBe("a×1999 b");
+
+    select(MOVIE);
+    expect(compact(read(inspector()))).toBe("a×1999 b…");
+  });
+
+  // An emoji is two of the 2,000 characters, as JavaScript counts them.
+  it.each([
+    ["leaves out an emoji that the cut would split", `${"a".repeat(1999)}😀bc`, "a×1999 …"],
+    ["keeps an emoji that ends at the cut", `${"a".repeat(1998)}😀bc`, "a×1998 😀…"],
+  ])("%s", async (_name, value, expected) => {
+    const region = await inspectMedia({ tags: [{ key: "comment", value }] });
+
+    expect(compact(valueOf(region, "comment"))).toBe(expected);
+  });
+
+  it("shows 500 of 100,000 tags, and the start of one that is 1 MB long", { timeout: 60_000 }, async () => {
+    const tags = [{ key: "lyrics", value: "a".repeat(1024 ** 2) }, ...many(99_999, tag)];
+
+    const region = await inspectMedia({ tags });
+
+    // This file has no streams, and its File group only this one row: all others are tags.
+    const terms = Array.from(region.querySelectorAll("dt")).filter(
+      (term) => term.textContent !== "Container",
+    );
+    expect(terms.length).toBe(500);
+    expect(compact(valueOf(region, "lyrics"))).toBe("a×2000 …");
+    expect(mores(region).map((more) => more.textContent)).toEqual(["and 99,500 more"]);
   });
 });
 

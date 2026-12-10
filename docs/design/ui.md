@@ -112,7 +112,9 @@ selected.
 
 The inspector shows the file, each stream, the tags and the chapters. A technical value is
 shown as the file has it, with what it means in plain words next to it, for example
-`ac3 (Dolby Digital)` or `5.1(side) (Surround 5.1)`. For a file that could not be read it shows
+`ac3 (Dolby Digital)` or `5.1(side) (Surround 5.1)`. So that no
+file can freeze the window, only the first 500 streams, chapters and tags of a list are shown,
+followed by "and 1,200 more", and a text is cut after 2,000 characters. For a file that could not be read it shows
 the reason and what FFmpeg said.
 
 Each row starts with a small picture: a frame from the video, or the cover when a file named

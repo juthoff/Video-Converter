@@ -416,6 +416,11 @@ button {
   margin: 0;
 }
 
+.inspector-more {
+  margin: 4px 0 0;
+  color: var(--muted);
+}
+
 .inspector-chapters {
   margin: 0;
   padding-left: 2em;

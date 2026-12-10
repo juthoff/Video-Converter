@@ -28,6 +28,28 @@ function yesNo(value: boolean): string {
   return value ? "Yes" : "No";
 }
 
+/**
+ * How many streams, chapters and tags of one list are shown, and how much of one text. A file
+ * can hold far more than anybody reads, and a window that renders it all would freeze. No real
+ * file comes near either number.
+ */
+const MAX_ITEMS = 500;
+const MAX_LENGTH = 2000;
+
+/** Text from the file, cut when it is very long. */
+function cut(text: string): string {
+  if (text.length <= MAX_LENGTH) return text;
+  // A character outside the basic plane is two units long: half of one is not shown.
+  return `${text.slice(0, MAX_LENGTH).replace(/[\uD800-\uDBFF]$/, "")}…`;
+}
+
+/** Says how many items of a list of `count` are not shown. Nothing when all of them are. */
+function More({ count }: { count: number }) {
+  if (count <= MAX_ITEMS) return null;
+  const rest = (count - MAX_ITEMS).toLocaleString("en-US");
+  return <p className="inspector-more">and {rest} more</p>;
+}
+
 /** A label and its value. `null` is a value the file does not give: the row is left out. */
 type Property = [label: string, value: string | ReactElement | null];
 
@@ -39,10 +61,10 @@ function Properties({ rows }: { rows: Property[] }) {
       {rows.map(
         ([label, value], index) =>
           value !== null && (
-            // The index is part of the key: tags of a file may repeat a key.
-            <div key={`${index}-${label}`}>
-              <dt>{label}</dt>
-              <dd>{value}</dd>
+            // Not the label: tags of a file may repeat a key, and one can be very long.
+            <div key={index}>
+              <dt>{cut(label)}</dt>
+              <dd>{typeof value === "string" ? cut(value) : value}</dd>
             </div>
           ),
       )}
@@ -72,6 +94,10 @@ function fileRows(media: MediaInfo): Property[] {
     ["Fast start", media.mp4Layout === null ? null : yesNo(media.mp4Layout.faststart)],
     ["Fragmented", media.mp4Layout === null ? null : yesNo(media.mp4Layout.fragmented)],
   ];
+}
+
+function tagRows(tags: MediaInfo["tags"]): Property[] {
+  return tags.slice(0, MAX_ITEMS).map((tag) => [tag.key, tag.value]);
 }
 
 function streamRows(stream: MediaStream): Property[] {
@@ -104,8 +130,7 @@ function streamRows(stream: MediaStream): Property[] {
       ["Sample rate", audio.sampleRate === null ? null : formatSampleRate(audio.sampleRate)],
     );
   }
-  for (const tag of stream.tags) rows.push([tag.key, tag.value]);
-  return rows;
+  return [...rows, ...tagRows(stream.tags)];
 }
 
 /**
@@ -130,26 +155,30 @@ function Contents({ media, cover }: { media: MediaInfo; cover: LibraryEntry["cov
       <Group heading="File">
         <Properties rows={[...fileRows(media), ["Cover", cover && <Cover cover={cover} />]]} />
       </Group>
-      {media.streams.map((stream) => (
+      {media.streams.slice(0, MAX_ITEMS).map((stream) => (
         <Group key={stream.index} heading={`Stream ${stream.index}: ${kindLabel(stream.kind)}`}>
           <Properties rows={streamRows(stream)} />
+          <More count={stream.tags.length} />
         </Group>
       ))}
+      <More count={media.streams.length} />
       {media.tags.length > 0 && (
         <Group heading="Tags">
-          <Properties rows={media.tags.map((tag) => [tag.key, tag.value])} />
+          <Properties rows={tagRows(media.tags)} />
+          <More count={media.tags.length} />
         </Group>
       )}
       {media.chapters.length > 0 && (
         <Group heading="Chapters">
           <ol className="inspector-chapters">
-            {media.chapters.map((chapter, index) => (
+            {media.chapters.slice(0, MAX_ITEMS).map((chapter, index) => (
               <li key={index}>
                 {formatDuration(chapter.start)} – {formatDuration(chapter.end)}
-                {chapter.title !== null && ` ${chapter.title}`}
+                {chapter.title !== null && ` ${cut(chapter.title)}`}
               </li>
             ))}
           </ol>
+          <More count={media.chapters.length} />
         </Group>
       )}
     </>
