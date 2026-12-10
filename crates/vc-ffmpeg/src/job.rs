@@ -177,6 +177,14 @@ fn run_until(
     let lines = on_line
         .is_some()
         .then(|| lines_in_background(child.stdout.take()));
+    let stop = |child: &mut Child| {
+        stop(child);
+        // Of a launcher and the FFmpeg it started only the launcher was collected. The other
+        // has ended when its pipe closes, and Windows lets nobody remove its file before.
+        if cfg!(windows) {
+            let _ = stderr.recv_timeout(OUTPUT_GRACE);
+        }
+    };
     let status = loop {
         if let (Some(lines), Some(on_line)) = (&lines, on_line.as_mut()) {
             // Only what is there already, and not more than the channel holds: the checks below
@@ -245,11 +253,36 @@ fn tail(text: &str, max: usize) -> &str {
         .map_or("", |(at, _)| &text[at..])
 }
 
-/// Ends a job that is no longer wanted and collects it, so that it does not linger.
-fn stop(child: &mut Child) {
+/// Ends a process that is no longer wanted and collects it, so that it does not linger.
+pub(crate) fn stop(child: &mut Child) {
+    // INVARIANT: before the process itself, which what it started can only be found through.
+    end_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// On Windows: ends the process `id` with all that it started. The `ffmpeg.exe` of Chocolatey
+/// and Scoop is a launcher, and the FFmpeg it starts does not end with it. What cannot be ended
+/// so is left to the caller.
+#[cfg(windows)]
+fn end_tree(id: u32) {
+    // By its full path: not from the current folder or `PATH`.
+    let Some(windows) = std::env::var_os("SystemRoot") else {
+        return;
+    };
+    let mut command = Command::new(Path::new(&windows).join(r"System32\taskkill.exe"));
+    command
+        .args(["/T", "/F", "/PID", &id.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_process(&mut command, Priority::Normal);
+    let _ = command.status();
+}
+
+/// Elsewhere FFmpeg is started directly, or through a program that becomes it.
+#[cfg(not(windows))]
+fn end_tree(_id: u32) {}
 
 /// Reads `pipe` to its end on a thread of its own and hands over the text when done.
 fn read_in_background<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<String> {

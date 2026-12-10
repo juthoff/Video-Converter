@@ -49,9 +49,9 @@ jobs:
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
         # Chocolatey puts a launcher named ffmpeg.exe on PATH, which starts the real program
-        # as a process of its own. Stopping the launcher does not stop that one, so the tests
-        # that cancel a job would see FFmpeg still writing. The real program goes first on
-        # PATH, which is also how the app runs its own FFmpeg: directly.
+        # as a process of its own. The real program goes first on PATH, which is also how the
+        # app runs its own FFmpeg: directly. That a launcher works too is tested on purpose,
+        # in crates/vc-ffmpeg/tests/launcher.rs.
         run: |
           choco install ffmpeg --no-progress -y
           $bin = "C:\ProgramData\chocolatey\lib\ffmpeg\tools\ffmpeg\bin"
