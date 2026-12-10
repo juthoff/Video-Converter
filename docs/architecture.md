@@ -299,8 +299,8 @@ The Editor plays the file that was opened from the Library. Why it works this wa
 | Open | `open_preview(path)` in the shell | The file is read again with ffprobe, and `vc_core::preview::playback` decides: play it as it is, or through a proxy |
 | Direct | shell | That one file is added to the asset protocol's scope; the answer is `{ kind: "direct", path }` |
 | Proxy in the cache | shell | The answer is `{ kind: "proxy", path, reason }` with the proxy file |
-| Proxy to make | proxy worker | The answer has no path. `vc_ffmpeg::proxy::build` runs FFmpeg at low priority; the UI gets `proxy://progress`, then `proxy://ready` or `proxy://failed` |
-| Cancel | `cancel_preview(path)` | FFmpeg is stopped and the unfinished file removed. No event follows |
+| Proxy to make | proxy worker | The answer has no path, and a `ticket`. `vc_ffmpeg::proxy::build` runs FFmpeg at low priority; the UI gets `proxy://progress`, then `proxy://ready` or `proxy://failed` |
+| Cancel | `cancel_preview(path, ticket)` | FFmpeg is stopped and the unfinished file removed, unless the file was opened again since: that opening has a newer ticket and waits for the same proxy. No event follows |
 
 - A file is played directly only when it is in the MP4 family with 8-bit 4:2:0 H.264 and AAC
   or MP3. The reason for a proxy (video codec, pixel format, audio codec or container) goes to

@@ -30,6 +30,7 @@ use crate::guard::is_app_url;
 use crate::import::Expanded;
 use crate::keyed_worker::KeyedWorker;
 use crate::preview::{PreviewKind, PreviewSource, ProxyFailed, ProxyProgress, ProxyReady};
+use crate::proxy_queue::ProxyQueue;
 use crate::settings_store::SettingsStore;
 use crate::thumbnails::{ThumbnailsFailed, ThumbnailsReady};
 use crate::toolchain::ToolchainCache;
@@ -42,6 +43,7 @@ pub mod import;
 pub mod keyed_worker;
 pub mod logging;
 pub mod preview;
+pub mod proxy_queue;
 pub mod settings_store;
 pub mod thumbnails;
 pub mod toolchain;
@@ -411,7 +413,7 @@ fn toolchain(app: &tauri::AppHandle) -> Result<Toolchain, CommandError> {
 /// The worker that makes preview proxies, one file at a time. Its payload is what the file
 /// holds. It is apart from the thumbnail worker, so that a proxy, which takes minutes for a
 /// film, does not keep the Library's pictures waiting.
-struct ProxyWorker(KeyedWorker<MediaInfo>);
+struct ProxyWorker(ProxyQueue<MediaInfo>);
 
 /// Starts the proxy worker. Like the thumbnail worker it answers through events.
 fn start_proxy_worker(app: &tauri::App) {
@@ -453,7 +455,7 @@ fn start_proxy_worker(app: &tauri::App) {
             }
         }
     });
-    app.manage(ProxyWorker(worker));
+    app.manage(ProxyWorker(ProxyQueue::new(worker)));
 }
 
 /// Makes the proxy of `source` in the app's cache directory.
@@ -493,7 +495,7 @@ async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSour
             timeout: PROBE_TIMEOUT,
         };
         let media = probe(&toolchain(&app)?.ffprobe.path, &runner, source)?;
-        let found = preview::source_for(&cache_dir(&app)?, source, &media)?;
+        let mut found = preview::source_for(&cache_dir(&app)?, source, &media)?;
         match (found.kind, &found.path) {
             // Apart from what was dropped, the webview may load files of the cache only. A file
             // that is played as it is is let in here, this one file, until the app ends.
@@ -506,9 +508,8 @@ async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSour
                     })?;
             }
             (PreviewKind::Proxy, None) => {
-                // Refused when the proxy is already waiting or in work: the events of that
-                // build answer this opening too.
-                app.state::<ProxyWorker>().0.submit(path.clone(), media);
+                let ticket = app.state::<ProxyWorker>().0.request(path.clone(), media);
+                found.ticket = Some(ticket);
             }
             (PreviewKind::Proxy, Some(_)) => {}
         }
@@ -565,11 +566,11 @@ async fn small_cover(app: tauri::AppHandle, path: String) -> Result<Option<Strin
     Ok(copy.map(|copy| copy.to_string_lossy().into_owned()))
 }
 
-/// Says that the proxy of the file at `path` is no longer wanted. Work on it stops and
-/// nothing is left in the cache.
+/// Says that the opening of `path` that got `ticket` no longer wants the proxy. Unless the file
+/// was opened again since, work on it stops and nothing is left in the cache.
 #[tauri::command]
-fn cancel_preview(worker: tauri::State<'_, ProxyWorker>, path: String) {
-    worker.0.cancel(&path);
+fn cancel_preview(worker: tauri::State<'_, ProxyWorker>, path: String, ticket: u64) {
+    worker.0.cancel(&path, ticket);
 }
 
 /// Asks for the poster and the thumbnail strip of the file at `path`. `duration` is its

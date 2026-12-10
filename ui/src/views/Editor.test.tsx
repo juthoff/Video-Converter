@@ -42,7 +42,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       return { files: args.paths, leftOut: null, skippedDeep: false, maxFiles: 10000, maxDepth: 16 };
     }
     if (command === "probe_file") return probed;
-    if (command === "open_preview") return { kind: "direct", path: args.path, reason: null };
+    if (command === "open_preview") return { kind: "direct", path: args.path, reason: null, ticket: null };
     // Thumbnails and previews are asked for and cancelled without an answer.
     if (command === "request_thumbnails" || command === "cancel_thumbnails") return null;
     if (command === "cancel_preview") return null;

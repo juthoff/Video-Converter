@@ -30,9 +30,15 @@ export function Preview({ path, media }: { path: string; media: MediaInfo }) {
   const [state, setState] = useState<State>({ phase: "opening" });
   // Counted up by "Build preview" to run the effect below again for the same file.
   const [attempt, setAttempt] = useState(0);
-  // Whether the backend is making a proxy for `path` that nobody cancelled yet. A ref: the
-  // effect's cleanup needs the value of now, not the one of the render it was created in.
-  const building = useRef(false);
+  // The ticket of the proxy that the backend is making for `path` and that nobody cancelled yet.
+  // A ref: the effect's cleanup needs the value of now, not the one of the render it was created
+  // in.
+  const building = useRef<number | null>(null);
+  const stopBuilding = (at: string) => {
+    const ticket = building.current;
+    building.current = null;
+    if (ticket !== null) cancelPreview(at, ticket).catch(() => undefined);
+  };
 
   useEffect(() => {
     let current = true;
@@ -45,8 +51,11 @@ export function Preview({ path, media }: { path: string; media: MediaInfo }) {
       openPreview(path).then(
         (source) => {
           if (!current) {
-            // Opened for a file that is no longer shown: a proxy just started is not wanted.
-            if (source.path === null) cancelPreview(path).catch(() => undefined);
+            // Opened for a file that is no longer shown: a proxy just started is not wanted,
+            // unless the file is shown again by now. The backend tells that by the ticket.
+            if (source.ticket !== null) {
+              cancelPreview(path, source.ticket).catch(() => undefined);
+            }
             return;
           }
           if (source.path !== null) {
@@ -54,7 +63,7 @@ export function Preview({ path, media }: { path: string; media: MediaInfo }) {
           } else if (source.reason !== null && !settled) {
             // Not over an event that came first: "ready" may have arrived already, and then
             // there is nothing left to show as building, or to cancel later.
-            building.current = true;
+            building.current = source.ticket;
             setState((was) =>
               was.phase === "opening"
                 ? { phase: "building", reason: source.reason as ProxyReason, fraction: null }
@@ -76,11 +85,11 @@ export function Preview({ path, media }: { path: string; media: MediaInfo }) {
         setState((was) => (was.phase === "building" ? { ...was, fraction: event.fraction } : was));
       } else if (event.kind === "ready") {
         settled = true;
-        building.current = false;
+        building.current = null;
         setState({ phase: "playing", src: assetUrl(event.file) });
       } else {
         settled = true;
-        building.current = false;
+        building.current = null;
         setState({ phase: "failed", message: event.error.message });
       }
     }).then(
@@ -101,10 +110,7 @@ export function Preview({ path, media }: { path: string; media: MediaInfo }) {
     return () => {
       current = false;
       stopListening?.();
-      if (building.current) {
-        building.current = false;
-        cancelPreview(path).catch(() => undefined);
-      }
+      stopBuilding(path);
     };
   }, [path, attempt]);
 
@@ -127,8 +133,7 @@ export function Preview({ path, media }: { path: string; media: MediaInfo }) {
           reason={state.reason}
           fraction={state.fraction}
           onCancel={() => {
-            building.current = false;
-            cancelPreview(path).catch(() => undefined);
+            stopBuilding(path);
             setState({ phase: "cancelled" });
           }}
         />

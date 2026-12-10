@@ -424,6 +424,8 @@ export interface PreviewSource {
   path: string | null;
   /** Why a proxy is needed; `null` for `direct`. */
   reason: ProxyReason | null;
+  /** Names this opening to `cancelPreview`; `null` when there is nothing to cancel. */
+  ticket: number | null;
 }
 
 /**
@@ -435,9 +437,12 @@ export function openPreview(path: string): Promise<PreviewSource> {
   return call<PreviewSource>("open_preview", { path });
 }
 
-/** Says that the proxy of the file at `path` is no longer wanted. No event follows. */
-export function cancelPreview(path: string): Promise<void> {
-  return call<void>("cancel_preview", { path });
+/**
+ * Says that the opening of `path` that got `ticket` no longer wants the proxy. No event follows.
+ * Nothing happens when the file was opened again since: the newer opening still wants it.
+ */
+export function cancelPreview(path: string, ticket: number): Promise<void> {
+  return call<void>("cancel_preview", { path, ticket });
 }
 
 /** News about the proxy of the file at `path`. `file` is the finished proxy, for `assetUrl`. */

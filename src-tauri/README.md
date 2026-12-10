@@ -12,6 +12,7 @@ The Tauri shell: it creates the window and connects the UI to the Rust crates.
   cancellable by its key. Preview work runs on it.
 - `src/preview.rs`: what the player is given for a file (the file or its proxy), where proxies
   are cached and what the UI is told while one is made.
+- `src/proxy_queue.rs`: the proxies to make, each cancellable by the newest opening of its file.
 - `src/thumbnails.rs`: where a file's thumbnails are cached and what the UI is told about them.
 - `src/toolchain.rs`: remembers the FFmpeg that was found, so that it is searched for once.
 - `src/logging.rs`: the app log in the OS log directory.

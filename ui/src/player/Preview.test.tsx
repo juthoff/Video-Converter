@@ -26,6 +26,9 @@
  *
  * Leaving
  * 11. Unmounting while the proxy is built cancels it: arguments of `cancel_preview`.
+ * 11a. Left while the file is still being opened, and the same file opened again: the late answer
+ *     cancels with the ticket of the opening that was left, and the proxy still arrives at the
+ *     new one: arguments of `cancel_preview`, bar, Player props.
  * 12. Unmounting a direct preview, one over a cached proxy, one whose proxy became ready, one
  *     that failed, or one already cancelled cancels nothing (more): calls to `cancel_preview`.
  * 13. The proxy events are listened to while mounted and no longer after: handlers subscribed
@@ -221,9 +224,12 @@ const SONG: MediaInfo = {
 };
 
 const AC3 = { kind: "audio", value: "ac3" } as const;
-const DIRECT = (path: string): PreviewSource => ({ kind: "direct", path, reason: null });
-const CACHED: PreviewSource = { kind: "proxy", path: PROXY_FILE, reason: AC3 };
-const TO_BUILD: PreviewSource = { kind: "proxy", path: null, reason: AC3 };
+const DIRECT = (path: string): PreviewSource => ({ kind: "direct", path, reason: null, ticket: null });
+const CACHED: PreviewSource = { kind: "proxy", path: PROXY_FILE, reason: AC3, ticket: null };
+/** The answer for a file whose proxy is still to build, to the opening with this ticket. */
+const toBuild = (ticket: number): PreviewSource => ({ kind: "proxy", path: null, reason: AC3, ticket });
+const TICKET = 7;
+const TO_BUILD = toBuild(TICKET);
 
 /** The Player props of FILM played over `src`. */
 function filmProps(src: string): PlayerProps {
@@ -529,7 +535,7 @@ describe("Preview building a proxy", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
-    expect(calls("cancel_preview")).toEqual([["cancel_preview", { path: FILM }]]);
+    expect(calls("cancel_preview")).toEqual([["cancel_preview", { path: FILM, ticket: TICKET }]]);
     expect(await screen.findByText("Preview cancelled.")).toBeInTheDocument();
     expect(bar()).not.toBeInTheDocument();
 
@@ -551,7 +557,33 @@ describe("Preview leaving", () => {
     unmount();
     await settle();
 
-    expect(calls("cancel_preview")).toEqual([["cancel_preview", { path: FILM }]]);
+    expect(calls("cancel_preview")).toEqual([["cancel_preview", { path: FILM, ticket: TICKET }]]);
+  });
+
+  it("cancels its own opening and not a newer one of the same file", async () => {
+    const left = pending();
+    const opened = pending();
+    const answers = [left.promise, opened.promise];
+    backend.openPreview = () => answers.shift() ?? Promise.reject(new Error("a third opening"));
+    const { unmount } = renderPreview();
+    await waitFor(() => expect(calls("open_preview")).toHaveLength(1));
+    unmount();
+    renderPreview();
+    await waitFor(() => expect(calls("open_preview")).toHaveLength(2));
+
+    await act(async () => {
+      left.resolve(toBuild(1));
+      opened.resolve(toBuild(2));
+    });
+    await settle();
+
+    expect(calls("cancel_preview")).toEqual([["cancel_preview", { path: FILM, ticket: 1 }]]);
+    expect(bar()).toBeInTheDocument();
+
+    emit("ready", { path: FILM, file: PROXY_FILE });
+
+    expect(lastPlayerProps()).toEqual(filmProps(asset(PROXY_FILE)));
+    expect(playerRegion()).toBeInTheDocument();
   });
 
   it.each([
@@ -619,7 +651,7 @@ describe("Preview leaving", () => {
       ["open_preview", { path: FILM }],
       ["open_preview", { path: HOLIDAY }],
     ]);
-    expect(calls("cancel_preview")).toEqual([["cancel_preview", { path: FILM }]]);
+    expect(calls("cancel_preview")).toEqual([["cancel_preview", { path: FILM, ticket: TICKET }]]);
     expect(lastPlayerProps()?.src).toBe(asset(HOLIDAY));
 
     emit("failed", { path: FILM, error: FAILED });

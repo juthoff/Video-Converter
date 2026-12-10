@@ -75,8 +75,8 @@
  * 38. `openPreview` sends the path to `open_preview` and resolves with the preview source as the
  *     backend sent it, direct or proxy, with or without a path: arguments passed to `invoke`,
  *     resolved value.
- * 39. `cancelPreview` sends the path to `cancel_preview` and resolves: arguments passed to
- *     `invoke`, resolution.
+ * 39. `cancelPreview` sends the path and the ticket to `cancel_preview` and resolves: arguments
+ *     passed to `invoke`, resolution.
  * 40. Both reject with the normalised error, a backend error as is: rejection value.
  * 41. `onProxy` listens to `proxy://progress`, `proxy://ready` and `proxy://failed`: event names
  *     passed to `listen`.
@@ -705,14 +705,14 @@ const PROXY_FILE =
 
 describe("openPreview", () => {
   const sources: [string, PreviewSource][] = [
-    ["direct", { kind: "direct", path: "/Users/me/Movies/Holiday.mp4", reason: null }],
+    ["direct", { kind: "direct", path: "/Users/me/Movies/Holiday.mp4", reason: null, ticket: null }],
     [
       "a proxy in the cache",
-      { kind: "proxy", path: PROXY_FILE, reason: { kind: "audio", value: "ac3" } },
+      { kind: "proxy", path: PROXY_FILE, reason: { kind: "audio", value: "ac3" }, ticket: null },
     ],
     [
       "a proxy still to build",
-      { kind: "proxy", path: null, reason: { kind: "container", value: "matroska,webm" } },
+      { kind: "proxy", path: null, reason: { kind: "container", value: "matroska,webm" }, ticket: 3 },
     ],
   ];
 
@@ -725,17 +725,17 @@ describe("openPreview", () => {
 });
 
 describe("cancelPreview", () => {
-  it("sends the path to cancel_preview and resolves", async () => {
+  it("sends the path and the ticket to cancel_preview and resolves", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(null);
 
-    await expect(cancelPreview(FILM)).resolves.toBeFalsy();
-    expect(vi.mocked(invoke).mock.lastCall).toEqual(["cancel_preview", { path: FILM }]);
+    await expect(cancelPreview(FILM, 3)).resolves.toBeFalsy();
+    expect(vi.mocked(invoke).mock.lastCall).toEqual(["cancel_preview", { path: FILM, ticket: 3 }]);
   });
 });
 
 describe.each([
   ["openPreview", () => openPreview("Movies/film.mkv")],
-  ["cancelPreview", () => cancelPreview("Movies/film.mkv")],
+  ["cancelPreview", () => cancelPreview("Movies/film.mkv", 3)],
 ])("%s failing", (_name, command) => {
   it("rejects with the backend error as is", async () => {
     const refused = {

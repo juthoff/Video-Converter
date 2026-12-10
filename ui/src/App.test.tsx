@@ -139,7 +139,7 @@ const backend = vi.hoisted(() => ({
   probeFile: (path: string): Promise<unknown> =>
     Promise.reject(new Error(`unexpected probe of ${path}`)),
   openPreview: (path: string): Promise<unknown> =>
-    Promise.resolve({ kind: "direct", path, reason: null }),
+    Promise.resolve({ kind: "direct", path, reason: null, ticket: null }),
   /** The cover found beside the file at `path`: none. */
   findCover: (() => Promise.resolve(null)) as (path: string) => Promise<unknown>,
 }));
@@ -302,7 +302,7 @@ beforeEach(() => {
       maxDepth: 16,
     });
   backend.probeFile = () => Promise.resolve(NO_STREAMS);
-  backend.openPreview = (path) => Promise.resolve({ kind: "direct", path, reason: null });
+  backend.openPreview = (path) => Promise.resolve({ kind: "direct", path, reason: null, ticket: null });
   backend.findCover = () => Promise.resolve(null);
   dragDrop.handlers.clear();
   vi.mocked(invoke).mockClear();

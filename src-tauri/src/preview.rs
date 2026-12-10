@@ -46,6 +46,8 @@ pub struct PreviewSource {
     pub path: Option<String>,
     /// Why a proxy is needed; `None` for a file that is played directly.
     pub reason: Option<ProxyReason>,
+    /// What `cancel_preview` takes to stop the making of the proxy; `None` when none is made.
+    pub ticket: Option<u64>,
 }
 
 /// Mirrored in `onProxy` in `ui/src/backend.ts`.
@@ -82,7 +84,8 @@ pub fn proxy_file(cache_dir: &Path, source: &Path) -> Result<PathBuf, CommandErr
     Ok(cache_dir.join(PROXIES_DIR).join(format!("{key}.mp4")))
 }
 
-/// What the player is given for `source`, whose contents are `media`.
+/// What the player is given for `source`, whose contents are `media`. The ticket is left to the
+/// caller, who has the proxy made.
 ///
 /// A proxy from an earlier session is found here, which is what makes the second opening of a
 /// file quick.
@@ -97,6 +100,7 @@ pub fn source_for(
                 kind: PreviewKind::Direct,
                 path: Some(source.to_string_lossy().into_owned()),
                 reason: None,
+                ticket: None,
             })
         }
         Playback::Proxy { reason } => reason,
@@ -106,6 +110,7 @@ pub fn source_for(
         kind: PreviewKind::Proxy,
         path: is_cached(&proxy, &stamp_of(source)?).then(|| proxy.to_string_lossy().into_owned()),
         reason: Some(reason),
+        ticket: None,
     })
 }
 
@@ -389,7 +394,7 @@ mod tests {
 
         assert_eq!(
             source_json(&setup, &playable()),
-            json!({"kind": "direct", "path": text(&setup.source), "reason": null})
+            json!({"kind": "direct", "path": text(&setup.source), "reason": null, "ticket": null})
         );
     }
 
@@ -405,6 +410,7 @@ mod tests {
                 "kind": "proxy",
                 "path": text(&proxy),
                 "reason": {"kind": "audio", "value": "ac3"},
+                "ticket": null,
             })
         );
     }
@@ -421,6 +427,7 @@ mod tests {
                 "kind": "proxy",
                 "path": null,
                 "reason": {"kind": "audio", "value": "ac3"},
+                "ticket": null,
             })
         );
         // `null`, not left out: the UI reads the key.
