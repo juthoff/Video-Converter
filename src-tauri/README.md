@@ -6,6 +6,7 @@ The Tauri shell: it creates the window and connects the UI to the Rust crates.
 - `src/chosen.rs`: the paths the user dropped or picked, which are the only ones commands take.
 - `src/cover.rs`: finds the cover picture that lies beside a video as `cover.jpg` and the like.
 - `src/error.rs`: `CommandError`, the `{kind, message, detail}` object a failing command returns.
+- `src/guard.rs`: says which addresses the window may go to, which are the app's own only.
 - `src/import.rs`: turns dropped or picked files and folders into the list of files to read.
 - `src/keyed_worker.rs`: one background thread that works through a queue, each piece
   cancellable by its key. Preview work runs on it.

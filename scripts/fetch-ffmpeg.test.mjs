@@ -1261,7 +1261,7 @@ describe("only paths the user dropped or picked", () => {
   });
 });
 
-describe.skip("the webview cannot send data out", () => {
+describe("the webview cannot send data out", () => {
   it("the CSP forbids forms, another base URL, plug-ins and being framed", async () => {
     const config = JSON.parse(await readFile(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
 

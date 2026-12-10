@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::{DragDropEvent, Emitter, Manager, WindowEvent};
+use tauri::webview::NewWindowResponse;
+use tauri::{DragDropEvent, Emitter, Manager, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tracing_appender::non_blocking::WorkerGuard;
 use vc_core::error::ErrorKind;
@@ -23,6 +24,7 @@ use vc_ffmpeg::thumbnail::Thumbnails;
 
 use crate::chosen::ChosenPaths;
 use crate::error::CommandError;
+use crate::guard::is_app_url;
 use crate::import::Expanded;
 use crate::keyed_worker::KeyedWorker;
 use crate::preview::{PreviewKind, PreviewSource, ProxyFailed, ProxyProgress, ProxyReady};
@@ -33,6 +35,7 @@ use crate::toolchain::ToolchainCache;
 pub mod chosen;
 pub mod cover;
 pub mod error;
+pub mod guard;
 pub mod import;
 pub mod keyed_worker;
 pub mod logging;
@@ -611,6 +614,32 @@ fn start_logging(app: &tauri::App) {
     }
 }
 
+/// Opens the main window as `tauri.conf.json` describes it.
+///
+/// It is opened here and not by Tauri (`"create": false`), because only here can it be kept from
+/// leaving the app's own pages and from opening further windows; see [`guard`].
+fn open_window(app: &tauri::App) -> tauri::Result<()> {
+    let config = app.config();
+    let dev_url = config.build.dev_url.clone().filter(|_| tauri::is_dev());
+    let window = config
+        .app
+        .windows
+        .first()
+        .expect("tauri.conf.json describes a window");
+    WebviewWindowBuilder::from_config(app, window)?
+        .on_navigation(move |url| {
+            let stays = is_app_url(url, dev_url.as_ref(), cfg!(windows));
+            if !stays {
+                // Not the address: what it carries may be what was to be sent out.
+                tracing::warn!("The window was kept from leaving the app");
+            }
+            stays
+        })
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build()?;
+    Ok(())
+}
+
 /// Starts the app and blocks until its last window closes.
 ///
 /// # Panics
@@ -634,6 +663,7 @@ pub fn run() {
             load_settings(app);
             start_thumbnail_worker(app);
             start_proxy_worker(app);
+            open_window(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -51,6 +51,16 @@ Creates the window and exposes commands and events to the UI. It contains no dom
 command reads its arguments, calls `vc-core` or `vc-ffmpeg`, and returns the result. It also owns
 the job queue, because jobs outlive any single command.
 
+It also keeps the webview from sending data out, in case it is ever taken over (the paths it may
+name are limited too, see [Importing files](#importing-files)):
+
+- The content security policy in `tauri.conf.json` lets a page load and connect to nothing but the
+  app itself. It also forbids what `default-src` does not cover: sending a form (`form-action`),
+  another base URL (`base-uri`) and being framed (`frame-ancestors`).
+- The policy does not say where the window may go, and an address can carry data too. The shell
+  therefore opens the window itself (`"create": false` in `tauri.conf.json`), refuses every
+  address that is not the app's own (`src-tauri/src/guard.rs`) and opens no further window.
+
 ### `ui`: the interface
 
 A React single-page app with four views: Library, Editor, Export and Queue (see
