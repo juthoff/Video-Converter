@@ -188,8 +188,8 @@ disk cannot run away:
 | names that are not valid text | skipped, since they cannot be sent to the UI or to FFmpeg |
 
 When a limit cuts the result short the UI says so. Network paths are accepted here: films on
-a NAS are a normal source. The two commands take any absolute path the UI sends; they do not
-yet check that the user dropped or picked it (#78).
+a NAS are a normal source. The commands that take a file take any absolute path the UI sends;
+they do not yet check that the user dropped or picked it (#78).
 
 The UI reads at most four files at a time (`PROBE_CONCURRENCY` in
 `ui/src/library/LibraryProvider.tsx`). Each read is one ffprobe process on a blocking thread, so
@@ -198,6 +198,39 @@ once and keeps it (`ToolchainCache`); `ffmpeg_status` always searches again and 
 is kept, and saving the settings makes the next use search again.
 
 A file that cannot be read is not an error of the app. It stays in the list with the reason.
+
+## Thumbnails
+
+Each video in the Library gets a poster frame, and a strip of 20 frames spread over its length
+for the timeline. Where the frames are taken is arithmetic in `vc_core::preview`; the pictures
+are made by `vc_ffmpeg::thumbnail`.
+
+Every picture is one short FFmpeg run: `-ss` before `-i` jumps to the keyframe before the time,
+`-skip_frame nokey` decodes keyframes only, and one frame is written as a small JPEG (poster
+180 pixels high, strip frames 90). The picture is the first keyframe from the time on; where
+there is none, FFmpeg fails. A strip frame that fails is left out of the strip, and a poster
+that fails is tried again at the start of the file, which a clip with a single keyframe needs.
+The cost of a strip therefore does not grow with the length of the file: 21 runs, whether the
+film runs for two minutes or two hours.
+
+| Rule | How |
+|---|---|
+| never slows an export or the window | one worker thread for all thumbnails (`KeyedWorker` in the shell), one FFmpeg at a time, at low priority (`nice` on macOS and Linux, a priority class on Windows), one decoder thread |
+| can be cancelled | `cancel_thumbnails` drops a waiting file and stops the FFmpeg of the one in work; removing a file from the Library does that |
+| made once | the pictures live in `<cache>/thumbs/<key>/`, the key a hash of the file's path, size and modification time; a `complete` file marks a folder as finished |
+| never half a picture | FFmpeg writes `<name>.part`, which is renamed when the run succeeded |
+
+`request_thumbnails` returns at once. The answer is an event, `thumbnails://ready` with the
+paths of the picture files or `thumbnails://failed` with the error, and the UI loads the files
+through Tauri's asset protocol. The protocol's scope is `$APPCACHE/thumbs/**` only: the webview
+can load what is in the thumbnail cache and nothing else from the disk. Like the import
+commands, `request_thumbnails` takes any absolute path the UI sends (#78).
+
+One picture gets 30 seconds. A poster that takes longer fails the file with `ffmpeg_failed`; a
+strip frame that takes longer ends the strip there, so that one odd file cannot hold up the
+thumbnails of all the others.
+
+Nothing removes old thumbnails yet, and the `cacheLimitMb` setting is not enforced (#41).
 
 ## Errors and logging
 
@@ -228,6 +261,7 @@ ever appears in `detail`.
 | `internal` | a bug or an unexpected state; nothing the user can fix |
 | `ffmpeg_not_found`, `ffmpeg_unusable`, `ffmpeg_too_old`, `ffmpeg_missing_encoder` | see [The FFmpeg the app uses](#the-ffmpeg-the-app-uses) |
 | `media_unreadable` | the file is not media the app can read; see [Reading a file](#reading-a-file) |
+| `ffmpeg_failed` | FFmpeg started on a piece of work and ended with an error; the detail holds the end of what it printed |
 
 The app logs through `tracing`. The shell writes the events as JSON lines to
 `video-converter.<date>.log` in the OS log directory, starts a new file each day and keeps the

@@ -72,6 +72,8 @@ mod tests {
     //! 7. A bare I/O error gets a generic message and keeps the cause: `kind`, `message`, `detail`.
     //! 8. FFmpeg not found reaches the UI as `ffmpeg_not_found` with its message and the
     //!    searched folders as detail: JSON value.
+    //! 9. A failed FFmpeg job reaches the UI as `ffmpeg_failed` with FFmpeg's output as detail:
+    //!    JSON value.
 
     use super::*;
     use serde_json::json;
@@ -199,6 +201,25 @@ mod tests {
                 "kind": "ffmpeg_not_found",
                 "message": message,
                 "detail": detail,
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_ffmpeg_job_reaches_the_ui_as_ffmpeg_failed() {
+        let ffmpeg_error = FfmpegError::JobFailed {
+            reason: "Stream map '0:V:0' matches no streams.".to_string(),
+        };
+        let message = ffmpeg_error.to_string();
+
+        let error = CommandError::from(ffmpeg_error);
+
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            json!({
+                "kind": "ffmpeg_failed",
+                "message": message,
+                "detail": "Stream map '0:V:0' matches no streams.",
             })
         );
     }

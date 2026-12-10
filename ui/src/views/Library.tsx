@@ -67,6 +67,19 @@ const Row = memo(function Row({
       }}
     >
       <th scope="row" title={entry.path}>
+        {/* Decoration: the name beside it says which file this is. The box keeps the place
+            while the picture is made, and for files that never get one. */}
+        {entry.thumbnails === null ? (
+          <span className="library-poster" aria-hidden="true" />
+        ) : (
+          <img
+            className="library-poster"
+            src={entry.thumbnails.poster}
+            alt=""
+            loading="lazy"
+            decoding="async"
+          />
+        )}
         {entry.name}
       </th>
       <td>{formatDuration(entry.media?.duration ?? null)}</td>

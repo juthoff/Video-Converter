@@ -97,6 +97,16 @@
  *     `permissions`.
  * 46. The video extensions a folder is searched for are the same in Rust and in the UI, in the
  *     same order: `VIDEO_EXTENSIONS` in crates/vc-core/src/media.rs and ui/src/backend.ts.
+ * 47. src-tauri/Cargo.toml enables tauri's `protocol-asset` feature, which thumbnails reach the
+ *     UI through: `features` of the `tauri` dependency.
+ * 48. src-tauri/tauri.conf.json turns the asset protocol on for the thumbnail cache only:
+ *     `app.security.assetProtocol.enable` and `scope`.
+ * 49. The CSP still lets images come from the asset protocol (`asset:` and
+ *     `http://asset.localhost`): tokens of the `img-src` directive. (The capability list stays
+ *     as it is: scenario 45.)
+ * 50. The error kinds are the same in Rust and in the UI, `ffmpeg_failed` among the nine: wire
+ *     names in `ErrorKind::as_str` in crates/vc-core/src/error.rs and the `ErrorKind` union in
+ *     ui/src/backend.ts.
  */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -1090,5 +1100,51 @@ describe("the repository's files", () => {
 
     assert.equal(rust.length, 17, `Rust: ${rust.join(", ")}`);
     assert.deepEqual(ui, rust);
+  });
+
+  it("src-tauri/Cargo.toml enables tauri's protocol-asset feature", async () => {
+    const manifest = await readFile(path.join(REPO, "src-tauri", "Cargo.toml"), "utf8");
+
+    const tauri = /^tauri\s*=\s*\{([^}]*)\}/m.exec(manifest);
+    assert.ok(tauri, "no inline `tauri = { … }` dependency in src-tauri/Cargo.toml");
+    const features = /features\s*=\s*\[([^\]]*)\]/.exec(tauri[1]);
+    assert.ok(features, `no features for tauri: ${tauri[0]}`);
+    const names = [...features[1].matchAll(/"([^"]*)"/g)].map((match) => match[1]);
+    assert.ok(names.includes("protocol-asset"), `tauri features: ${JSON.stringify(names)}`);
+  });
+
+  it("src-tauri/tauri.conf.json turns the asset protocol on for the thumbnail cache only", async () => {
+    const config = JSON.parse(await readFile(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
+
+    const assetProtocol = config.app.security.assetProtocol;
+    assert.equal(assetProtocol?.enable, true, `assetProtocol: ${JSON.stringify(assetProtocol) ?? "absent"}`);
+    assert.deepEqual(assetProtocol.scope, ["$APPCACHE/thumbs/**"]);
+  });
+
+  it("the CSP still lets images come from the asset protocol", async () => {
+    const config = JSON.parse(await readFile(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
+
+    const directives = config.app.security.csp.split(";").map((directive) => directive.trim().split(/\s+/));
+    const imgSrc = directives.find(([name]) => name === "img-src");
+    assert.ok(imgSrc, `no img-src in ${config.app.security.csp}`);
+    assert.ok(imgSrc.includes("asset:"), imgSrc.join(" "));
+    assert.ok(imgSrc.includes("http://asset.localhost"), imgSrc.join(" "));
+  });
+
+  it("the error kinds are the same in Rust and in the UI, ffmpeg_failed among the nine", async () => {
+    const rustFile = path.join("crates", "vc-core", "src", "error.rs");
+    const uiFile = path.join("ui", "src", "backend.ts");
+    const rustSource = await readFile(path.join(REPO, rustFile), "utf8");
+    const uiSource = await readFile(path.join(REPO, uiFile), "utf8");
+
+    // The arms of `as_str`: `ErrorKind::Io => "io",`. The tests' table uses `(kind, "name")`.
+    const rust = [...rustSource.matchAll(/ErrorKind::\w+\s*=>\s*"([a-z_]+)"/g)].map((match) => match[1]);
+    const union = /export type ErrorKind\s*=([^;]*);/.exec(uiSource);
+    assert.ok(union, `no ErrorKind union in ${uiFile}`);
+    const ui = [...union[1].matchAll(/"([a-z_]+)"/g)].map((match) => match[1]);
+
+    assert.equal(rust.length, 9, `Rust: ${rust.join(", ")}`);
+    assert.ok(rust.includes("ffmpeg_failed"), `Rust: ${rust.join(", ")}`);
+    assert.deepEqual([...ui].sort(), [...rust].sort());
   });
 });

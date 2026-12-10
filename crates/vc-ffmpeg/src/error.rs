@@ -71,6 +71,10 @@ pub enum FfmpegError {
         .path.display()
     )]
     MediaUnreadable { path: PathBuf, reason: String },
+    /// FFmpeg started on a piece of work and ended with an error. `reason` is technical: the
+    /// end of what it printed.
+    #[error("FFmpeg could not finish its work on the file.")]
+    JobFailed { reason: String },
 }
 
 fn not_found_message(settings_dir: Option<&Path>) -> String {
@@ -99,6 +103,7 @@ impl FfmpegError {
             FfmpegError::Unusable { .. } => ErrorKind::FfmpegUnusable,
             FfmpegError::InvalidPath { .. } => ErrorKind::InvalidArgument,
             FfmpegError::MediaUnreadable { .. } => ErrorKind::MediaUnreadable,
+            FfmpegError::JobFailed { .. } => ErrorKind::FfmpegFailed,
         }
     }
 
@@ -114,10 +119,13 @@ impl FfmpegError {
                 Some(folders.join("\n"))
             }
             FfmpegError::Unusable { reason, .. } => Some(reason.clone()),
-            FfmpegError::MediaUnreadable { reason, .. } if !reason.is_empty() => {
+            FfmpegError::MediaUnreadable { reason, .. } | FfmpegError::JobFailed { reason }
+                if !reason.is_empty() =>
+            {
                 Some(reason.clone())
             }
             FfmpegError::InvalidJobId(_)
+            | FfmpegError::JobFailed { .. }
             | FfmpegError::InvalidPath { .. }
             | FfmpegError::MediaUnreadable { .. }
             | FfmpegError::NotFound { .. }
@@ -151,6 +159,9 @@ mod tests {
     //!     and keeps ffprobe's reason out of the message, in detail: `kind()`, `to_string()`,
     //!     `detail()`.
     //! 12. Unreadable media without a reason has no detail: `detail()`.
+    //! 13. A failed job says in plain words that FFmpeg could not finish the work, and keeps
+    //!     FFmpeg's output out of the message, in detail: `kind()`, `to_string()`, `detail()`.
+    //! 14. A failed job without output has no detail: `detail()`.
 
     use super::*;
     use crate::version::{Version, MIN_VERSION};
@@ -365,6 +376,33 @@ mod tests {
     fn unreadable_media_without_a_reason_has_no_detail() {
         let error = FfmpegError::MediaUnreadable {
             path: PathBuf::from("/Users/me/Movies/notes.mp4"),
+            reason: String::new(),
+        };
+
+        assert_eq!(error.detail(), None);
+    }
+
+    #[test]
+    fn a_failed_job_says_ffmpeg_could_not_finish_and_keeps_its_output_in_detail() {
+        let reason = "Stream map '0:V:0' matches no streams.\n\
+                      To ignore this, add a trailing '?' to the map.";
+        let error = FfmpegError::JobFailed {
+            reason: reason.to_string(),
+        };
+        let message = error.to_string();
+
+        assert_eq!(error.kind(), ErrorKind::FfmpegFailed);
+        assert_eq!(error.detail(), Some(reason.to_string()));
+        assert_mentions(&message, &["FFmpeg"]);
+        assert!(
+            !message.contains("matches no streams"),
+            "raw output in {message:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_job_without_output_has_no_detail() {
+        let error = FfmpegError::JobFailed {
             reason: String::new(),
         };
 

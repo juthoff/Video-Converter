@@ -76,8 +76,19 @@
  * 26. There is no inspector while the list is empty; with files there is one after the table,
  *     which shows the row clicked, and it goes with Clear: region "Inspector", its document
  *     position, its level-2 heading.
+ *
+ * Poster (Tauri's `listen` is faked; thumbnails arrive as a "thumbnails://ready" event)
+ * 33. Before its thumbnails arrive, a row's Name cell shows a placeholder before the name: an
+ *     element with class `library-poster` that is no `img` and has `aria-hidden="true"`, the
+ *     row header's accessible name, the cell text, number of `img` elements.
+ * 34. Once they arrive, the Name cell shows the poster before the name, as `<img
+ *     class="library-poster" alt="">` with the poster's asset URL, loaded lazily and decoded
+ *     off the main thread, and the placeholder is gone; the row header's accessible name is
+ *     still the file name, and the column headers are unchanged: `src`, `alt`, class,
+ *     `loading`, `decoding`, document position, accessible name, column header texts.
  */
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -116,8 +127,30 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
     if (command === "expand_paths") return backend.expandPaths(args.paths as string[]);
     if (command === "probe_file") return backend.probeFile(args.path as string);
+    // Thumbnails are asked for and cancelled without an answer; they arrive as events.
+    if (command === "request_thumbnails" || command === "cancel_thumbnails") return null;
     throw new Error(`unexpected command ${command}`);
   }),
+  // What Tauri does on macOS and Linux.
+  convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
+}));
+
+/** Tauri's event subscriptions: the handlers subscribed right now, by event name. */
+const events = vi.hoisted(() => ({
+  handlers: new Map<string, Set<(event: { event: string; id: number; payload: unknown }) => void>>(),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(
+    async (event: string, handler: (event: { event: string; id: number; payload: unknown }) => void) => {
+      const handlers = events.handlers.get(event) ?? new Set();
+      handlers.add(handler);
+      events.handlers.set(event, handlers);
+      return () => {
+        handlers.delete(handler);
+      };
+    },
+  ),
 }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
@@ -279,6 +312,8 @@ beforeEach(() => {
     path in MEDIA ? Promise.resolve(MEDIA[path]) : Promise.reject(UNREADABLE);
   vi.mocked(invoke).mockClear();
   vi.mocked(open).mockClear();
+  vi.mocked(listen).mockClear();
+  events.handlers.clear();
 });
 
 describe("Library toolbar", () => {
@@ -841,6 +876,94 @@ describe("Library selection", () => {
     expect(selection()).toEqual(["false", "true"]);
     expect(tabIndexes()).toEqual(["-1", "0"]);
     expect(row(HOLIDAY)).toHaveFocus();
+  });
+});
+
+describe("Library poster", () => {
+  const THUMBS = "/cache/thumbs/0123456789abcdef";
+
+  /** Delivers the thumbnails of `path` as the backend would. */
+  function thumbnailsReady(path: string) {
+    act(() => {
+      for (const handler of [...(events.handlers.get("thumbnails://ready") ?? [])]) {
+        handler({
+          event: "thumbnails://ready",
+          id: 1,
+          payload: {
+            path,
+            poster: `${THUMBS}/poster.jpg`,
+            strip: [`${THUMBS}/strip-00.jpg`],
+          },
+        });
+      }
+    });
+  }
+
+  /** The Name cell of the row of `path`. */
+  function nameCell(path: string) {
+    return within(table()).getByTitle(path);
+  }
+
+  /** Whether `element` comes before the text `name` inside `cell`. */
+  function comesBeforeName(cell: HTMLElement, element: Element, name: string) {
+    const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+      if (node.textContent?.includes(name)) {
+        return (element.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+      }
+    }
+    throw new Error(`"${name}" is not in the cell`);
+  }
+
+  async function addFilm() {
+    renderLibrary();
+    await addFiles([FILM]);
+    await waitFor(() =>
+      expect(cells(FILM)).toEqual(["Film (2020).mkv", "1:52:10", "HEVC · AC-3 5.1"]),
+    );
+  }
+
+  it("shows a hidden placeholder before the name until the thumbnails arrive", async () => {
+    await addFilm();
+
+    const cell = nameCell(FILM);
+    const placeholder = cell.querySelector(".library-poster");
+    expect(placeholder).not.toBeNull();
+    expect(placeholder!.tagName).not.toBe("IMG");
+    expect(placeholder).toHaveAttribute("aria-hidden", "true");
+    expect(comesBeforeName(cell, placeholder!, "Film (2020).mkv")).toBe(true);
+    expect(within(table()).getByRole("rowheader", { name: "Film (2020).mkv" })).toBe(cell);
+    expect(cell.textContent?.trim()).toBe("Film (2020).mkv");
+    expect(cell.querySelectorAll("img")).toHaveLength(0);
+  });
+
+  it("shows the poster before the name once the thumbnails arrive, the name unchanged", async () => {
+    await addFilm();
+
+    thumbnailsReady(FILM);
+
+    const cell = nameCell(FILM);
+    const poster = await waitFor(() => {
+      const found = cell.querySelector("img");
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    expect(poster).toHaveAttribute(
+      "src",
+      `asset://localhost/${encodeURIComponent(`${THUMBS}/poster.jpg`)}`,
+    );
+    expect(poster).toHaveAttribute("alt", "");
+    expect(poster).toHaveClass("library-poster");
+    expect(poster).toHaveAttribute("loading", "lazy");
+    expect(poster).toHaveAttribute("decoding", "async");
+    expect(cell.querySelectorAll(".library-poster")).toHaveLength(1);
+    expect(comesBeforeName(cell, poster, "Film (2020).mkv")).toBe(true);
+    expect(within(table()).getByRole("rowheader", { name: "Film (2020).mkv" })).toBe(cell);
+    expect(
+      within(table())
+        .getAllByRole("columnheader")
+        .map((header) => header.textContent?.trim()),
+    ).toEqual(["Name", "Duration", "Contents", ""]);
   });
 });
 

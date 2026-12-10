@@ -42,26 +42,58 @@
  *     Tauri's positions: events the handler receives.
  * 25. `onFilesDropped` resolves with Tauri's own unlisten function: resolved value.
  * 26. A subscription that fails rejects with a `BackendError`: rejection value.
+ *
+ * Error kinds
+ * 27. `ffmpeg_failed` is an `ErrorKind` (checked by the type checker), and a backend error of
+ *     that kind passes through: `kind`.
+ *
+ * Thumbnails
+ * 28. `requestThumbnails` sends the path and the duration, known or not, to
+ *     `request_thumbnails` and resolves: arguments passed to `invoke`, resolution.
+ * 29. `cancelThumbnails` sends the path to `cancel_thumbnails` and resolves: arguments passed to
+ *     `invoke`, resolution.
+ * 30. Both reject with the normalised error, a backend error as is: rejection value.
+ * 31. `assetUrl` is Tauri's `convertFileSrc` of the path: argument passed to `convertFileSrc`,
+ *     return value.
+ * 32. `onThumbnails` listens to `thumbnails://ready` and `thumbnails://failed`: event names
+ *     passed to `listen`.
+ * 33. "Ready" reaches the handler with the poster and the strip as asset URLs, an empty strip
+ *     as an empty list: events the handler receives.
+ * 34. "Failed" reaches the handler with the error as a `BackendError`, also when Tauri sends a
+ *     bare string: events the handler receives.
+ * 35. `onThumbnails` resolves with one function that ends both subscriptions: calls to each
+ *     unlisten function before and after it is called.
+ * 36. When the second subscription fails, the first is ended and the promise rejects with a
+ *     `BackendError`: calls to the first unlisten function, rejection value.
+ * 37. When the first subscription fails, the promise rejects with a `BackendError`: rejection
+ *     value.
  */
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type DropEvent,
+  type ErrorKind,
   type ExpandedPaths,
   type FfmpegStatus,
   type MediaInfo,
   type Settings,
+  type ThumbnailEvent,
   VIDEO_EXTENSIONS,
+  assetUrl,
+  cancelThumbnails,
   expandPaths,
   getAppInfo,
   getFfmpegStatus,
   getSettings,
   hasBackend,
   onFilesDropped,
+  onThumbnails,
   pickFiles,
   pickFolders,
   probeFile,
+  requestThumbnails,
   toBackendError,
   updateSettings,
 } from "./backend";
@@ -69,7 +101,18 @@ import {
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
   isTauri: vi.fn(),
+  // What Tauri does on macOS and Linux; Windows uses `http://asset.localhost/`.
+  convertFileSrc: vi.fn((path: string) => `asset://localhost/${encodeURIComponent(path)}`),
 }));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(),
+}));
+
+/** The asset URL the faked `convertFileSrc` makes of `path`. */
+function asset(path: string) {
+  return `asset://localhost/${encodeURIComponent(path)}`;
+}
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: vi.fn(),
@@ -434,6 +477,202 @@ describe("onFilesDropped", () => {
     webview.onDragDropEvent.mockRejectedValueOnce("event.listen not allowed");
 
     await expect(onFilesDropped(() => undefined)).rejects.toEqual({
+      kind: "internal",
+      message: "event.listen not allowed",
+      detail: null,
+    });
+  });
+});
+
+describe("ErrorKind", () => {
+  it("includes ffmpeg_failed, and a backend error of that kind passes through", () => {
+    const kind: ErrorKind = "ffmpeg_failed";
+
+    expect(
+      toBackendError({ kind, message: "FFmpeg could not finish the work.", detail: "x" }).kind,
+    ).toBe("ffmpeg_failed");
+  });
+});
+
+const FILM = "/Users/me/Movies/Film (2020).mkv";
+const THUMBS = "/Users/me/Library/Caches/io.github.juthoff.video-converter/thumbs/0123456789abcdef";
+
+describe("requestThumbnails", () => {
+  it.each([[6730.48], [null]])(
+    "sends the path and the duration %s to request_thumbnails and resolves",
+    async (duration) => {
+      vi.mocked(invoke).mockResolvedValueOnce(null);
+
+      await requestThumbnails(FILM, duration);
+
+      expect(vi.mocked(invoke).mock.lastCall).toEqual([
+        "request_thumbnails",
+        { path: FILM, duration },
+      ]);
+    },
+  );
+});
+
+describe("cancelThumbnails", () => {
+  it("sends the path to cancel_thumbnails and resolves", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+
+    await cancelThumbnails(FILM);
+
+    expect(vi.mocked(invoke).mock.lastCall).toEqual(["cancel_thumbnails", { path: FILM }]);
+  });
+});
+
+describe.each([
+  ["requestThumbnails", () => requestThumbnails("Movies/film.mkv", 10)],
+  ["cancelThumbnails", () => cancelThumbnails("Movies/film.mkv")],
+])("%s failing", (_name, command) => {
+  it("rejects with the backend error as is", async () => {
+    const refused = {
+      kind: "invalid_argument",
+      message: '"Movies/film.mkv" cannot be used: a full path is needed.',
+      detail: null,
+    };
+    vi.mocked(invoke).mockRejectedValueOnce(refused);
+
+    await expect(command()).rejects.toEqual(refused);
+  });
+
+  it("rejects with the normalised error when Tauri fails", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce("command not found");
+
+    await expect(command()).rejects.toEqual({
+      kind: "internal",
+      message: "command not found",
+      detail: null,
+    });
+  });
+});
+
+describe("assetUrl", () => {
+  it("is Tauri's convertFileSrc of the path", () => {
+    const poster = `${THUMBS}/poster.jpg`;
+
+    const url = assetUrl(poster);
+
+    expect(vi.mocked(convertFileSrc).mock.lastCall?.[0]).toBe(poster);
+    expect(url).toBe(asset(poster));
+  });
+});
+
+describe("onThumbnails", () => {
+  type TauriHandler = (event: { event: string; id: number; payload: unknown }) => void;
+
+  beforeEach(() => {
+    vi.mocked(listen).mockReset();
+  });
+
+  /** Subscribes with every `listen` succeeding; returns the handles the test needs. */
+  async function subscribe() {
+    const handlers = new Map<string, TauriHandler>();
+    const unlistens = new Map<string, ReturnType<typeof vi.fn>>();
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      const unlisten = vi.fn();
+      handlers.set(String(event), handler as unknown as TauriHandler);
+      unlistens.set(String(event), unlisten);
+      return unlisten;
+    });
+    const received: ThumbnailEvent[] = [];
+    const stop = await onThumbnails((event) => received.push(event));
+    const emit = (event: string, payload: unknown) => {
+      const handler = handlers.get(event);
+      if (handler === undefined) throw new Error(`nothing listens to ${event}`);
+      handler({ event, id: 1, payload });
+    };
+    return { stop, received, emit, unlistens };
+  }
+
+  it("listens to thumbnails://ready and thumbnails://failed", async () => {
+    await subscribe();
+
+    expect(vi.mocked(listen).mock.calls.map(([event]) => event).sort()).toEqual([
+      "thumbnails://failed",
+      "thumbnails://ready",
+    ]);
+  });
+
+  it("hands on ready with the poster and the strip as asset URLs", async () => {
+    const { received, emit } = await subscribe();
+    const strip = [`${THUMBS}/strip-00.jpg`, `${THUMBS}/strip-01.jpg`];
+
+    emit("thumbnails://ready", { path: FILM, poster: `${THUMBS}/poster.jpg`, strip });
+    emit("thumbnails://ready", { path: "/videos/a.mp4", poster: `${THUMBS}/poster.jpg`, strip: [] });
+
+    expect(received).toEqual([
+      {
+        type: "ready",
+        path: FILM,
+        thumbnails: { poster: asset(`${THUMBS}/poster.jpg`), strip: strip.map(asset) },
+      },
+      {
+        type: "ready",
+        path: "/videos/a.mp4",
+        thumbnails: { poster: asset(`${THUMBS}/poster.jpg`), strip: [] },
+      },
+    ]);
+  });
+
+  it("hands on failed with the error as a BackendError", async () => {
+    const { received, emit } = await subscribe();
+    const failure = {
+      kind: "ffmpeg_failed",
+      message: "FFmpeg could not finish the work.",
+      detail: "Invalid data found when processing input",
+    };
+
+    emit("thumbnails://failed", { path: FILM, error: failure });
+    emit("thumbnails://failed", { path: "/videos/a.mp4", error: "worker gone" });
+
+    expect(received).toEqual([
+      { type: "failed", path: FILM, error: failure },
+      {
+        type: "failed",
+        path: "/videos/a.mp4",
+        error: { kind: "internal", message: "worker gone", detail: null },
+      },
+    ]);
+  });
+
+  it("resolves with one function that ends both subscriptions", async () => {
+    const { stop, unlistens } = await subscribe();
+    const ready = unlistens.get("thumbnails://ready");
+    const failed = unlistens.get("thumbnails://failed");
+    expect(ready).not.toHaveBeenCalled();
+    expect(failed).not.toHaveBeenCalled();
+
+    stop();
+
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(failed).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends the first subscription and rejects with a BackendError when the second fails", async () => {
+    const first = vi.fn();
+    vi.mocked(listen)
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce("event.listen not allowed");
+
+    await expect(onThumbnails(() => undefined)).rejects.toEqual({
+      kind: "internal",
+      message: "event.listen not allowed",
+      detail: null,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(first).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects with a BackendError when the first subscription fails", async () => {
+    vi.mocked(listen)
+      .mockRejectedValueOnce("event.listen not allowed")
+      .mockResolvedValueOnce(vi.fn());
+
+    await expect(onThumbnails(() => undefined)).rejects.toEqual({
       kind: "internal",
       message: "event.listen not allowed",
       detail: null,

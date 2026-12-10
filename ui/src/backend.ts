@@ -2,7 +2,8 @@
  * The only module that talks to the Rust backend. Every Tauri command gets one typed function
  * here, so components never call `invoke` with a bare string.
  */
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 
@@ -15,7 +16,8 @@ export type ErrorKind =
   | "ffmpeg_too_old"
   | "ffmpeg_missing_encoder"
   | "ffmpeg_unusable"
-  | "media_unreadable";
+  | "media_unreadable"
+  | "ffmpeg_failed";
 
 /**
  * What every function of this module rejects with. Mirrors `CommandError` in
@@ -329,6 +331,86 @@ export async function onFilesDropped(handler: (event: DropEvent) => void): Promi
       else if (payload.type === "drop") handler({ type: "drop", paths: payload.paths });
     });
   } catch (error) {
+    throw toBackendError(error);
+  }
+}
+
+/** The small pictures that stand for a file, as URLs an `<img>` can load. */
+export interface Thumbnails {
+  /** One frame from a little into the video. */
+  poster: string;
+  /** Frames spread over the length of the video, in order. */
+  strip: string[];
+}
+
+/**
+ * The URL under which the webview can load the file at `path`. Only files inside the asset
+ * protocol's scope (`assetProtocol` in `src-tauri/tauri.conf.json`) are served.
+ */
+export function assetUrl(path: string): string {
+  return convertFileSrc(path);
+}
+
+/**
+ * Asks for the thumbnails of the file at `path`. `duration` is its length in seconds, as the
+ * probe reported it. Resolves at once; the pictures arrive through `onThumbnails`.
+ */
+export function requestThumbnails(path: string, duration: number | null): Promise<void> {
+  return call<void>("request_thumbnails", { path, duration });
+}
+
+/** Says that the thumbnails of the file at `path` are no longer wanted. No event follows. */
+export function cancelThumbnails(path: string): Promise<void> {
+  return call<void>("cancel_thumbnails", { path });
+}
+
+/** The answer to `requestThumbnails`, for the file at `path`. */
+export type ThumbnailEvent =
+  | { type: "ready"; path: string; thumbnails: Thumbnails }
+  | { type: "failed"; path: string; error: BackendError };
+
+/** Mirrors `ThumbnailsReady` in `src-tauri/src/thumbnails.rs`. The pictures are file paths. */
+interface ThumbnailsReadyPayload {
+  path: string;
+  poster: string;
+  strip: string[];
+}
+
+/** Mirrors `ThumbnailsFailed` in `src-tauri/src/thumbnails.rs`. */
+interface ThumbnailsFailedPayload {
+  path: string;
+  error: unknown;
+}
+
+/**
+ * Calls `handler` when thumbnails are ready or could not be made. Resolves with the function
+ * that ends the subscription.
+ */
+export async function onThumbnails(handler: (event: ThumbnailEvent) => void): Promise<() => void> {
+  let stopReady: (() => void) | undefined;
+  try {
+    // The event names are `READY_EVENT` and `FAILED_EVENT` in `src-tauri/src/thumbnails.rs`.
+    stopReady = await listen<ThumbnailsReadyPayload>("thumbnails://ready", ({ payload }) => {
+      handler({
+        type: "ready",
+        path: payload.path,
+        thumbnails: { poster: assetUrl(payload.poster), strip: payload.strip.map(assetUrl) },
+      });
+    });
+    const stopFailed = await listen<ThumbnailsFailedPayload>(
+      "thumbnails://failed",
+      ({ payload }) => {
+        handler({ type: "failed", path: payload.path, error: toBackendError(payload.error) });
+      },
+    );
+    const stop = stopReady;
+    return () => {
+      stop();
+      stopFailed();
+    };
+  } catch (error) {
+    // Half a subscription is none: nobody would ever end the first one.
+    stopReady?.();
     throw toBackendError(error);
   }
 }

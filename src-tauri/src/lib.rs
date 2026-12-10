@@ -8,24 +8,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tracing_appender::non_blocking::WorkerGuard;
+use vc_core::error::ErrorKind;
 use vc_core::media::MediaInfo;
 use vc_core::settings::Settings;
 use vc_ffmpeg::error::FfmpegError;
+use vc_ffmpeg::job::CancelToken;
 use vc_ffmpeg::locate::{locate, SearchEnv, Tool, Toolchain};
 use vc_ffmpeg::probe::{probe, PROBE_TIMEOUT};
 use vc_ffmpeg::run::{Runner, SystemRunner};
+use vc_ffmpeg::thumbnail::Thumbnails;
 
 use crate::error::CommandError;
 use crate::import::Expanded;
+use crate::keyed_worker::KeyedWorker;
 use crate::settings_store::SettingsStore;
+use crate::thumbnails::{ThumbnailsFailed, ThumbnailsReady};
 use crate::toolchain::ToolchainCache;
 
 pub mod error;
 pub mod import;
+pub mod keyed_worker;
 pub mod logging;
 pub mod settings_store;
+pub mod thumbnails;
 pub mod toolchain;
 
 /// What the UI shows about the running app.
@@ -207,6 +214,104 @@ async fn probe_file(app: tauri::AppHandle, path: String) -> Result<MediaInfo, Co
     .await?
 }
 
+/// The worker that makes thumbnails, one file at a time. Its payload is the file's duration.
+struct ThumbnailWorker(KeyedWorker<Option<f64>>);
+
+/// Starts the thumbnail worker. It answers through events, since the work outlives the
+/// command that asked for it.
+fn start_thumbnail_worker(app: &tauri::App) {
+    let handle = app.handle().clone();
+    let worker = KeyedWorker::start("thumbnails", move |path, duration, cancel| {
+        let made = make_thumbnails(&handle, Path::new(path), duration, cancel);
+        let sent = match made {
+            // Cancelled: the UI no longer has the file and wants no answer.
+            Ok(None) => Ok(()),
+            Ok(Some(found)) => handle.emit(
+                thumbnails::READY_EVENT,
+                ThumbnailsReady {
+                    path: path.to_owned(),
+                    poster: found.poster.to_string_lossy().into_owned(),
+                    strip: found
+                        .strip
+                        .iter()
+                        .map(|frame| frame.to_string_lossy().into_owned())
+                        .collect(),
+                },
+            ),
+            Err(error) => {
+                // Not the path; see `probe_file`.
+                tracing::warn!(kind = error.kind.as_str(), "Thumbnails could not be made");
+                handle.emit(
+                    thumbnails::FAILED_EVENT,
+                    ThumbnailsFailed {
+                        path: path.to_owned(),
+                        error,
+                    },
+                )
+            }
+        };
+        if let Err(error) = sent {
+            tracing::warn!("The UI could not be told about thumbnails: {error}");
+        }
+    });
+    app.manage(ThumbnailWorker(worker));
+}
+
+/// Makes or finds the thumbnails of `source` in the app's cache directory.
+fn make_thumbnails(
+    app: &tauri::AppHandle,
+    source: &Path,
+    duration: Option<f64>,
+    cancel: &CancelToken,
+) -> Result<Option<Thumbnails>, CommandError> {
+    let cache_dir = app.path().app_cache_dir().map_err(|error| {
+        CommandError::new(ErrorKind::Io, "The app has no cache folder for previews.")
+            .with_detail(error.to_string())
+    })?;
+    let toolchain = app
+        .state::<ToolchainCache>()
+        // INVARIANT: the settings are read under the cache lock; see `probe_file`.
+        .get_or_locate(|| find_ffmpeg(&app.state::<SettingsStore>().get()))?;
+    thumbnails::make(&cache_dir, &toolchain.ffmpeg.path, source, duration, cancel)
+}
+
+/// Checks that `path` is a full path, as every command that takes a file does.
+fn full_path(path: &str) -> Result<(), CommandError> {
+    if Path::new(path).is_absolute() {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        ErrorKind::InvalidArgument,
+        format!("\"{path}\" cannot be used: a full path is needed."),
+    ))
+}
+
+/// Asks for the poster and the thumbnail strip of the file at `path`. `duration` is its
+/// length in seconds, as the probe reported it.
+///
+/// Returns at once. The pictures are made in the background, one file at a time and at low
+/// priority, and the answer comes as a `thumbnails://ready` or `thumbnails://failed` event.
+/// Asking again for a file that is waiting or in work changes nothing.
+// A plain command, unlike `get_settings`: queueing takes a short lock and never waits for the
+// work, so the main thread is not held up. The same goes for `cancel_thumbnails`.
+#[tauri::command]
+fn request_thumbnails(
+    worker: tauri::State<'_, ThumbnailWorker>,
+    path: String,
+    duration: Option<f64>,
+) -> Result<(), CommandError> {
+    full_path(&path)?;
+    worker.0.submit(path, duration);
+    Ok(())
+}
+
+/// Says that the thumbnails of the file at `path` are no longer wanted. Work on them stops;
+/// no event follows.
+#[tauri::command]
+fn cancel_thumbnails(worker: tauri::State<'_, ThumbnailWorker>, path: String) {
+    worker.0.cancel(&path);
+}
+
 /// Returns the user's settings.
 ///
 /// `(async)` here and on `update_settings`: a plain command runs on the main thread, where
@@ -304,6 +409,7 @@ pub fn run() {
             // Logging first, so that what the settings have to report is recorded.
             start_logging(app);
             load_settings(app);
+            start_thumbnail_worker(app);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -312,7 +418,9 @@ pub fn run() {
             get_settings,
             update_settings,
             expand_paths,
-            probe_file
+            probe_file,
+            request_thumbnails,
+            cancel_thumbnails
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Video Converter")

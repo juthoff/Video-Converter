@@ -117,10 +117,16 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "probe_file") return backend.probeFile(args?.path as string);
     throw new Error(`unexpected command ${command}`);
   }),
+  convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
 }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: () => backend.open(),
+}));
+
+// The library listens for thumbnails; none arrive in these tests.
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(() => Promise.resolve(() => undefined)),
 }));
 
 /** Tauri's drag-and-drop subscription: the handlers subscribed right now. */

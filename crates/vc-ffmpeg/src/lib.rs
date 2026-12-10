@@ -5,8 +5,10 @@
 
 pub mod encoders;
 pub mod error;
+pub mod job;
 pub mod job_log;
 pub mod locate;
 pub mod probe;
 pub mod run;
+pub mod thumbnail;
 pub mod version;
