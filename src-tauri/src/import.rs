@@ -242,8 +242,13 @@ mod tests {
     }
 
     /// Creates the file `relative` (and its parent folders) under `root`, and returns its path.
+    /// Creates the file `relative` (written with `/`) below `root` and returns its path.
     fn touch(root: &Path, relative: &str) -> PathBuf {
-        let path = root.join(relative);
+        // Part by part: joined as one text, the path would keep its `/` on Windows and differ
+        // from the `\` the search returns.
+        let path = relative
+            .split('/')
+            .fold(root.to_owned(), |path, part| path.join(part));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"x").unwrap();
         path
