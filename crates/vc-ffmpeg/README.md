@@ -9,12 +9,14 @@ do run FFmpeg generate their own clips of a few seconds.
 | Module | Holds |
 |---|---|
 | `error` | `FfmpegError`, the error type of this crate |
+| `job` | running FFmpeg for work that takes a while: cancellable, and at low priority when asked |
 | `job_log` | the file that keeps one job's FFmpeg stderr |
+| `thumbnail` | a file's poster frame and thumbnail strip, made with keyframe seeks into a cache folder |
 | `encoders` | parsing of `-encoders` output and the encoders the app requires |
 | `locate` | finding `ffmpeg` and `ffprobe` (bundled, settings, `PATH`) and checking them |
 | `probe` | reading a file with `ffprobe` into `vc_core::media::MediaInfo`, and the MP4 box headers ffprobe does not report on |
 | `run` | running a program to completion with a time limit, for short questions to FFmpeg |
 | `version` | parsing of `-version` output and the minimum version, 6.0 |
 
-Planned modules, by milestone: `args`, `job`, `progress` and hardware encoder
+Planned modules, by milestone: `args`, `progress` and hardware encoder
 detection in `encoders` (M3).
