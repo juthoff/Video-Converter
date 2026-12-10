@@ -1,4 +1,4 @@
-import { memo, type ReactNode } from "react";
+import { memo, type ReactElement, type ReactNode } from "react";
 import type { MediaInfo, MediaStream } from "../backend";
 import {
   formatBitRate,
@@ -29,7 +29,7 @@ function yesNo(value: boolean): string {
 }
 
 /** A label and its value. `null` is a value the file does not give: the row is left out. */
-type Property = [label: string, value: string | null];
+type Property = [label: string, value: string | ReactElement | null];
 
 // Every value below comes from the file and can hold anything. It is only ever rendered as
 // text, never as HTML.
@@ -108,12 +108,27 @@ function streamRows(stream: MediaStream): Property[] {
   return rows;
 }
 
+/**
+ * The cover picture that lies beside the file. A cover inside the file is one of its streams
+ * and shown there, marked "Cover art".
+ */
+function Cover({ cover }: { cover: NonNullable<LibraryEntry["cover"]> }) {
+  return (
+    <>
+      {/* The name comes from the folder and is only ever rendered as text. */}
+      {cover.name}, beside the file
+      {/* Decoration: the words before it say what this is. */}
+      <img className="inspector-cover" src={cover.url} alt="" decoding="async" />
+    </>
+  );
+}
+
 /** Everything the media model holds about a file. A new field of the model gets a row here. */
-function Contents({ media }: { media: MediaInfo }) {
+function Contents({ media, cover }: { media: MediaInfo; cover: LibraryEntry["cover"] }) {
   return (
     <>
       <Group heading="File">
-        <Properties rows={fileRows(media)} />
+        <Properties rows={[...fileRows(media), ["Cover", cover && <Cover cover={cover} />]]} />
       </Group>
       {media.streams.map((stream) => (
         <Group key={stream.index} heading={`Stream ${stream.index}: ${kindLabel(stream.kind)}`}>
@@ -155,7 +170,7 @@ const Selected = memo(function Selected({ entry }: { entry: LibraryEntry }) {
           {entry.error.detail !== null && <pre className="error-detail">{entry.error.detail}</pre>}
         </>
       )}
-      {entry.media !== null && <Contents media={entry.media} />}
+      {entry.media !== null && <Contents media={entry.media} cover={entry.cover} />}
       {entry.thumbnails !== null && entry.thumbnails.strip.length > 0 && (
         <Group heading="Frames">
           {/* Decoration: the frames carry nothing a reader of the rows above would miss. */}

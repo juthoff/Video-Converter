@@ -4,7 +4,7 @@
  * Adding
  * 1. `add` expands the given paths, lists every file as "probing" in the order the backend
  *    returned, and each becomes "ready" with its media: arguments of `expand_paths`, each
- *    entry's `path`, `name`, `status`, `media`, `error`.
+ *    entry's `path`, `name`, `status`, `media`, `error`, `thumbnails`, `cover`.
  * 2. A path already in the list is ignored and its entry left as it was: entries, the kept
  *    entry's `media` (same object), number of `probe_file` calls for it.
  * 3. `add([])` does nothing and runs no command: calls to `invoke`, entries.
@@ -94,6 +94,30 @@
  * 43. Removing the opened file opens nothing; removing another keeps it open: `opened`,
  *     entries.
  * 44. `clear` opens nothing: `opened`.
+ *
+ * Cover (a picture file beside the video, found by `find_cover`)
+ * 45. A new entry has no cover: `cover` is null (pinned by the whole entries of 1, 4, 14 and
+ *     15).
+ * 46. `find_cover` is asked once, with the path, after a file was read, not before; for a film,
+ *     a sound-only file and a file whose only picture is cover art alike, and not for a file
+ *     that could not be read: arguments of the `find_cover` calls, in order.
+ * 47. A found cover sets the entry's `cover` to the asset URL of the found path and the cover's
+ *     file name; no cover leaves it null; the other entries keep theirs: every entry's `cover`.
+ * 48. An answer for a file removed meanwhile changes nothing: entries.
+ * 49. For a file removed while its cover was looked for and added again, the old answer is
+ *     dropped: the entry keeps a null cover until its own answer arrives, then has that one:
+ *     number of `find_cover` calls for it, the entry's `status` and `cover` after each answer.
+ * 50. A rejected `find_cover` goes to the error banner and leaves the entry "ready" without a
+ *     cover: role `alert` and its text, the entry's `status` and `cover`.
+ * 51. Covers and thumbnails do not touch each other: a film with a cover still gets its
+ *     thumbnails requested exactly as before, thumbnails arriving after the cover keep the cover,
+ *     and a cover arriving after the thumbnails keeps the thumbnails: arguments of the
+ *     `request_thumbnails` calls, the entry's `cover` and `thumbnails`.
+ * 52. A rejected lookup for a file removed meanwhile, and the old lookup's rejection for a file
+ *     removed and added again, raise no error banner; the new listing's rejection still does:
+ *     role `alert` after each rejection, and its text at the end.
+ * Without a backend nothing is invoked because nothing can be added: pinned by
+ * `Library.test.tsx` (6) and `App.test.tsx` (7).
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -143,6 +167,8 @@ const backend = vi.hoisted(() => {
       Promise.reject(new Error(`no media for ${path}`)),
     requestThumbnails: accept as (args: Record<string, unknown>) => Promise<unknown>,
     cancelThumbnails: accept as (args: Record<string, unknown>) => Promise<unknown>,
+    /** No cover beside the file. */
+    findCover: accept as (path: string) => Promise<unknown>,
   };
 });
 
@@ -153,6 +179,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "probe_file") return backend.probeFile(args.path as string);
     if (command === "request_thumbnails") return backend.requestThumbnails(args);
     if (command === "cancel_thumbnails") return backend.cancelThumbnails(args);
+    if (command === "find_cover") return backend.findCover(args.path as string);
     throw new Error(`unexpected command ${command}`);
   }),
   // What Tauri does on macOS and Linux.
@@ -363,6 +390,7 @@ beforeEach(() => {
   backend.probeFile = (path) => Promise.reject(new Error(`no media for ${path}`));
   backend.requestThumbnails = () => Promise.resolve(null);
   backend.cancelThumbnails = () => Promise.resolve(null);
+  backend.findCover = () => Promise.resolve(null);
   vi.mocked(invoke).mockClear();
   subscribed = new Map();
   vi.mocked(listen).mockReset();
@@ -389,6 +417,7 @@ describe("LibraryProvider adding", () => {
         media: null,
         error: null,
         thumbnails: null,
+        cover: null,
       },
       {
         path: "/videos/a.mp4",
@@ -397,6 +426,7 @@ describe("LibraryProvider adding", () => {
         media: null,
         error: null,
         thumbnails: null,
+        cover: null,
       },
     ]);
 
@@ -411,6 +441,7 @@ describe("LibraryProvider adding", () => {
         media: media(6730),
         error: null,
         thumbnails: null,
+        cover: null,
       },
       {
         path: "/videos/a.mp4",
@@ -419,6 +450,7 @@ describe("LibraryProvider adding", () => {
         media: media(2),
         error: null,
         thumbnails: null,
+        cover: null,
       },
     ]);
   });
@@ -463,6 +495,7 @@ describe("LibraryProvider adding", () => {
         media: null,
         error: UNREADABLE,
         thumbnails: null,
+        cover: null,
       },
     ]);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -633,6 +666,7 @@ describe("LibraryProvider removing and clearing", () => {
       media: media(5),
       error: null,
       thumbnails: null,
+      cover: null,
     });
   });
 
@@ -651,13 +685,29 @@ describe("LibraryProvider removing and clearing", () => {
     await probes.resolve(path, media(111));
 
     expect(library().entries).toEqual([
-      { path, name: "a.mp4", status: "probing", media: null, error: null, thumbnails: null },
+      {
+        path,
+        name: "a.mp4",
+        status: "probing",
+        media: null,
+        error: null,
+        thumbnails: null,
+        cover: null,
+      },
     ]);
 
     await probes.resolve(path, media(222));
 
     expect(library().entries).toEqual([
-      { path, name: "a.mp4", status: "ready", media: media(222), error: null, thumbnails: null },
+      {
+        path,
+        name: "a.mp4",
+        status: "ready",
+        media: media(222),
+        error: null,
+        thumbnails: null,
+        cover: null,
+      },
     ]);
   });
 
@@ -1105,6 +1155,234 @@ describe("LibraryProvider opening", () => {
     act(() => library().clear());
 
     expect(library().opened).toBeNull();
+  });
+});
+
+describe("LibraryProvider cover", () => {
+  const FILM = "/videos/Film (2020).mkv";
+  const FILM_COVER = "/videos/cover.jpg";
+  const HOLIDAY = "/holiday/Holiday.mov";
+  const HOLIDAY_COVER = "/holiday/cover.webp";
+  const SONG = "/music/song.m4a";
+  const ALBUM = "/music/album.m4a";
+  const NOTES = "/videos/notes.txt";
+  const THUMBS = "/cache/thumbs/0123456789abcdef";
+
+  function entry(path: string) {
+    const found = library().entries.find((candidate) => candidate.path === path);
+    if (found === undefined) throw new Error(`${path} is not listed`);
+    return found;
+  }
+
+  function askedPaths() {
+    return calls("find_cover").map(([, args]) => (args as { path: string }).path);
+  }
+
+  /** Answers `find_cover` with a promise per call that the test settles; records them in order. */
+  function holdCovers() {
+    const held: { path: string; answer: Pending }[] = [];
+    backend.findCover = (path) => {
+      const answer = pending();
+      held.push({ path, answer });
+      return answer.promise;
+    };
+    return {
+      /**
+       * Settles the oldest unsettled lookup of `path` with `found`, and lets the provider react.
+       * A path removed and added again can have two.
+       */
+      async resolve(path: string, found: string | null) {
+        const lookup = held.find(
+          (candidate) => candidate.path === path && !candidate.answer.settled,
+        );
+        if (lookup === undefined) throw new Error(`no unsettled cover lookup of ${path}`);
+        lookup.answer.resolve(found);
+        await settle();
+      },
+      /** Rejects the oldest unsettled lookup of `path` with `error`, and lets the provider react. */
+      async reject(path: string, error: unknown) {
+        const lookup = held.find(
+          (candidate) => candidate.path === path && !candidate.answer.settled,
+        );
+        if (lookup === undefined) throw new Error(`no unsettled cover lookup of ${path}`);
+        lookup.answer.reject(error);
+        await settle();
+      },
+    };
+  }
+
+  /** Delivers thumbnails of `path` as the backend would. */
+  function thumbnailsReady(path: string) {
+    emit("thumbnails://ready", {
+      path,
+      poster: `${THUMBS}/poster.jpg`,
+      strip: [`${THUMBS}/strip-00.jpg`],
+    });
+  }
+
+  const THUMBNAILS = {
+    poster: asset(`${THUMBS}/poster.jpg`),
+    strip: [asset(`${THUMBS}/strip-00.jpg`)],
+  };
+
+  it("asks for the cover once after a file was read, whatever it holds, but not for an unreadable file", async () => {
+    const probes = holdProbes();
+    renderLibrary();
+    await add([FILM, SONG, ALBUM, NOTES]);
+
+    expect(calls("find_cover")).toEqual([]);
+
+    await probes.resolve(FILM, film(60));
+
+    expect(calls("find_cover")).toEqual([["find_cover", { path: FILM }]]);
+
+    await probes.resolve(SONG, AUDIO_ONLY);
+    await probes.resolve(ALBUM, AUDIO_WITH_COVER);
+    probes.held.find((probe) => probe.path === NOTES)!.answer.reject(UNREADABLE);
+    await settle();
+
+    expect(statuses()).toEqual([
+      [FILM, "ready"],
+      [SONG, "ready"],
+      [ALBUM, "ready"],
+      [NOTES, "failed"],
+    ]);
+    expect(calls("find_cover")).toEqual([
+      ["find_cover", { path: FILM }],
+      ["find_cover", { path: SONG }],
+      ["find_cover", { path: ALBUM }],
+    ]);
+  });
+
+  it("sets a found cover as its asset URL and file name, and leaves a file without one at null", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    backend.findCover = (path) => Promise.resolve(path === FILM ? FILM_COVER : null);
+    renderLibrary();
+
+    await add([FILM, HOLIDAY]);
+
+    expect(entry(FILM).cover).toEqual({ url: asset(FILM_COVER), name: "cover.jpg" });
+    expect(entry(HOLIDAY).cover).toBeNull();
+  });
+
+  it("changes nothing for the cover of a file removed while it was looked for", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const covers = holdCovers();
+    renderLibrary();
+    await add([FILM, HOLIDAY]);
+    // The premise: both lookups run.
+    expect(askedPaths()).toEqual([FILM, HOLIDAY]);
+
+    act(() => library().remove(FILM));
+    const before = library().entries;
+    await covers.resolve(FILM, FILM_COVER);
+
+    expect(library().entries).toEqual(before);
+  });
+
+  it("drops the old cover answer for a file removed while it was looked for and added again", async () => {
+    const probes = holdProbes();
+    const covers = holdCovers();
+    renderLibrary();
+    await add([FILM]);
+    await probes.resolve(FILM, film(60));
+
+    act(() => library().remove(FILM));
+    await add([FILM]);
+    await probes.resolve(FILM, film(60));
+
+    // The removed entry's lookup still runs; the new entry has one of its own.
+    expect(askedPaths()).toEqual([FILM, FILM]);
+
+    // The old answer: what was beside the file when it was first looked for.
+    await covers.resolve(FILM, "/videos/cover.png");
+
+    expect(entry(FILM).status).toBe("ready");
+    expect(entry(FILM).cover).toBeNull();
+
+    await covers.resolve(FILM, FILM_COVER);
+
+    expect(entry(FILM).cover).toEqual({ url: asset(FILM_COVER), name: "cover.jpg" });
+  });
+
+  it("reports a rejected lookup in the error banner and keeps the entry ready without a cover", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    backend.findCover = () =>
+      Promise.reject({
+        kind: "io",
+        message: "The folder of the file could not be read.",
+        detail: "os error 13",
+      });
+    renderLibrary();
+
+    await add([FILM]);
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The folder of the file could not be read.",
+    );
+    expect(entry(FILM).status).toBe("ready");
+    expect(entry(FILM).cover).toBeNull();
+  });
+
+  it("raises no alert for the rejected lookup of a file removed meanwhile, or of an earlier listing", async () => {
+    const denied = (path: string) => ({
+      kind: "io",
+      message: `The folder of ${path} could not be read.`,
+      detail: "os error 13",
+    });
+    backend.probeFile = () => Promise.resolve(film(60));
+    const covers = holdCovers();
+    renderLibrary();
+    await add([FILM, HOLIDAY]);
+
+    act(() => library().remove(FILM));
+    act(() => library().remove(HOLIDAY));
+    await add([HOLIDAY]);
+    // The premise: Film's and Holiday's first lookups still run, and Holiday has a new one.
+    expect(askedPaths()).toEqual([FILM, HOLIDAY, HOLIDAY]);
+
+    await covers.reject(FILM, denied(FILM));
+
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // The oldest unsettled lookup of Holiday: the one of its first listing.
+    await covers.reject(HOLIDAY, denied("the first Holiday"));
+
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await covers.reject(HOLIDAY, denied(HOLIDAY));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      `The folder of ${HOLIDAY} could not be read.`,
+    );
+  });
+
+  it("requests thumbnails as before, and keeps cover and thumbnails whichever comes first", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const covers = holdCovers();
+    renderLibrary();
+    await add([FILM, HOLIDAY]);
+
+    // Asked for while both lookups are still unanswered.
+    expect(calls("request_thumbnails")).toHaveLength(2);
+    expect(calls("request_thumbnails")).toEqual(
+      expect.arrayContaining([
+        ["request_thumbnails", { path: FILM, duration: 60 }],
+        ["request_thumbnails", { path: HOLIDAY, duration: 60 }],
+      ]),
+    );
+    expect(askedPaths().sort()).toEqual([FILM, HOLIDAY].sort());
+
+    // Film: the cover first, then the thumbnails. Holiday: the other way round.
+    await covers.resolve(FILM, FILM_COVER);
+    thumbnailsReady(FILM);
+    thumbnailsReady(HOLIDAY);
+    await covers.resolve(HOLIDAY, HOLIDAY_COVER);
+
+    expect(entry(FILM).cover).toEqual({ url: asset(FILM_COVER), name: "cover.jpg" });
+    expect(entry(FILM).thumbnails).toEqual(THUMBNAILS);
+    expect(entry(HOLIDAY).cover).toEqual({ url: asset(HOLIDAY_COVER), name: "cover.webp" });
+    expect(entry(HOLIDAY).thumbnails).toEqual(THUMBNAILS);
   });
 });
 

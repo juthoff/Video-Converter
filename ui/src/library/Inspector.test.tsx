@@ -51,6 +51,16 @@
  *     position, their ancestors.
  * 15. Without thumbnails, or with an empty strip, there is no "Frames" group and no picture:
  *     level-3 headings, number of `img` elements.
+ *
+ * Cover (`find_cover` answers a picture beside the file; the cover belongs to the library
+ * entry, not to the media model, so the completeness guard of 2 does not see it)
+ * 16. For a file with a cover, the File group has a "Cover" row, besides its other six, whose
+ *     value is the cover's file name (not its path) followed by "beside the file", and whose
+ *     `<dd>` holds an `<img class="inspector-cover" alt="">` with the cover's asset URL, decoded
+ *     off the main thread; selecting a file without a cover shows no Cover row and no such
+ *     picture: labels and value of the File group's rows, `src`, `alt`, class, `decoding` and
+ *     the `dd` that holds the `img`, number of `.inspector-cover` elements. (That a file
+ *     without a cover has no Cover row is also pinned by the File group of 1 and 7.)
  */
 import { act, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -80,6 +90,8 @@ import { type Library, LibraryProvider, useLibrary } from "./LibraryProvider";
 const backend = vi.hoisted(() => ({
   probeFile: (path: string): Promise<unknown> =>
     Promise.reject(new Error(`unexpected probe of ${path}`)),
+  /** The cover found beside the file at `path`: none. */
+  findCover: (() => Promise.resolve(null)) as (path: string) => Promise<unknown>,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -87,6 +99,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
     if (command === "expand_paths") return { files: args.paths, truncated: false };
     if (command === "probe_file") return backend.probeFile(args.path as string);
+    if (command === "find_cover") return backend.findCover(args.path as string);
     // Thumbnails are asked for and cancelled without an answer; they arrive as events.
     if (command === "request_thumbnails" || command === "cancel_thumbnails") return null;
     throw new Error(`unexpected command ${command}`);
@@ -444,6 +457,7 @@ beforeEach(() => {
   const media: Record<string, MediaInfo> = { [MOVIE]: FULL, [CLIP]: MINIMAL };
   backend.probeFile = (path) =>
     path in media ? Promise.resolve(media[path]) : Promise.reject(UNREADABLE);
+  backend.findCover = () => Promise.resolve(null);
 });
 
 describe("Inspector with every field of the media model", () => {
@@ -950,6 +964,45 @@ describe("Inspector frames", () => {
 
     expect(headings(region)).not.toContain("Frames");
     expect(region.querySelectorAll("img")).toHaveLength(0);
+  });
+});
+
+describe("Inspector cover", () => {
+  const COVER = "/Users/me/Movies/cover.webp";
+  const asset = (path: string) => `asset://localhost/${encodeURIComponent(path)}`;
+
+  function fileGroup(region: HTMLElement) {
+    const found = groups(region).find((each) => each.heading === "File");
+    if (found === undefined) throw new Error("there is no File group");
+    return found;
+  }
+
+  it("shows a Cover row with the file name and the picture for a file with one, and none without", async () => {
+    backend.findCover = (path) => Promise.resolve(path === MOVIE ? COVER : null);
+
+    const region = await inspect(MOVIE, [MOVIE, CLIP]);
+
+    const rows = fileGroup(region).rows;
+    expect(rows.map(([label]) => label).sort()).toEqual(
+      ["Container", "Duration", "Size", "Bit rate", "Fast start", "Fragmented", "Cover"].sort(),
+    );
+    const value = rows.find(([label]) => label === "Cover")?.[1];
+    expect(value).toMatch(/cover\.webp.*beside the file/);
+    expect(value).not.toContain("/Users/me/Movies");
+    const pictures = region.querySelectorAll(".inspector-cover");
+    expect(pictures).toHaveLength(1);
+    const picture = pictures[0]!;
+    expect(picture.tagName).toBe("IMG");
+    expect(picture).toHaveAttribute("src", asset(COVER));
+    expect(picture).toHaveAttribute("alt", "");
+    expect(picture).toHaveAttribute("decoding", "async");
+    const term = Array.from(region.querySelectorAll("dt")).find((dt) => textOf(dt) === "Cover");
+    expect(picture.closest("dd")).toBe(term?.nextElementSibling);
+
+    select(CLIP);
+
+    expect(fileGroup(inspector()).rows.map(([label]) => label)).not.toContain("Cover");
+    expect(inspector().querySelectorAll(".inspector-cover")).toHaveLength(0);
   });
 });
 

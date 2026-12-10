@@ -60,6 +60,12 @@ const Row = memo(function Row({
   onOpen: (entry: LibraryEntry) => void;
   onRemove: (path: string) => void;
 }) {
+  // A cover that could not be loaded is not tried again for this row. The address is kept, not
+  // a flag, so that a different cover later still gets its try.
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
+  const cover = entry.cover?.url === brokenUrl ? null : entry.cover;
+  // The cover beside the file wins over a frame taken from it: somebody chose it.
+  const picture = cover?.url ?? entry.thumbnails?.poster ?? null;
   return (
     <tr
       aria-selected={selected}
@@ -75,15 +81,18 @@ const Row = memo(function Row({
       <th scope="row" title={entry.path}>
         {/* Decoration: the name beside it says which file this is. The box keeps the place
             while the picture is made, and for files that never get one. */}
-        {entry.thumbnails === null ? (
+        {picture === null ? (
           <span className="library-poster" aria-hidden="true" />
         ) : (
           <img
             className="library-poster"
-            src={entry.thumbnails.poster}
+            src={picture}
             alt=""
             loading="lazy"
             decoding="async"
+            // Only the cover can be something else than a picture: any file may be named
+            // `cover.jpg`. The frames are made by the app.
+            onError={cover === null ? undefined : () => setBrokenUrl(cover.url)}
           />
         )}
         {entry.name}

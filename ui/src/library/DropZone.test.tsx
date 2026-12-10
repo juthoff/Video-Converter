@@ -31,6 +31,8 @@ const backend = vi.hoisted(() => ({
   isTauri: true,
   expandPaths: (paths: string[]): Promise<unknown> =>
     Promise.resolve({ files: paths, truncated: false }),
+  /** The cover found beside the file at `path`: none. Unasked while files stay "probing". */
+  findCover: (() => Promise.resolve(null)) as (path: string) => Promise<unknown>,
 }));
 
 /** The webview `getCurrentWebview()` returns. */
@@ -42,6 +44,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "expand_paths") return backend.expandPaths(args.paths as string[]);
     // Reading the files is not this component's business; they stay "probing".
     if (command === "probe_file") return new Promise(() => undefined);
+    if (command === "find_cover") return backend.findCover(args.path as string);
     throw new Error(`unexpected command ${command}`);
   }),
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
@@ -141,6 +144,7 @@ function entryPaths() {
 beforeEach(() => {
   backend.isTauri = true;
   backend.expandPaths = (paths) => Promise.resolve({ files: paths, truncated: false });
+  backend.findCover = () => Promise.resolve(null);
   subscribed = new Set();
   unlistens = [];
   webview.onDragDropEvent.mockReset();

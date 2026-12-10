@@ -87,6 +87,24 @@
  *     still the file name, and the column headers are unchanged: `src`, `alt`, class,
  *     `loading`, `decoding`, document position, accessible name, column header texts.
  *
+ * Cover (`find_cover` answers a picture beside the file; 33 and 34 are the rows without one)
+ * 39. A read file with a cover shows it before the name before any thumbnails arrived, as the
+ *     cell's only `<img class="library-poster" alt="">`, with the cover's asset URL, loaded
+ *     lazily and decoded off the main thread; the row header's accessible name is still the file
+ *     name: `src`, `alt`, class, `loading`, `decoding`, number of `.library-poster`, document
+ *     position, accessible name.
+ * 40. A sound-only file with a cover shows the cover: `src` of the cell's `.library-poster`.
+ * 41. Thumbnails arriving after the cover do not replace it: `src` of the only
+ *     `.library-poster`.
+ * 42. A cover that cannot be loaded (`error` on its `img`) gives way to the thumbnail poster:
+ *     `src` of the only `.library-poster`.
+ * 43. A cover that cannot be loaded, with no thumbnails yet, gives way to the placeholder, and
+ *     thumbnails arriving later show their poster, never the cover again: tag name and
+ *     `aria-hidden` of the only `.library-poster`, then its `src`.
+ * The row remembers which cover URL failed, so that a different cover would get its try; that is
+ * not reachable from here: the provider finds a file's cover once per listing, and a file removed
+ * and added again is a new row (rows are keyed by path, and `add` waits for `expand_paths`).
+ *
  * Opening (a probe component next to the view reads `useLibrary()`; that the Editor is then
  * shown is pinned in `App.test.tsx`)
  * 35. A double-click on a row whose file was read opens that file and selects its row:
@@ -130,6 +148,8 @@ const backend = vi.hoisted(() => ({
     Promise.resolve({ files: paths, truncated: false }),
   probeFile: (path: string): Promise<unknown> =>
     Promise.reject(new Error(`unexpected probe of ${path}`)),
+  /** The cover found beside the file at `path`: none. */
+  findCover: (() => Promise.resolve(null)) as (path: string) => Promise<unknown>,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -137,6 +157,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
     if (command === "expand_paths") return backend.expandPaths(args.paths as string[]);
     if (command === "probe_file") return backend.probeFile(args.path as string);
+    if (command === "find_cover") return backend.findCover(args.path as string);
     // Thumbnails are asked for and cancelled without an answer; they arrive as events.
     if (command === "request_thumbnails" || command === "cancel_thumbnails") return null;
     throw new Error(`unexpected command ${command}`);
@@ -320,6 +341,7 @@ beforeEach(() => {
   backend.expandPaths = (paths) => Promise.resolve({ files: paths, truncated: false });
   backend.probeFile = (path) =>
     path in MEDIA ? Promise.resolve(MEDIA[path]) : Promise.reject(UNREADABLE);
+  backend.findCover = () => Promise.resolve(null);
   vi.mocked(invoke).mockClear();
   vi.mocked(open).mockClear();
   vi.mocked(listen).mockClear();
@@ -974,6 +996,89 @@ describe("Library poster", () => {
         .getAllByRole("columnheader")
         .map((header) => header.textContent?.trim()),
     ).toEqual(["Name", "Duration", "Contents", ""]);
+  });
+
+  describe("with a cover", () => {
+    const FILM_COVER = "/Users/me/Movies/cover.jpg";
+    const SONG = "/Users/me/Music/Song.m4a";
+    const SONG_COVER = "/Users/me/Music/cover.png";
+    const asset = (path: string) => `asset://localhost/${encodeURIComponent(path)}`;
+    const THUMBNAIL_POSTER = asset(`${THUMBS}/poster.jpg`);
+
+    /** The cell's one picture or placeholder. */
+    function posterOf(path: string) {
+      const found = nameCell(path).querySelectorAll(".library-poster");
+      expect(found).toHaveLength(1);
+      return found[0]!;
+    }
+
+    /** Adds `path`, whose `find_cover` answers `cover`; resolves once the cover is shown. */
+    async function addWithCover(path: string, cover: string) {
+      backend.findCover = (asked) => Promise.resolve(asked === path ? cover : null);
+      renderLibrary();
+      await addFiles([path]);
+      await waitFor(() => expect(posterOf(path)).toHaveAttribute("src", asset(cover)));
+    }
+
+    it("shows the cover before the name before any thumbnails arrived, the name unchanged", async () => {
+      await addWithCover(FILM, FILM_COVER);
+
+      const cell = nameCell(FILM);
+      const cover = posterOf(FILM);
+      expect(cover.tagName).toBe("IMG");
+      expect(cover).toHaveAttribute("alt", "");
+      expect(cover).toHaveAttribute("loading", "lazy");
+      expect(cover).toHaveAttribute("decoding", "async");
+      expect(comesBeforeName(cell, cover, "Film (2020).mkv")).toBe(true);
+      expect(within(table()).getByRole("rowheader", { name: "Film (2020).mkv" })).toBe(cell);
+      expect(cell.textContent?.trim()).toBe("Film (2020).mkv");
+    });
+
+    it("shows the cover of a sound-only file", async () => {
+      const film = MEDIA[FILM]!;
+      const song: MediaInfo = {
+        ...film,
+        streams: film.streams.filter((each) => each.kind === "audio"),
+      };
+      backend.probeFile = () => Promise.resolve(song);
+
+      await addWithCover(SONG, SONG_COVER);
+
+      expect(posterOf(SONG)).toHaveAttribute("src", asset(SONG_COVER));
+    });
+
+    it("keeps the cover when the thumbnails arrive", async () => {
+      await addWithCover(FILM, FILM_COVER);
+
+      thumbnailsReady(FILM);
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      expect(posterOf(FILM)).toHaveAttribute("src", asset(FILM_COVER));
+    });
+
+    it("shows the thumbnail poster instead when the cover cannot be loaded", async () => {
+      await addWithCover(FILM, FILM_COVER);
+      thumbnailsReady(FILM);
+
+      fireEvent.error(posterOf(FILM));
+
+      await waitFor(() => expect(posterOf(FILM)).toHaveAttribute("src", THUMBNAIL_POSTER));
+    });
+
+    it("shows the placeholder when the cover cannot be loaded, and later thumbnails, never the cover", async () => {
+      await addWithCover(FILM, FILM_COVER);
+
+      fireEvent.error(posterOf(FILM));
+
+      await waitFor(() => expect(posterOf(FILM).tagName).not.toBe("IMG"));
+      expect(posterOf(FILM)).toHaveAttribute("aria-hidden", "true");
+
+      thumbnailsReady(FILM);
+
+      await waitFor(() => expect(posterOf(FILM)).toHaveAttribute("src", THUMBNAIL_POSTER));
+    });
   });
 });
 

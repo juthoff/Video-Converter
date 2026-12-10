@@ -44,6 +44,8 @@ vi.mock("@tauri-apps/api/core", () => ({
     // Thumbnails and previews are asked for and cancelled without an answer.
     if (command === "request_thumbnails" || command === "cancel_thumbnails") return null;
     if (command === "cancel_preview") return null;
+    // No cover beside the files.
+    if (command === "find_cover") return null;
     throw new Error(`unexpected command ${command}`);
   }),
   // What Tauri does on macOS and Linux.

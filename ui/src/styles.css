@@ -272,6 +272,15 @@ button {
   border-radius: 4px;
 }
 
+.inspector-cover {
+  display: block;
+  max-width: 100%;
+  max-height: 240px;
+  margin-top: 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
 .inspector-strip {
   display: flex;
   flex-wrap: wrap;
