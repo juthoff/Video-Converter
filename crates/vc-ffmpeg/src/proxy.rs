@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use vc_core::media::MediaInfo;
-use vc_core::preview::proxy_height;
+use vc_core::preview::{proxy_height, proxy_max_bytes, proxy_max_duration};
 
 use crate::cache;
 use crate::error::FfmpegError;
@@ -65,8 +65,10 @@ pub fn proxy_args(
     // `-progress pipe:1` prints the lines `build` reads with `progress::out_time` on stdout;
     // `-nostats` and `-v error` keep stderr for the reason of a failure alone.
     add(&["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]);
+    // FFmpeg ends well when it reaches this size; `build` takes it for the failure it is.
+    let max_bytes = proxy_max_bytes(media.duration).to_string();
     // The format is named because the part file's name does not end in `.mp4`.
-    add(&["-f", "mp4"]);
+    add(&["-fs", &max_bytes, "-f", "mp4"]);
     args.push(out);
     Ok(args)
 }
@@ -90,6 +92,9 @@ pub fn is_cached(out: &Path, stamp: &str) -> bool {
 /// for [`is_cached`]. `on_progress` hears how far the work is, from 0 to 1, as long as the length
 /// of the file is known. The proxy is written beside `out` and renamed when it is whole;
 /// whatever happens, no part file is left behind.
+///
+/// A file that turns out to hold far more than it says is a [`FfmpegError::JobFailed`]. The
+/// build ends itself then, through `cancel`.
 pub fn build(
     ffmpeg: &Path,
     source: &Path,
@@ -115,11 +120,19 @@ pub fn build(
     // FFmpeg has to open the file by itself: an MP4 is not written from start to end. It gets
     // one that is already there, so that it does not follow a link planted in its place.
     cache::new_file(&part).map_err(io_error(format!("Could not create {}", part.display())))?;
+    let max_duration = proxy_max_duration(media.duration);
+    let mut too_long = false;
     let mut last = None;
     let mut on_line = |line: &str| {
-        let Some(fraction) =
-            progress::out_time(line).and_then(|time| progress::fraction(time, media.duration))
-        else {
+        let Some(time) = progress::out_time(line) else {
+            return;
+        };
+        if max_duration.is_some_and(|max| time > max) {
+            too_long = true;
+            cancel.cancel();
+            return;
+        }
+        let Some(fraction) = progress::fraction(time, media.duration) else {
             return;
         };
         // FFmpeg prints the time under two keys in every block; one report is enough.
@@ -129,17 +142,24 @@ pub fn build(
         }
     };
     let end = job::run_with_output(ffmpeg, &args, Priority::Low, cancel, &mut on_line);
-    let written = fs::metadata(&part).is_ok_and(|file| file.len() > 0);
+    let written = fs::metadata(&part).map_or(0, |file| file.len());
+    let failed = |reason: &str| {
+        Err(FfmpegError::JobFailed {
+            reason: reason.to_owned(),
+        })
+    };
     let result = match end {
+        Ok(_) if too_long => failed("The video is longer than its file says."),
+        Ok(JobEnd::Finished) if written >= proxy_max_bytes(media.duration) => {
+            failed("The preview became larger than the length of the video allows.")
+        }
+        Ok(JobEnd::Finished) if written == 0 => failed("FFmpeg ended without writing the preview."),
         // The old mark goes first: it says nothing about the new proxy.
-        Ok(JobEnd::Finished) if written => cache::remove(&mark_file(out))
+        Ok(JobEnd::Finished) => cache::remove(&mark_file(out))
             .and_then(|()| fs::rename(&part, out))
             .map_err(io_error(format!("Could not write {}", out.display())))
             .and_then(|()| cache::store(&mark_file(out), stamp.as_bytes()))
             .map(|()| Some(out.to_owned())),
-        Ok(JobEnd::Finished) => Err(FfmpegError::JobFailed {
-            reason: "FFmpeg ended without writing the preview.".to_owned(),
-        }),
         // `run_with_output` sets no time limit, so only a cancel ends a job early.
         Ok(JobEnd::Cancelled | JobEnd::TimedOut) => Ok(None),
         Err(error) => Err(error),
@@ -193,6 +213,10 @@ mod tests {
     //!     under `out_time_us` and `out_time_ms`, the same time in the next block, and two times
     //!     past the end that both clamp to 1; other lines between them change nothing: fractions
     //!     received.
+    //! 23. An FFmpeg that goes on past the length of the file and some more is stopped and has
+    //!     failed, and leaves nothing: error variant, time to return, files left, fractions.
+    //! 24. A proxy that reached its size limit is not whole: the build has failed and leaves
+    //!     nothing: error variant, files left.
     //! 18. A link in the place of the proxy, of its part file or of its mark is replaced, and
     //!     what it leads to is left alone: contents of that file, kinds of the entries.
     //! 19. A folder for proxies that is a link is refused before FFmpeg starts, and so is the
@@ -374,6 +398,7 @@ mod tests {
             "-movflags", "+faststart",
             "-progress", "pipe:1",
             "-nostats",
+            "-fs", "67108864",
             "-f", "mp4",
             &output,
         ];
@@ -431,6 +456,7 @@ mod tests {
             "-movflags", "+faststart",
             "-progress", "pipe:1",
             "-nostats",
+            "-fs", "67108864",
             "-f", "mp4",
             &output,
         ];
@@ -467,6 +493,7 @@ mod tests {
             "-movflags", "+faststart",
             "-progress", "pipe:1",
             "-nostats",
+            "-fs", "67108864",
             "-f", "mp4",
             &output,
         ];
@@ -579,6 +606,11 @@ mod tests {
             /// for 0.5 s (in two blocks), 1 s, 2.5 s and 3 s, then writes [`FAKE_MP4`] and exits
             /// with 0.
             Repeat,
+            /// Prints 7 seconds and then 8, writes part of a file and sleeps for 30 seconds.
+            Overrun,
+            /// Writes 64 MiB, all that the proxy of a film of 2 seconds may take, and exits
+            /// with 0.
+            Full,
         }
 
         struct Fake {
@@ -634,6 +666,12 @@ mod tests {
                 Act::Hang => {
                     "printf partial > \"$out\"; echo out_time_us=100000; exec /bin/sleep 30"
                 }
+                Act::Overrun => {
+                    "printf partial > \"$out\"; echo out_time_us=7000000; \
+                     echo out_time_us=8000000; exec /bin/sleep 30"
+                }
+                // A file with a hole, which takes no space.
+                Act::Full => "dd if=/dev/null of=\"$out\" bs=1048576 seek=64 2>&1; exit 0",
                 Act::Repeat => {
                     "echo frame=12; echo out_time_us=500000; echo out_time_ms=500000; \
                      echo out_time=00:00:00.500000; echo progress=continue; \
@@ -849,6 +887,35 @@ echo '--end--' >> "$log"
                 assert_eq!(fs::read(&fake.out).unwrap(), expected, "{act:?}");
                 assert_eq!(fake.files(), files, "{act:?}");
             }
+        }
+
+        // ----- limits -----
+
+        #[test]
+        fn an_ffmpeg_that_goes_on_past_the_end_is_stopped_and_has_failed() {
+            let fake = fake(Act::Overrun);
+            let started = Instant::now();
+
+            // The film is 2 seconds long: 7.2 seconds are allowed.
+            let (result, fractions) = built(&fake, &film_1080p());
+
+            let reason = failure_reason(result);
+            assert!(reason.contains("longer"), "{reason}");
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(10), "took {took:?}");
+            assert_eq!(fractions, [1.0]);
+            assert_eq!(fake.files(), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_proxy_that_reached_its_size_limit_has_failed() {
+            let fake = fake(Act::Full);
+
+            let (result, _) = built(&fake, &film_1080p());
+
+            let reason = failure_reason(result);
+            assert!(reason.contains("larger"), "{reason}");
+            assert_eq!(fake.files(), Vec::<String>::new());
         }
 
         // ----- links and marks -----

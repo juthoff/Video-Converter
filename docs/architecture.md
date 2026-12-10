@@ -313,6 +313,10 @@ The Editor plays the file that was opened from the Library. Why it works this wa
   proxy's files is replaced, and a `proxies/` folder that is a link is refused. FFmpeg opens the
   part file itself, so a program that swaps that file for a link in the moment between is not
   covered either.
+- A file may hold far more than it says. A proxy may take 4 MiB for every second of the file's
+  length, at least 64 MiB and at most 4 GiB (`vc_core::preview::proxy_max_bytes`), and may be a
+  tenth and five seconds longer than the file says (`proxy_max_duration`). One that goes past
+  either ends as `ffmpeg_failed` and leaves nothing behind.
 - The proxy keeps every frame of the source, in order and with the same distances in time,
   counted from zero. The player shows the start time of
   the frame on screen and steps by seeking to the middle of a frame (`ui/src/player/timecode.ts`).

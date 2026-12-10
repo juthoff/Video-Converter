@@ -152,6 +152,26 @@ pub fn proxy_height(source_height: u32) -> u32 {
     (source_height.min(PROXY_MAX_HEIGHT) & !1).max(2)
 }
 
+/// The size a proxy may reach, in bytes, for a file of this length in seconds.
+///
+/// A file may hold far more than it says, and its proxy would fill the disk. No real film comes
+/// near: the limit is about twenty times what a proxy normally takes.
+pub fn proxy_max_bytes(duration: Option<f64>) -> u64 {
+    const PER_SECOND: f64 = (4 * 1024 * 1024) as f64;
+    const LEAST: u64 = 64 * 1024 * 1024;
+    const MOST: u64 = 4 * 1024 * 1024 * 1024;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped to the two
+    usable(duration).map_or(MOST, |seconds| {
+        ((seconds * PER_SECOND) as u64).clamp(LEAST, MOST)
+    })
+}
+
+/// How long a proxy may become, in seconds, for a file of this length: the length with a tenth
+/// and five seconds to spare, since containers round and guess. `None` for an unknown length.
+pub fn proxy_max_duration(duration: Option<f64>) -> Option<f64> {
+    usable(duration).map(|seconds| seconds * 1.1 + 5.0)
+}
+
 #[cfg(test)]
 mod tests {
     //! Scenarios and the attributes they check:
@@ -212,6 +232,12 @@ mod tests {
     //! 20. A proxy is at most 540 pixels high: `PROXY_MAX_HEIGHT`.
     //! 21. The height is the source's, at most 540, rounded down to an even number and never
     //!     below 2: return value for 2160, 1080, 541, 540, 539, 361, 360, 180, 3, 2, 1 and 0.
+    //!
+    //! `proxy_max_bytes` and `proxy_max_duration` (issue #95)
+    //! 22. A proxy may take 4 MiB for every second, but always 64 MiB and never more than 4 GiB;
+    //!     an unknown length gets the most: return value.
+    //! 23. It may be a tenth and 5 seconds longer than the file says; an unknown length gives no
+    //!     limit: return value.
 
     use super::*;
     use crate::media::{AudioProps, MediaInfo, Rational, Stream, StreamKind, VideoProps};
@@ -252,6 +278,36 @@ mod tests {
         bytes.extend_from_slice(&size.to_le_bytes());
         bytes.extend_from_slice(&modified_ms.to_le_bytes());
         format!("{:016x}", fnv1a64(&bytes))
+    }
+
+    // ----- limits of a proxy -----
+
+    #[test]
+    fn a_proxy_may_take_4_mib_a_second_between_64_mib_and_4_gib() {
+        const MIB: u64 = 1024 * 1024;
+        for (seconds, bytes) in [
+            (0.04, 64 * MIB),
+            (16.0, 64 * MIB),
+            (16.5, 66 * MIB),
+            (100.0, 400 * MIB),
+            (1024.0, 4096 * MIB),
+            (7200.0, 4096 * MIB),
+            (1e300, 4096 * MIB),
+        ] {
+            assert_eq!(proxy_max_bytes(Some(seconds)), bytes, "{seconds}");
+        }
+        for unknown in [None, Some(0.0), Some(-1.0), Some(f64::NAN)] {
+            assert_eq!(proxy_max_bytes(unknown), 4096 * MIB, "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_may_be_a_tenth_and_5_seconds_longer_than_the_file() {
+        assert_time(proxy_max_duration(Some(2.0)).unwrap(), 7.2, "2 s");
+        assert_time(proxy_max_duration(Some(7200.0)).unwrap(), 7925.0, "2 h");
+        for unknown in [None, Some(0.0), Some(-1.0), Some(f64::NAN)] {
+            assert_eq!(proxy_max_duration(unknown), None, "{unknown:?}");
+        }
     }
 
     // ----- sizes -----
