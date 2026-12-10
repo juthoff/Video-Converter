@@ -180,7 +180,10 @@ mod tests {
 
     use super::*;
     use crate::error::FfmpegError;
+    // Only the scenarios with a fake ffmpeg use these two, and those are Unix only.
+    #[cfg(unix)]
     use crate::job::CancelToken;
+    #[cfg(unix)]
     use std::fs;
     use std::path::{Path, PathBuf};
     use vc_core::media::{AudioProps, MediaInfo, Rational, Stream, StreamKind, VideoProps};
