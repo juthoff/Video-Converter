@@ -129,10 +129,11 @@ export function formatSize(bytes: number | null): string {
     // Chosen a second time from the rounded value: 9.996 rounds to 10, which takes the digits
     // of 10 ("10.0", not "10.00").
     const digits = digitsFor(Number(value.toFixed(digitsFor(value))));
-    text = `${value.toFixed(digits)} ${name}`;
+    const shown = value.toFixed(digits);
+    text = `${shown} ${name}`;
     // The last unit takes whatever is left, however large. A value that rounds up to 1024 is
     // shown in the next unit, not as "1024 KB".
-    if (Number(value.toFixed(digits)) < 1024) break;
+    if (Number(shown) < 1024) break;
   }
   return text;
 }

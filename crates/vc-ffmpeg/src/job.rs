@@ -196,8 +196,18 @@ fn run_until(
         // below, a pipe kept open by a process the job left behind is not waited for long:
         // one grace in total, however many lines such a process keeps printing.
         let until = Instant::now() + OUTPUT_GRACE;
-        while let Ok(line) = lines.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            on_line(&line);
+        loop {
+            // INVARIANT: the end of the grace is checked here and not left to `recv_timeout`,
+            // which still hands over a waiting line when given no time: a process that prints
+            // faster than `on_line` takes lines would otherwise keep the drain going.
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match lines.recv_timeout(left) {
+                Ok(line) => on_line(&line),
+                Err(_) => break,
+            }
         }
     }
     if status.success() {
@@ -386,9 +396,13 @@ mod tests {
     //!     `WAITING_LINES` reaches `on_line` after the cancel: `Ok(JobEnd::Cancelled)`, time from
     //!     cancel to return, lines received after the cancel, the process id no longer exists.
     //! 31. A job that exits but leaves behind a process that keeps printing to its stdout (a
-    //!     line every 100 ms for about 10 s) is waited for at most `OUTPUT_GRACE` in total, not
+    //!     line every 100 ms for about 3 s) is waited for at most `OUTPUT_GRACE` in total, not
     //!     a fresh `OUTPUT_GRACE` after every line (issue #96): `Ok(JobEnd::Finished)`, "first"
-    //!     among the lines received, time from start to return under 3 seconds.
+    //!     among the lines received, time from start to return under 2 seconds.
+    //! 32. The same for a process left behind that prints as fast as it can (`yes`) while a slow
+    //!     `on_line` takes lines, so that a line is always waiting when the grace runs out (issue
+    //!     #96): `Ok(JobEnd::Finished)`, "first" as the first line received, more than 100 lines
+    //!     of the process left behind received, time from start to return under 2 seconds.
 
     use super::*;
     use crate::error::FfmpegError;
@@ -1166,9 +1180,10 @@ mod tests {
             let pid_file = dir.path().join("left-behind");
             let _left_behind = KillOnDrop(pid_file.clone());
             // The loop inherits stdout and prints every 100 ms, far more often than
-            // `OUTPUT_GRACE`; it ends on its own after about 10 s, should the kill miss it.
+            // `OUTPUT_GRACE`; it ends on its own after about 3 s, should the kill miss it. A
+            // fresh grace per line would return only then, past the bound below.
             let script = format!(
-                "(i=0; while [ $i -lt 100 ]; do echo tick; sleep 0.1; i=$((i+1)); done) & \
+                "(i=0; while [ $i -lt 30 ]; do echo tick; sleep 0.1; i=$((i+1)); done) & \
                  echo $! > '{}'; echo first; exit 0",
                 pid_file.display()
             );
@@ -1190,7 +1205,55 @@ mod tests {
             assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
             assert!(lines.iter().any(|line| line == "first"), "{lines:?}");
             assert!(
-                took < Duration::from_secs(3),
+                took < Duration::from_secs(2),
+                "returned after {took:?}, having handed over {} lines",
+                lines.len()
+            );
+        }
+
+        #[test]
+        fn a_process_left_behind_printing_faster_than_on_line_is_waited_for_one_grace_in_total() {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("left-behind");
+            let _left_behind = KillOnDrop(pid_file.clone());
+            // `yes` inherits stdout and never stops on its own: it ends when the pipe closes or
+            // the kill reaches it. "first" is printed before it starts, so that none of its
+            // writes can split that line.
+            let script = format!(
+                "echo first; yes tick & echo $! > '{}'; exit 0",
+                pid_file.display()
+            );
+            let (sender, receiver) = mpsc::channel();
+            let started = Instant::now();
+            thread::spawn(move || {
+                let mut lines = Vec::new();
+                let result = run_with_output(
+                    Path::new("/bin/sh"),
+                    &strings(&["-c", &script]),
+                    Priority::Normal,
+                    &CancelToken::default(),
+                    &mut |line: &str| {
+                        // Slow: `yes` prints many lines in this time, so one is always waiting.
+                        // Not slower, as a batch of `WAITING_LINES` may be taken before the exit
+                        // is noticed, and that time counts against the bound below.
+                        thread::sleep(Duration::from_micros(200));
+                        lines.push(line.to_owned());
+                    },
+                );
+                let _ = sender.send((result, lines));
+            });
+
+            let (result, lines) = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("run_with_output did not return");
+            let took = started.elapsed();
+
+            assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
+            assert_eq!(lines.first().map(String::as_str), Some("first"));
+            let ticks = lines.iter().filter(|line| *line == "tick").count();
+            assert!(ticks > 100, "premise: only {ticks} lines of `yes`");
+            assert!(
+                took < Duration::from_secs(2),
                 "returned after {took:?}, having handed over {} lines",
                 lines.len()
             );

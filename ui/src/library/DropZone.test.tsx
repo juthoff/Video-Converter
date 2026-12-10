@@ -15,6 +15,9 @@
  * 7. The status is in the document and empty before any drag (a live region that appeared with
  *    its text would not be announced), and the overlay text appears inside that same element on
  *    "enter": role `status`, its emptiness, element identity, overlay text inside it.
+ * 8. After a re-render with a new `onDropped`, a drop calls the new one and not the old one,
+ *    through the subscription made at mount: calls to `onDragDropEvent`, calls to each
+ *    `onDropped`, arguments of `expand_paths`.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { act, render, screen } from "@testing-library/react";
@@ -277,5 +280,22 @@ describe("DropZone drop", () => {
     expect(expandCalls()).toEqual([["expand_paths", { paths: dropped }]]);
     expect(entryPaths()).toEqual(dropped);
     expect(onDropped).toHaveBeenCalledTimes(1);
+  });
+
+  it("calls the onDropped of the latest render, through the subscription made at mount", async () => {
+    const first = vi.fn();
+    const latest = vi.fn();
+    const { rerender } = render(tree(first));
+    await settle();
+
+    rerender(tree(latest));
+    await settle();
+    emit({ type: "drop", paths: ["/Users/me/a.mp4"], position: POSITION });
+    await settle();
+
+    expect(webview.onDragDropEvent).toHaveBeenCalledTimes(1);
+    expect(first).not.toHaveBeenCalled();
+    expect(latest).toHaveBeenCalledTimes(1);
+    expect(expandCalls()).toEqual([["expand_paths", { paths: ["/Users/me/a.mp4"] }]]);
   });
 });

@@ -59,14 +59,19 @@ const SUBSAMPLINGS: ReadonlyMap<string, string> = new Map([
 
 /**
  * The subsampling digits of the semi-planar formats, by the start of their name: nv12, nv21,
- * nv16, nv24, nv42, and the high-bit-depth p010, p016, p210, p216, p410, p416.
+ * nv16, nv20, nv24, nv42, and the high-bit-depth p010, p016, p210, p216, p410, p416.
  */
 const SEMI_PLANAR: ReadonlyMap<string, string> = new Map([
+  // INVARIANT: the keys are what the pattern in `pixelFormatDescription` takes from the name,
+  // four characters of an `nv` format and two of a `p` one; change the two together.
   ["nv12", "420"],
   ["nv21", "420"],
   ["nv16", "422"],
+  // FFmpeg's name for nv16 with 10 bits (nv20le, nv20be); the digits are no layout of their own.
+  ["nv20", "422"],
   ["nv24", "444"],
   ["nv42", "444"],
+  // In pXYY the X alone gives the subsampling (0, 2, 4); YY is the bit depth, as in p010, p216.
   ["p0", "420"],
   ["p2", "422"],
   ["p4", "444"],

@@ -19,6 +19,9 @@
  * 9. Formats with alpha (yuva…) are described like those without.
  * 10. Semi-planar formats (nv12, nv16, nv24, p010le) are described by bit depth and
  *     subsampling like the yuv ones; grey formats (gray, gray10le) by bit depth and "grayscale".
+ *     So are the other semi-planar families (nv21, nv42, p016le, p210le, p216le, p410le,
+ *     p416le); without a bit depth, a semi-planar format is its subsampling alone and a grey one
+ *     "grayscale".
  *
  * codecTagDescription
  * 11. Known four-character codes get a description, hvc1 and hev1 telling Apple's view apart.
@@ -151,8 +154,16 @@ describe("pixelFormatDescription", () => {
   it.each([
     ["nv12", 8, "8-bit 4:2:0"],
     ["nv16", 8, "8-bit 4:2:2"],
+    ["nv20le", 10, "10-bit 4:2:2"],
     ["nv24", 8, "8-bit 4:4:4"],
     ["p010le", 10, "10-bit 4:2:0"],
+    ["nv21", 8, "8-bit 4:2:0"],
+    ["nv42", 8, "8-bit 4:4:4"],
+    ["p016le", 16, "16-bit 4:2:0"],
+    ["p210le", 10, "10-bit 4:2:2"],
+    ["p216le", 16, "16-bit 4:2:2"],
+    ["p410le", 10, "10-bit 4:4:4"],
+    ["p416le", 16, "16-bit 4:4:4"],
   ])("describes the semi-planar %s with bit depth %s as %s", (pixelFormat, bitDepth, text) => {
     expect(pixelFormatDescription(videoProps(pixelFormat, bitDepth))).toBe(text);
   });
@@ -162,6 +173,14 @@ describe("pixelFormatDescription", () => {
     ["gray10le", 10, "10-bit grayscale"],
   ])("describes the grey %s with bit depth %s as %s", (pixelFormat, bitDepth, text) => {
     expect(pixelFormatDescription(videoProps(pixelFormat, bitDepth))).toBe(text);
+  });
+
+  it.each([
+    ["nv12", "4:2:0"],
+    ["p210le", "4:2:2"],
+    ["gray", "grayscale"],
+  ])("describes the semi-planar or grey %s without a bit depth as %s", (pixelFormat, description) => {
+    expect(pixelFormatDescription(videoProps(pixelFormat, null))).toBe(description);
   });
 });
 

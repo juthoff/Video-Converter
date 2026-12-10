@@ -255,8 +255,7 @@ fn start_thumbnail_worker(app: &tauri::App) {
                 },
             ),
             Err(error) => {
-                // Not the path; see `probe_file`.
-                tracing::warn!(kind = error.kind.as_str(), "Thumbnails could not be made");
+                warn_kind("Thumbnails could not be made")(&error);
                 handle.emit(
                     thumbnails::FAILED_EVENT,
                     ThumbnailsFailed {
@@ -340,8 +339,7 @@ fn start_proxy_worker(app: &tauri::App) {
                 },
             )),
             Err(error) => {
-                // Not the path; see `probe_file`.
-                tracing::warn!(kind = error.kind.as_str(), "A preview could not be made");
+                warn_kind("A preview could not be made")(&error);
                 told(handle.emit(
                     preview::FAILED_EVENT,
                     ProxyFailed {

@@ -93,6 +93,11 @@
  *     `invoke`, resolved value.
  * 47. A rejected `find_cover` rejects with the normalised error, a backend error as is:
  *     rejection value.
+ *
+ * Failures thrown at once
+ * 48. A Tauri function that throws instead of rejecting still makes the call reject (not throw)
+ *     with a `BackendError`, for a command (`getAppInfo`), both pickers and `onFilesDropped`:
+ *     whether the call throws, rejection value.
  */
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -909,6 +914,36 @@ describe("findCover", () => {
     await expect(findCover(FILM)).rejects.toEqual({
       kind: "internal",
       message: "command find_cover not found",
+      detail: null,
+    });
+  });
+});
+
+describe("a Tauri function that throws at once", () => {
+  /** What Tauri's functions throw outside the app, where its internals are missing. */
+  function thrown(): never {
+    throw new TypeError("window.__TAURI_INTERNALS__ is undefined");
+  }
+
+  it.each<[string, () => void, () => Promise<unknown>]>([
+    ["getAppInfo", () => vi.mocked(invoke).mockImplementationOnce(thrown), () => getAppInfo()],
+    ["pickFiles", () => vi.mocked(open).mockImplementationOnce(thrown), () => pickFiles()],
+    ["pickFolders", () => vi.mocked(open).mockImplementationOnce(thrown), () => pickFolders()],
+    [
+      "onFilesDropped",
+      () => webview.onDragDropEvent.mockImplementationOnce(thrown),
+      () => onFilesDropped(() => undefined),
+    ],
+  ])("makes %s reject with a BackendError instead of throwing", async (_name, fail, call) => {
+    fail();
+
+    let pending: Promise<unknown> | undefined;
+    expect(() => {
+      pending = call();
+    }).not.toThrow();
+    await expect(pending).rejects.toEqual({
+      kind: "internal",
+      message: "window.__TAURI_INTERNALS__ is undefined",
       detail: null,
     });
   });

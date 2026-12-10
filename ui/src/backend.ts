@@ -64,6 +64,8 @@ export function hasBackend(): boolean {
 /** Runs `work` and throws whatever goes wrong in it as a `BackendError`. */
 async function asBackend<T>(work: () => Promise<T>): Promise<T> {
   try {
+    // INVARIANT: the Tauri function is called in here, not by the caller: outside the app it
+    // throws at once instead of rejecting, and only a throw in here becomes a rejection.
     return await work();
   } catch (error) {
     throw toBackendError(error);
