@@ -432,8 +432,9 @@ button {
   pointer-events: none;
 }
 
-/* Shown over the whole window while files are dragged across it. It takes no clicks: the
-   drop itself is reported by the window, not by this element. */
+/* Shown over the whole window while files are dragged across it. It takes no clicks, as it
+   inherits `pointer-events: none` from `.drop-zone`: the drop itself is reported by the window,
+   not by this element. */
 .drop-overlay {
   position: fixed;
   inset: 8px;
@@ -444,5 +445,4 @@ button {
   background: color-mix(in srgb, var(--bg) 85%, transparent);
   border: 2px dashed var(--accent);
   border-radius: 10px;
-  pointer-events: none;
 }

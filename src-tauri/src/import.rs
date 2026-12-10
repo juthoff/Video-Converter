@@ -52,18 +52,17 @@ struct Search {
 }
 
 impl Search {
-    /// Adds `file` unless it is there already. `false` when the file limit is reached.
-    fn keep(&mut self, file: String) -> bool {
+    /// Adds `file` unless it is there already, or notes that the file limit is reached.
+    fn keep(&mut self, file: String) {
         if self.seen.contains(&file) {
-            return true;
+            return;
         }
         if self.files.len() >= self.limits.max_files {
             self.truncated = true;
-            return false;
+            return;
         }
         self.seen.insert(file.clone());
         self.files.push(file);
-        true
     }
 
     /// Collects the video files in `folder` and below, sorted by path without regard to case.

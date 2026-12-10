@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { hasBackend, onFilesDropped } from "../backend";
 import { useReportError } from "../errors";
 import { useLibrary } from "./LibraryProvider";
@@ -15,10 +15,10 @@ export function DropZone({ onDropped }: { onDropped: () => void }) {
   const [dragging, setDragging] = useState(false);
 
   // The subscription is made once and must always call the latest functions, so they are
-  // read through refs and not listed as the effect's dependencies.
-  const latest = useRef({ add, onDropped });
-  useEffect(() => {
-    latest.current = { add, onDropped };
+  // called through an effect event and not listed as the effect's dependencies.
+  const dropped = useEffectEvent((paths: string[]) => {
+    void add(paths);
+    onDropped();
   });
 
   useEffect(() => {
@@ -29,9 +29,7 @@ export function DropZone({ onDropped }: { onDropped: () => void }) {
       // Between unmount and the end of the subscription an event can still arrive.
       if (unmounted) return;
       setDragging(event.type === "enter");
-      if (event.type !== "drop") return;
-      void latest.current.add(event.paths);
-      latest.current.onDropped();
+      if (event.type === "drop") dropped(event.paths);
     }).then(
       (stop) => {
         // Subscribing takes a moment. If the component is gone by then (as in StrictMode's

@@ -29,15 +29,10 @@ impl ToolchainCache {
         Ok(found.insert(locate()?).clone())
     }
 
-    /// Stores the outcome of a fresh check; `None` forgets.
-    pub fn set(&self, found: Option<Toolchain>) {
-        *self.lock() = found;
-    }
-
     /// Forgets the toolchain, so that the next use searches again. For when the settings that
     /// say where FFmpeg is have changed.
     pub fn clear(&self) {
-        self.set(None);
+        *self.lock() = None;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Toolchain>> {
@@ -57,11 +52,9 @@ mod tests {
     //!    returned `Toolchain`, number of `locate` runs.
     //! 3. A failure is returned and not remembered: the next call locates again: error kind,
     //!    the returned `Toolchain`, number of `locate` runs.
-    //! 4. `set(Some(..))` stores a toolchain that is then returned without locating: the
-    //!    returned `Toolchain`, number of `locate` runs.
-    //! 5. `set(None)` and `clear()` forget: the next call locates again: the returned
-    //!    `Toolchain`, number of `locate` runs.
-    //! 6. Two threads asking at once locate only once and both get the toolchain: number of
+    //! 4. `clear()` forgets: the next call locates again: the returned `Toolchain`, number of
+    //!    `locate` runs.
+    //! 5. Two threads asking at once locate only once and both get the toolchain: number of
     //!    `locate` runs, both returned values.
 
     use super::*;
@@ -149,34 +142,16 @@ mod tests {
     }
 
     #[test]
-    fn a_set_toolchain_is_returned_without_locating() {
+    fn clear_forgets_the_toolchain() {
         let cache = ToolchainCache::default();
         let runs = AtomicUsize::new(0);
-        cache.get_or_locate(finds(toolchain("a"), &runs)).unwrap();
+        cache.get_or_locate(finds(toolchain("old"), &runs)).unwrap();
 
-        cache.set(Some(toolchain("checked")));
-        let found = cache.get_or_locate(finds(toolchain("b"), &runs)).unwrap();
+        cache.clear();
+        let found = cache.get_or_locate(finds(toolchain("new"), &runs)).unwrap();
 
-        assert_eq!(found, toolchain("checked"));
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn set_none_and_clear_forget_the_toolchain() {
-        for forget in [
-            (|cache: &ToolchainCache| cache.set(None)) as fn(&ToolchainCache),
-            |cache: &ToolchainCache| cache.clear(),
-        ] {
-            let cache = ToolchainCache::default();
-            let runs = AtomicUsize::new(0);
-            cache.get_or_locate(finds(toolchain("old"), &runs)).unwrap();
-
-            forget(&cache);
-            let found = cache.get_or_locate(finds(toolchain("new"), &runs)).unwrap();
-
-            assert_eq!(found, toolchain("new"));
-            assert_eq!(runs.load(Ordering::SeqCst), 2);
-        }
+        assert_eq!(found, toolchain("new"));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
     #[test]

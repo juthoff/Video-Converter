@@ -159,16 +159,25 @@ async fn blocking<T: Send + 'static>(
 #[tauri::command]
 async fn ffmpeg_status(app: tauri::AppHandle) -> Result<FfmpegStatus, CommandError> {
     let found = blocking("The FFmpeg check", move || {
-        let cache = app.state::<ToolchainCache>();
-        // INVARIANT: forget, then search through the cache, so that the settings are read
-        // under its lock as in `probe_file`. A check that ran past a settings change would
-        // otherwise put the FFmpeg of the old folder back. A file probed between the two
-        // steps may do the search instead; it read the same settings.
-        cache.clear();
-        cache.get_or_locate(|| find_ffmpeg(&app.state::<SettingsStore>().get()))
+        check_with(&app.state::<ToolchainCache>(), || {
+            find_ffmpeg(&app.state::<SettingsStore>().get())
+        })
     })
     .await?;
     Ok(found?.into())
+}
+
+/// Searches for FFmpeg afresh with `locate` and remembers what it finds in `cache`.
+fn check_with(
+    cache: &ToolchainCache,
+    locate: impl FnOnce() -> Result<Toolchain, FfmpegError>,
+) -> Result<Toolchain, FfmpegError> {
+    // INVARIANT: forget, then search through the cache, so that the settings are read
+    // under its lock as in `probe_file`. A check that ran past a settings change would
+    // otherwise put the FFmpeg of the old folder back. A file probed between the two
+    // steps may do the search instead; it read the same settings.
+    cache.clear();
+    cache.get_or_locate(locate)
 }
 
 /// Turns the files and folders the user dropped or picked into the list of files to read.
@@ -791,6 +800,39 @@ mod tests {
             runs.fetch_add(1, Ordering::SeqCst);
             Ok(located())
         }
+    }
+
+    #[test]
+    fn a_fresh_check_searches_again_and_what_it_finds_is_used_afterwards() {
+        let cache = ToolchainCache::default();
+        let runs = AtomicUsize::new(0);
+        cache.get_or_locate(counting(&runs)).unwrap();
+
+        let checked = check_with(&cache, counting(&runs)).unwrap();
+        let used = cache.get_or_locate(counting(&runs)).unwrap();
+
+        assert_eq!(checked, located());
+        assert_eq!(used, located());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_fresh_check_that_fails_forgets_the_toolchain_found_before() {
+        let cache = ToolchainCache::default();
+        let runs = AtomicUsize::new(0);
+        cache.get_or_locate(counting(&runs)).unwrap();
+
+        let error = check_with(&cache, || {
+            Err(FfmpegError::NotFound {
+                settings_dir: None,
+                searched: Vec::new(),
+            })
+        })
+        .expect_err("nothing found");
+        cache.get_or_locate(counting(&runs)).unwrap();
+
+        assert_eq!(error.kind(), ErrorKind::FfmpegNotFound);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
     #[test]

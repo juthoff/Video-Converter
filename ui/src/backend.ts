@@ -61,12 +61,17 @@ export function hasBackend(): boolean {
   return isTauri();
 }
 
-async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+/** Runs `work` and throws whatever goes wrong in it as a `BackendError`. */
+async function asBackend<T>(work: () => Promise<T>): Promise<T> {
   try {
-    return await invoke<T>(command, args);
+    return await work();
   } catch (error) {
     throw toBackendError(error);
   }
+}
+
+function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  return asBackend(() => invoke<T>(command, args));
 }
 
 /** Mirrors `AppInfo` in `src-tauri/src/lib.rs`. */
@@ -286,9 +291,9 @@ function chosen(answer: string | string[] | null): string[] {
 }
 
 /** Lets the user choose files with the system dialog. Resolves with none when they cancel. */
-export async function pickFiles(): Promise<string[]> {
-  try {
-    return chosen(
+export function pickFiles(): Promise<string[]> {
+  return asBackend(async () =>
+    chosen(
       await open({
         multiple: true,
         directory: false,
@@ -298,19 +303,15 @@ export async function pickFiles(): Promise<string[]> {
           { name: "All files", extensions: ["*"] },
         ],
       }),
-    );
-  } catch (error) {
-    throw toBackendError(error);
-  }
+    ),
+  );
 }
 
 /** Lets the user choose folders with the system dialog. Resolves with none when they cancel. */
-export async function pickFolders(): Promise<string[]> {
-  try {
-    return chosen(await open({ multiple: true, directory: true, title: "Add folder" }));
-  } catch (error) {
-    throw toBackendError(error);
-  }
+export function pickFolders(): Promise<string[]> {
+  return asBackend(async () =>
+    chosen(await open({ multiple: true, directory: true, title: "Add folder" })),
+  );
 }
 
 /** What happens while the user drags files over the window. */
@@ -320,19 +321,17 @@ export type DropEvent = { type: "enter" } | { type: "leave" } | { type: "drop"; 
  * Calls `handler` when files are dragged into the window, out of it, or dropped on it.
  * Resolves with the function that ends the subscription.
  */
-export async function onFilesDropped(handler: (event: DropEvent) => void): Promise<() => void> {
-  try {
-    // Needs the window's `dragDropEnabled` in `src-tauri/tauri.conf.json`, which is on when
-    // not set. Switched off there, these events never arrive.
-    return await getCurrentWebview().onDragDropEvent(({ payload }) => {
+export function onFilesDropped(handler: (event: DropEvent) => void): Promise<() => void> {
+  // Needs the window's `dragDropEnabled` in `src-tauri/tauri.conf.json`, which is on when
+  // not set. Switched off there, these events never arrive.
+  return asBackend(() =>
+    getCurrentWebview().onDragDropEvent(({ payload }) => {
       // "over" arrives for every mouse movement and says nothing new.
       if (payload.type === "enter") handler({ type: "enter" });
       else if (payload.type === "leave") handler({ type: "leave" });
       else if (payload.type === "drop") handler({ type: "drop", paths: payload.paths });
-    });
-  } catch (error) {
-    throw toBackendError(error);
-  }
+    }),
+  );
 }
 
 /** The small pictures that stand for a file, as URLs an `<img>` can load. */
