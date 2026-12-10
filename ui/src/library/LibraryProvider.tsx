@@ -13,6 +13,8 @@ import {
   useState,
 } from "react";
 import {
+  assetUrl,
+  findCover,
   type BackendError,
   cancelThumbnails,
   expandPaths,
@@ -47,6 +49,12 @@ export interface LibraryEntry {
   error: BackendError | null;
   /** The file's poster and frame strip, once they are made. Audio files never get any. */
   thumbnails: Thumbnails | null;
+  /**
+   * The cover picture that lies beside the file (`cover.jpg`), if there is one: a URL an
+   * `<img>` can load, and the picture's file name. A cover inside the file is a stream of
+   * `media` instead.
+   */
+  cover: { url: string; name: string } | null;
 }
 
 export interface Library {
@@ -113,8 +121,19 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     (path: string, ticket: number, result: Pick<LibraryEntry, "status" | "media" | "error">) => {
       if (listed.current.get(path) !== ticket) return;
       change(path, result);
-      // Pictures only for what has a picture: not for audio files, and cover art is none.
-      if (result.media === null || mainVideo(result.media) === undefined) return;
+      if (result.media === null) return;
+      // Every file that was read may have a cover beside it, music included.
+      findCover(path).then((found) => {
+        // As for the probe: an answer for a file removed meanwhile, or for an earlier listing
+        // of it, has nowhere to go.
+        if (found === null || listed.current.get(path) !== ticket) return;
+        change(path, { cover: { url: assetUrl(found), name: fileName(found) } });
+      }, (error: unknown) => {
+        // A file removed meanwhile is no reason for a message.
+        if (listed.current.get(path) === ticket) reportError(error);
+      });
+      // Frames only for what has a picture: not for audio files, and cover art is none.
+      if (mainVideo(result.media) === undefined) return;
       awaited.current.add(path);
       requestThumbnails(path, result.media.duration).catch((error: unknown) => {
         awaited.current.delete(path);
@@ -205,6 +224,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           media: null,
           error: null,
           thumbnails: null,
+          cover: null,
         });
       }
       if (added.length > 0) setEntries((current) => [...current, ...added]);

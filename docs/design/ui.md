@@ -112,6 +112,10 @@ shown as the file has it, with what it means in plain words next to it, for exam
 `ac3 (Dolby Digital)` or `5.1(side) (Surround 5.1)`. For a file that could not be read it shows
 the reason and what FFmpeg said.
 
+Each row starts with a small picture: a frame from the video, or the cover when a file named
+`cover.jpg` (or `.jpeg`, `.png`, `.webp`) lies in the same folder. The inspector names that
+cover file under "File" and shows it.
+
 ## Editor
 
 Where one file is trimmed, cut and given chapters.

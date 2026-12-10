@@ -364,6 +364,15 @@ export function cancelThumbnails(path: string): Promise<void> {
   return call<void>("cancel_thumbnails", { path });
 }
 
+/**
+ * Looks for a cover picture beside the file at `path`: a file named `cover` with a picture's
+ * ending in the same folder. Resolves with its path, for `assetUrl`, or `null` when there is
+ * none. A cover inside the file is a stream of its `MediaInfo` and not found here.
+ */
+export function findCover(path: string): Promise<string | null> {
+  return call<string | null>("find_cover", { path });
+}
+
 /** The answer to `requestThumbnails`, for the file at `path`. */
 export type ThumbnailEvent =
   | { type: "ready"; path: string; thumbnails: Thumbnails }

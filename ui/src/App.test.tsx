@@ -104,6 +104,12 @@
  * Routing from outside the sidebar (`showView` in `route.ts`)
  * 48. `showView` writes the view's hash, and the App follows through `hashchange` without
  *     anything else being done: `window.location.hash`, level-1 heading, `aria-current`.
+ *
+ * Cover
+ * 49. A file added with Add files whose `find_cover` answers `/videos/cover.jpg` shows that
+ *     picture in its row and, once the row is selected, in the inspector with its file name:
+ *     arguments of `find_cover`, `src` of the row's `.library-poster`, `src` of the
+ *     inspector's `.inspector-cover`, text of the inspector's "Cover" value.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -127,6 +133,8 @@ const backend = vi.hoisted(() => ({
     Promise.reject(new Error(`unexpected probe of ${path}`)),
   openPreview: (path: string): Promise<unknown> =>
     Promise.resolve({ kind: "direct", path, reason: null }),
+  /** The cover found beside the file at `path`: none. */
+  findCover: (() => Promise.resolve(null)) as (path: string) => Promise<unknown>,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -136,6 +144,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "ffmpeg_status") return backend.ffmpegStatus();
     if (command === "expand_paths") return backend.expandPaths(args?.paths as string[]);
     if (command === "probe_file") return backend.probeFile(args?.path as string);
+    if (command === "find_cover") return backend.findCover(args?.path as string);
     if (command === "open_preview") return backend.openPreview(args?.path as string);
     if (command === "cancel_preview") return null;
     throw new Error(`unexpected command ${command}`);
@@ -282,6 +291,7 @@ beforeEach(() => {
   backend.expandPaths = (paths) => Promise.resolve({ files: paths, truncated: false });
   backend.probeFile = () => Promise.resolve(NO_STREAMS);
   backend.openPreview = (path) => Promise.resolve({ kind: "direct", path, reason: null });
+  backend.findCover = () => Promise.resolve(null);
   dragDrop.handlers.clear();
   vi.mocked(invoke).mockClear();
   // `replaceState` rather than `location.hash = ""`: jsdom fires `hashchange` for a hash
@@ -1020,6 +1030,36 @@ describe("App opening a file in the Editor", () => {
 
     expect(window.location.hash).toBe("#/editor");
     expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+  });
+});
+
+describe("App cover", () => {
+  it("shows the cover found beside an added file in its row and in the inspector", async () => {
+    const video = "/videos/Holiday.mov";
+    const cover = "asset://localhost/%2Fvideos%2Fcover.jpg";
+    backend.open = () => Promise.resolve([video]);
+    backend.findCover = (path) => Promise.resolve(path === video ? "/videos/cover.jpg" : null);
+    render(<App />);
+    const main = within(screen.getByRole("main"));
+
+    await userEvent.click(main.getByRole("button", { name: "Add files" }));
+    await waitFor(() => expect(libraryRows()).toEqual([video]));
+
+    const name = within(screen.getByRole("table", { name: "Files" })).getByTitle(video);
+    await waitFor(() =>
+      expect(name.querySelector(".library-poster")).toHaveAttribute("src", cover),
+    );
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([command]) => command === "find_cover"),
+    ).toEqual([["find_cover", { path: video }]]);
+
+    await userEvent.click(name);
+
+    const inspector = screen.getByRole("region", { name: "Inspector" });
+    expect(inspector.querySelector(".inspector-cover")).toHaveAttribute("src", cover);
+    expect(within(inspector).getByText("Cover").nextElementSibling).toHaveTextContent(
+      /cover\.jpg.*beside the file/,
+    );
   });
 });
 

@@ -86,6 +86,13 @@
  * 45. When a later subscription fails, the earlier ones are ended and the promise rejects with a
  *     `BackendError`; when the first fails, it rejects too: calls to the earlier unlisten
  *     functions, rejection value.
+ *
+ * Cover
+ * 46. `findCover` sends the path to `find_cover` and resolves with the cover's path as the
+ *     backend sent it (not an asset URL), or with null when there is none: arguments passed to
+ *     `invoke`, resolved value.
+ * 47. A rejected `find_cover` rejects with the normalised error, a backend error as is:
+ *     rejection value.
  */
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -106,6 +113,7 @@ import {
   cancelPreview,
   cancelThumbnails,
   expandPaths,
+  findCover,
   getAppInfo,
   getFfmpegStatus,
   getSettings,
@@ -868,6 +876,39 @@ describe("onProxy", () => {
     await expect(onProxy(() => undefined)).rejects.toEqual({
       kind: "internal",
       message: "event.listen not allowed",
+      detail: null,
+    });
+  });
+});
+
+describe("findCover", () => {
+  it.each([
+    ["the cover's path", "/Users/me/Movies/cover.jpg"],
+    ["null for no cover", null],
+  ])("sends the path to find_cover and resolves with %s", async (_name, answer) => {
+    vi.mocked(invoke).mockResolvedValueOnce(answer);
+
+    await expect(findCover(FILM)).resolves.toBe(answer);
+    expect(vi.mocked(invoke).mock.lastCall).toEqual(["find_cover", { path: FILM }]);
+  });
+
+  it("rejects with the backend error as is", async () => {
+    const refused = {
+      kind: "io",
+      message: "The folder of Film (2020).mkv could not be read.",
+      detail: "os error 13",
+    };
+    vi.mocked(invoke).mockRejectedValueOnce(refused);
+
+    await expect(findCover(FILM)).rejects.toEqual(refused);
+  });
+
+  it("rejects with the normalised error when Tauri fails", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce("command find_cover not found");
+
+    await expect(findCover(FILM)).rejects.toEqual({
+      kind: "internal",
+      message: "command find_cover not found",
       detail: null,
     });
   });

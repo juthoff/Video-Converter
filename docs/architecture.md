@@ -232,6 +232,24 @@ thumbnails of all the others.
 
 Nothing removes old thumbnails yet, and the `cacheLimitMb` setting is not enforced (#41).
 
+## Cover files
+
+A cover can be inside the file, as a stream the probe marks as cover art, or beside it as a
+file of its own. For the second kind the UI asks `find_cover(path)` once for every file that
+was read.
+
+- A cover file is named `cover` with the ending `jpg`, `jpeg`, `png` or `webp`, in the usual
+  spellings (`cover.jpg`, `Cover.jpg`, `COVER.JPG`, …; `vc_core::media::cover_file_names`).
+  With several, JPEG wins over PNG and PNG over WebP. It counts for every file in its folder.
+- The names are tried one by one. The folder is not listed: it may hold thousands of files,
+  and the question comes once per file.
+- The picture is only read, and shown as it is: the shell adds that one file to the asset
+  protocol's scope. The Library row shows it in place of the frame from the video, the
+  inspector under "File". A file named like a cover that is no picture fails to load, and the
+  row shows the frame again.
+- Not done yet: `find_cover` takes any path (#78), and a large cover is loaded at full size
+  for a small row and looked up once per file (#107).
+
 ## Preview
 
 The Editor plays the file that was opened from the Library. Why it works this way is
