@@ -3,6 +3,8 @@
  * here, so components never call `invoke` with a bare string.
  */
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open } from "@tauri-apps/plugin-dialog";
 
 /** Mirrors `ErrorKind` in `crates/vc-core/src/error.rs`. */
 export type ErrorKind =
@@ -129,4 +131,204 @@ export function getSettings(): Promise<Settings> {
  */
 export function updateSettings(settings: Settings): Promise<Settings> {
   return call<Settings>("update_settings", { settings });
+}
+
+/** One tag of a container or stream. Mirrors `Tag` in `crates/vc-core/src/media.rs`. */
+export interface Tag {
+  key: string;
+  value: string;
+}
+
+/** Mirrors `StreamKind` in `crates/vc-core/src/media.rs`. */
+export type StreamKind = "video" | "audio" | "subtitle" | "data" | "attachment";
+
+/** A fraction, as FFmpeg writes frame rates. Mirrors `Rational` in `crates/vc-core/src/media.rs`. */
+export interface Rational {
+  num: number;
+  den: number;
+}
+
+/** Mirrors `VideoProps` in `crates/vc-core/src/media.rs`. */
+export interface VideoProps {
+  width: number;
+  height: number;
+  /** ffprobe's pixel format name, for example `yuv420p10le`. */
+  pixelFormat: string | null;
+  frameRate: Rational | null;
+  /** Bits per colour component. */
+  bitDepth: number | null;
+  /** The stream is a cover picture, not video to play. */
+  coverArt: boolean;
+}
+
+/** Mirrors `AudioProps` in `crates/vc-core/src/media.rs`. */
+export interface AudioProps {
+  channels: number | null;
+  /** ffprobe's layout name, for example `stereo` or `5.1(side)`. */
+  channelLayout: string | null;
+  /** In hertz. */
+  sampleRate: number | null;
+}
+
+/**
+ * One stream of a file. Mirrors `Stream` in `crates/vc-core/src/media.rs`; named `MediaStream`
+ * here because `Stream` would read as the browser's.
+ */
+export interface MediaStream {
+  index: number;
+  kind: StreamKind;
+  /** ffprobe's codec name, for example `h264`. */
+  codec: string | null;
+  profile: string | null;
+  /** The four-character code the container stores for the codec, for example `hvc1`. */
+  codecTag: string | null;
+  language: string | null;
+  title: string | null;
+  /** In seconds. */
+  duration: number | null;
+  /** In bits per second. */
+  bitRate: number | null;
+  /** The dispositions that are set, by ffprobe's names, for example `default`. */
+  dispositions: string[];
+  tags: Tag[];
+  encrypted: boolean;
+  /** Set for video streams only. */
+  video: VideoProps | null;
+  /** Set for audio streams only. */
+  audio: AudioProps | null;
+}
+
+/** A named section of the timeline, in seconds. Mirrors `Chapter` in `crates/vc-core/src/media.rs`. */
+export interface Chapter {
+  start: number;
+  end: number;
+  title: string | null;
+}
+
+/** Mirrors `Mp4Layout` in `crates/vc-core/src/media.rs`. */
+export interface Mp4Layout {
+  /** The index comes before the media data. */
+  faststart: boolean;
+  fragmented: boolean;
+}
+
+/** Everything the app knows about one media file. Mirrors `MediaInfo` in `crates/vc-core/src/media.rs`. */
+export interface MediaInfo {
+  /** ffprobe's format name, a list such as `mov,mp4,m4a,3gp,3g2,mj2`. */
+  container: string;
+  containerName: string | null;
+  /** In seconds. */
+  duration: number | null;
+  /** In bytes. */
+  size: number | null;
+  /** In bits per second. */
+  bitRate: number | null;
+  streams: MediaStream[];
+  tags: Tag[];
+  chapters: Chapter[];
+  /** For MP4-family files only. */
+  mp4Layout: Mp4Layout | null;
+}
+
+/** Mirrors `Expanded` in `src-tauri/src/import.rs`. */
+export interface ExpandedPaths {
+  files: string[];
+  /** A limit was reached and files were left out. */
+  truncated: boolean;
+}
+
+/**
+ * Turns the files and folders the user dropped or picked into the files to read. Folders are
+ * searched for video files; a file given by itself is kept whatever it is.
+ */
+export function expandPaths(paths: string[]): Promise<ExpandedPaths> {
+  return call<ExpandedPaths>("expand_paths", { paths });
+}
+
+/**
+ * Reads what a file holds. Rejects with `media_unreadable` when it is no media, which is an
+ * outcome to show next to the file, not an error of the app.
+ */
+export function probeFile(path: string): Promise<MediaInfo> {
+  return call<MediaInfo>("probe_file", { path });
+}
+
+/**
+ * The file extensions a folder is searched for, and the file dialog's filter. Mirrors
+ * `VIDEO_EXTENSIONS` in `crates/vc-core/src/media.rs`; a test compares the two.
+ */
+export const VIDEO_EXTENSIONS: readonly string[] = [
+  "mp4",
+  "m4v",
+  "mov",
+  "mkv",
+  "webm",
+  "avi",
+  "wmv",
+  "flv",
+  "mpg",
+  "mpeg",
+  "ts",
+  "m2ts",
+  "mts",
+  "vob",
+  "3gp",
+  "ogv",
+  "mxf",
+];
+
+/** What the system dialog answered, as a list: nothing chosen is an empty one. */
+function chosen(answer: string | string[] | null): string[] {
+  if (answer === null) return [];
+  return typeof answer === "string" ? [answer] : answer;
+}
+
+/** Lets the user choose files with the system dialog. Resolves with none when they cancel. */
+export async function pickFiles(): Promise<string[]> {
+  try {
+    return chosen(
+      await open({
+        multiple: true,
+        directory: false,
+        title: "Add files",
+        filters: [
+          { name: "Video", extensions: [...VIDEO_EXTENSIONS] },
+          { name: "All files", extensions: ["*"] },
+        ],
+      }),
+    );
+  } catch (error) {
+    throw toBackendError(error);
+  }
+}
+
+/** Lets the user choose folders with the system dialog. Resolves with none when they cancel. */
+export async function pickFolders(): Promise<string[]> {
+  try {
+    return chosen(await open({ multiple: true, directory: true, title: "Add folder" }));
+  } catch (error) {
+    throw toBackendError(error);
+  }
+}
+
+/** What happens while the user drags files over the window. */
+export type DropEvent = { type: "enter" } | { type: "leave" } | { type: "drop"; paths: string[] };
+
+/**
+ * Calls `handler` when files are dragged into the window, out of it, or dropped on it.
+ * Resolves with the function that ends the subscription.
+ */
+export async function onFilesDropped(handler: (event: DropEvent) => void): Promise<() => void> {
+  try {
+    // Needs the window's `dragDropEnabled` in `src-tauri/tauri.conf.json`, which is on when
+    // not set. Switched off there, these events never arrive.
+    return await getCurrentWebview().onDragDropEvent(({ payload }) => {
+      // "over" arrives for every mouse movement and says nothing new.
+      if (payload.type === "enter") handler({ type: "enter" });
+      else if (payload.type === "leave") handler({ type: "leave" });
+      else if (payload.type === "drop") handler({ type: "drop", paths: payload.paths });
+    });
+  } catch (error) {
+    throw toBackendError(error);
+  }
 }

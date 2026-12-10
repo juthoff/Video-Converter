@@ -162,6 +162,43 @@ The file is always handed to FFmpeg as `-i file:<absolute path>`, so that no fil
 read as an option or as a network address. A file ffprobe cannot read gives `media_unreadable`,
 with ffprobe's own words as the detail; a file that is not there gives `io`.
 
+## Importing files
+
+The user drops files or folders on the window or picks them with the system dialog
+(`tauri-plugin-dialog`, with only the `dialog:allow-open` permission). Either way the UI holds
+a list of paths, and two commands turn it into the library:
+
+| Command | Does |
+|---|---|
+| `expand_paths` | turns files and folders into the files to read (`src-tauri/src/import.rs`) |
+| `probe_file` | reads one file as described under [Reading a file](#reading-a-file) |
+
+`expand_paths` keeps a file that was given by itself whatever its name, so that reading it can
+say why it is no video. A folder is searched for the extensions in
+`vc_core::media::VIDEO_EXTENSIONS`, and the search is bounded so that a dropped home folder or
+disk cannot run away:
+
+| Rule | Value |
+|---|---|
+| folder levels searched below a given folder | 16 |
+| files returned by one call | 10,000 |
+| directory entries looked at by one call | 200,000 |
+| hidden entries (name starts with `.`) | skipped |
+| links to folders | not followed, since one could lead back up the tree |
+| names that are not valid text | skipped, since they cannot be sent to the UI or to FFmpeg |
+
+When a limit cuts the result short the UI says so. Network paths are accepted here: films on
+a NAS are a normal source. The two commands take any absolute path the UI sends; they do not
+yet check that the user dropped or picked it (#78).
+
+The UI reads at most four files at a time (`PROBE_CONCURRENCY` in
+`ui/src/library/LibraryProvider.tsx`). Each read is one ffprobe process on a blocking thread, so
+a hundred dropped files neither flood the machine nor block a command. The shell finds FFmpeg
+once and keeps it (`ToolchainCache`); `ffmpeg_status` always searches again and replaces what
+is kept, and saving the settings makes the next use search again.
+
+A file that cannot be read is not an error of the app. It stays in the list with the reason.
+
 ## Errors and logging
 
 Each crate has one error type: `vc_core::error::CoreError`, `vc_ffmpeg::error::FfmpegError` and,

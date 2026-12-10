@@ -198,3 +198,94 @@ button {
   max-width: 60ch;
   color: var(--muted);
 }
+
+/* Text for screen readers only, such as the Library's summary of the list. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.toolbar {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0 16px;
+}
+
+.toolbar button,
+.library-table button {
+  padding: 4px 12px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+/* Switched off with `aria-disabled`, not `disabled`: see FfmpegNotice.tsx. */
+.toolbar button[aria-disabled="true"] {
+  color: var(--muted);
+  cursor: default;
+}
+
+.library-note {
+  color: var(--muted);
+}
+
+.library-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.library-table th,
+.library-table td {
+  padding: 8px 12px 8px 0;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+
+.library-table thead th {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.library-table tbody th {
+  font-weight: 400;
+  /* A long file name wraps inside its column and leaves the others their room. */
+  overflow-wrap: anywhere;
+}
+
+.library-table td:last-child {
+  padding-right: 0;
+  text-align: right;
+}
+
+.library-problem {
+  margin-right: 12px;
+}
+
+/* The live region around the overlay. Out of the flow, so that it is no cell of `.app`'s grid. */
+.drop-zone {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* Shown over the whole window while files are dragged across it. It takes no clicks: the
+   drop itself is reported by the window, not by this element. */
+.drop-overlay {
+  position: fixed;
+  inset: 8px;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  border: 2px dashed var(--accent);
+  border-radius: 10px;
+  pointer-events: none;
+}

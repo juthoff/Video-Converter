@@ -78,6 +78,14 @@
  *     `status`, role `alert`.
  * 38. The answer of the check that the second effect run overtook is dropped, even a failure
  *     that would raise an alert: calls to `ffmpeg_status`, role `alert`, sidebar text.
+ *
+ * Library (shared by all views)
+ * 39. The list survives switching views, without reading the files again: rows of table
+ *     "Files" after Queue and back, calls to `probe_file`.
+ * 40. Files dropped while another view is shown are added and the Library view is shown:
+ *     heading, `aria-current`, arguments of `expand_paths`, rows of table "Files".
+ * 41. The drop zone's status and the Library's status are both there, each with its own text,
+ *     during a drag: number of role `status` elements, their texts in document order.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -92,15 +100,47 @@ const backend = vi.hoisted(() => ({
   isTauri: true,
   appInfo: (): Promise<unknown> => Promise.resolve(null),
   ffmpegStatus: (): Promise<unknown> => Promise.resolve(null),
+  /** What the file dialog returns. */
+  open: (): Promise<unknown> => Promise.resolve(null),
+  expandPaths: (paths: string[]): Promise<unknown> =>
+    Promise.resolve({ files: paths, truncated: false }),
+  probeFile: (path: string): Promise<unknown> =>
+    Promise.reject(new Error(`unexpected probe of ${path}`)),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => backend.isTauri,
-  invoke: vi.fn(async (command: string) => {
+  invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
     if (command === "app_info") return backend.appInfo();
     if (command === "ffmpeg_status") return backend.ffmpegStatus();
+    if (command === "expand_paths") return backend.expandPaths(args?.paths as string[]);
+    if (command === "probe_file") return backend.probeFile(args?.path as string);
     throw new Error(`unexpected command ${command}`);
   }),
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: () => backend.open(),
+}));
+
+/** Tauri's drag-and-drop subscription: the handlers subscribed right now. */
+const dragDrop = vi.hoisted(() => {
+  const handlers = new Set<(event: { event: string; id: number; payload: unknown }) => void>();
+  return {
+    handlers,
+    onDragDropEvent: (
+      handler: (event: { event: string; id: number; payload: unknown }) => void,
+    ) => {
+      handlers.add(handler);
+      return Promise.resolve(() => {
+        handlers.delete(handler);
+      });
+    },
+  };
+});
+
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({ onDragDropEvent: dragDrop.onDragDropEvent }),
 }));
 
 const APP_INFO = { name: "Video Converter", version: "9.9.9" };
@@ -123,6 +163,42 @@ const IO_ERROR = {
 };
 
 const NAV_NAMES = ["Library", "Editor", "Export", "Queue"] as const;
+
+const FILM = "/Users/me/Movies/Film (2020).mkv";
+const HOLIDAY = "/Users/me/Movies/Holiday.mov";
+
+/** What `probe_file` answers: a readable file without streams. */
+const NO_STREAMS = {
+  container: "matroska,webm",
+  containerName: null,
+  duration: 6730,
+  size: null,
+  bitRate: null,
+  streams: [],
+  tags: [],
+  chapters: [],
+  mp4Layout: null,
+};
+
+function probeFileCalls() {
+  return vi.mocked(invoke).mock.calls.filter(([command]) => command === "probe_file").length;
+}
+
+/** The full paths of the rows in the Library's table "Files", in order. */
+function libraryRows() {
+  return within(screen.getByRole("table", { name: "Files" }))
+    .getAllByTitle(/^\//)
+    .map((element) => element.getAttribute("title"));
+}
+
+/** Delivers a drag-and-drop payload as Tauri would, to every handler still subscribed. */
+function emitDragDrop(payload: unknown) {
+  act(() => {
+    for (const handler of [...dragDrop.handlers]) {
+      handler({ event: "tauri://drag-drop", id: 1, payload });
+    }
+  });
+}
 
 function sidebar() {
   return within(screen.getByRole("navigation", { name: "Views" }));
@@ -173,6 +249,10 @@ beforeEach(() => {
   backend.isTauri = true;
   backend.appInfo = () => Promise.resolve(APP_INFO);
   backend.ffmpegStatus = () => Promise.resolve(FFMPEG_STATUS);
+  backend.open = () => Promise.resolve(null);
+  backend.expandPaths = (paths) => Promise.resolve({ files: paths, truncated: false });
+  backend.probeFile = () => Promise.resolve(NO_STREAMS);
+  dragDrop.handlers.clear();
   vi.mocked(invoke).mockClear();
   // `replaceState` rather than `location.hash = ""`: jsdom fires `hashchange` for a hash
   // assignment a task later, which would reach the next test's App.
@@ -739,5 +819,62 @@ describe("App in StrictMode", () => {
     expect(await sidebar().findByText("FFmpeg 9.1")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(sidebar().queryByText("FFmpeg not usable")).not.toBeInTheDocument();
+  });
+});
+
+describe("App library", () => {
+  it("keeps the list when the view is switched, without reading the files again", async () => {
+    backend.open = () => Promise.resolve([FILM, HOLIDAY]);
+    render(<App />);
+
+    const main = within(screen.getByRole("main"));
+    await userEvent.click(main.getByRole("button", { name: "Add files" }));
+    await waitFor(() => expect(libraryRows()).toEqual([FILM, HOLIDAY]));
+    await waitFor(() => expect(probeFileCalls()).toBe(2));
+
+    await userEvent.click(navButton("Queue"));
+    expect(heading("Queue")).toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: "Files" })).not.toBeInTheDocument();
+    await userEvent.click(navButton("Library"));
+
+    expect(libraryRows()).toEqual([FILM, HOLIDAY]);
+    expect(probeFileCalls()).toBe(2);
+  });
+
+  it("adds files dropped while the Editor is shown and shows the Library", async () => {
+    window.location.hash = "#/editor";
+    render(<App />);
+    await sidebar().findByText("FFmpeg 9.1");
+    // The premise: the window listens for drops while the Editor is on screen.
+    await waitFor(() => expect(dragDrop.handlers.size).toBe(1));
+
+    const position = { type: "Physical", x: 1, y: 1 };
+    emitDragDrop({ type: "enter", paths: [FILM, HOLIDAY], position });
+    emitDragDrop({ type: "drop", paths: [FILM, HOLIDAY], position });
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Library" })).toBeInTheDocument();
+    expect(navButton("Library")).toHaveAttribute("aria-current", "page");
+    await waitFor(() => expect(libraryRows()).toEqual([FILM, HOLIDAY]));
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([command]) => command === "expand_paths"),
+    ).toEqual([["expand_paths", { paths: [FILM, HOLIDAY] }]]);
+  });
+
+  it("keeps the drop zone's status and the Library's status side by side", async () => {
+    backend.open = () => Promise.resolve([FILM]);
+    render(<App />);
+    await sidebar().findByText("FFmpeg 9.1");
+    await waitFor(() => expect(dragDrop.handlers.size).toBe(1));
+    const main = within(screen.getByRole("main"));
+    await userEvent.click(main.getByRole("button", { name: "Add files" }));
+    await waitFor(() => expect(main.getByRole("status")).toHaveTextContent("1 file in the library."));
+
+    emitDragDrop({ type: "enter", paths: [HOLIDAY], position: { type: "Physical", x: 1, y: 1 } });
+
+    // The drop zone comes first in the document, the Library's summary inside `main`.
+    expect(screen.getAllByRole("status").map((status) => status.textContent)).toEqual([
+      "Drop to add to the Library",
+      "1 file in the library.",
+    ]);
   });
 });

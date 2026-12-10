@@ -4,7 +4,29 @@
 //! `ui/src/backend.ts` mirrors it. Names follow ffprobe (`yuv420p`, `5.1(side)`, `hvc1`) so that
 //! a value can be looked up; turning them into plain language is the UI's job.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
+
+/// The file extensions a folder is searched for when it is imported, lower case and without
+/// the dot. A file the user picks by itself is read whatever its name; this list only keeps a
+/// folder's pictures, subtitles and notes out of the library. Mirrored in `ui/src/backend.ts`,
+/// where it is the file dialog's filter.
+pub const VIDEO_EXTENSIONS: [&str; 17] = [
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "mts",
+    "vob", "3gp", "ogv", "mxf",
+];
+
+/// Whether `path` is named like a video file, by [`VIDEO_EXTENSIONS`] in any letter case.
+pub fn has_video_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            VIDEO_EXTENSIONS
+                .iter()
+                .any(|video| extension.eq_ignore_ascii_case(video))
+        })
+}
 
 /// Everything the app knows about one media file. Mirrored in `ui/src/backend.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -253,9 +275,18 @@ mod tests {
     //! 10. The bit depth is read from the pixel format name (planar, semi-planar, with alpha,
     //!     grey, little and big endian), and unknown, float, empty or multi-byte names have none
     //!     without panicking: `bit_depth_of_pixel_format()`.
+    //! 11. A folder is searched for exactly the 17 video extensions, lower case, without the dot,
+    //!     each once, in the order `ui/src/backend.ts` mirrors: `VIDEO_EXTENSIONS`.
+    //! 12. Every listed extension counts as video in any letter case, also behind folders and a
+    //!     name with spaces or non-ASCII letters: `has_video_extension()`.
+    //! 13. Other extensions, no extension, an extension only as part of a longer one (`mp4.part`,
+    //!     `.mp4x`), a trailing dot and a dotted folder name do not count: `has_video_extension()`.
+    //! 14. A name whose extension is not text does not count and does not panic (Unix only):
+    //!     `has_video_extension()`.
 
     use super::*;
     use serde_json::json;
+    use std::path::Path;
 
     fn tag(key: &str, value: &str) -> Tag {
         Tag {
@@ -624,5 +655,68 @@ mod tests {
                 "{pixel_format:?}"
             );
         }
+    }
+
+    const EXPECTED_VIDEO_EXTENSIONS: [&str; 17] = [
+        "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts",
+        "mts", "vob", "3gp", "ogv", "mxf",
+    ];
+
+    #[test]
+    fn a_folder_is_searched_for_exactly_the_17_video_extensions() {
+        assert_eq!(VIDEO_EXTENSIONS, EXPECTED_VIDEO_EXTENSIONS);
+        for extension in VIDEO_EXTENSIONS {
+            assert_eq!(extension, extension.to_lowercase(), "lower case");
+            assert!(!extension.contains('.'), "{extension:?} has a dot");
+        }
+        let mut unique = VIDEO_EXTENSIONS.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), VIDEO_EXTENSIONS.len(), "listed twice");
+    }
+
+    #[test]
+    fn every_listed_extension_counts_as_video_in_any_letter_case() {
+        for extension in VIDEO_EXTENSIONS {
+            for name in [
+                format!("film.{extension}"),
+                format!("FILM.{}", extension.to_uppercase()),
+                format!("/Users/me/Movies/Holiday 2024/Ünïcødé clip.{extension}"),
+            ] {
+                assert!(has_video_extension(Path::new(&name)), "{name:?}");
+            }
+        }
+        assert!(has_video_extension(Path::new("Film (2020).Mkv")));
+        assert!(has_video_extension(Path::new("archive.tar.mov")));
+    }
+
+    #[test]
+    fn other_or_missing_extensions_do_not_count_as_video() {
+        for name in [
+            "notes.txt",
+            "cover.jpg",
+            "song.mp3",
+            "subtitles.srt",
+            "Makefile",
+            "/Users/me/Movies/mp4",
+            "film.mp4.part",
+            "film.mp4x",
+            "film.",
+            "",
+            "/Users/me/Movies.mp4/readme",
+        ] {
+            assert!(!has_video_extension(Path::new(name)), "{name:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_extension_that_is_not_text_does_not_count() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"/videos/film.mp\xFF"));
+
+        assert!(!has_video_extension(path));
     }
 }

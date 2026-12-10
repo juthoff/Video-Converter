@@ -4,6 +4,8 @@ The Tauri shell: it creates the window and connects the UI to the Rust crates.
 
 - `src/lib.rs`: the commands the UI can call, and `run()`.
 - `src/error.rs`: `CommandError`, the `{kind, message, detail}` object a failing command returns.
+- `src/import.rs`: turns dropped or picked files and folders into the list of files to read.
+- `src/toolchain.rs`: remembers the FFmpeg that was found, so that it is searched for once.
 - `src/logging.rs`: the app log in the OS log directory.
 - `src/settings_store.rs`: loads and saves `settings.json` in the OS config directory.
 - `src/main.rs`: the binary entry point.
