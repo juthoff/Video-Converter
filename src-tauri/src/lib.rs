@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::{Emitter, Manager};
+use tauri::{DragDropEvent, Emitter, Manager, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, FilePath};
 use tracing_appender::non_blocking::WorkerGuard;
 use vc_core::error::ErrorKind;
-use vc_core::media::MediaInfo;
+use vc_core::media::{MediaInfo, VIDEO_EXTENSIONS};
 use vc_core::settings::Settings;
 use vc_ffmpeg::error::FfmpegError;
 use vc_ffmpeg::job::CancelToken;
@@ -20,6 +21,7 @@ use vc_ffmpeg::probe::{probe, PROBE_TIMEOUT};
 use vc_ffmpeg::run::{Runner, SystemRunner};
 use vc_ffmpeg::thumbnail::Thumbnails;
 
+use crate::chosen::ChosenPaths;
 use crate::error::CommandError;
 use crate::import::Expanded;
 use crate::keyed_worker::KeyedWorker;
@@ -28,6 +30,7 @@ use crate::settings_store::SettingsStore;
 use crate::thumbnails::{ThumbnailsFailed, ThumbnailsReady};
 use crate::toolchain::ToolchainCache;
 
+pub mod chosen;
 pub mod cover;
 pub mod error;
 pub mod import;
@@ -180,10 +183,65 @@ fn check_with(
     cache.get_or_locate(locate)
 }
 
+/// Lets the user choose files with the system dialog. Nothing is chosen when they cancel.
+#[tauri::command]
+async fn pick_files(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Vec<String>, CommandError> {
+    blocking("The file dialog", move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Add files")
+            .add_filter("Video", &VIDEO_EXTENSIONS)
+            .add_filter("All files", &["*"])
+            .blocking_pick_files();
+        remember_picked(&app, picked)
+    })
+    .await
+}
+
+/// Lets the user choose folders with the system dialog. Nothing is chosen when they cancel.
+#[tauri::command]
+async fn pick_folders(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Vec<String>, CommandError> {
+    blocking("The folder dialog", move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Add folder")
+            .blocking_pick_folders();
+        remember_picked(&app, picked)
+    })
+    .await
+}
+
+/// Lets the commands use what the user picked, and returns it as the text the UI gets.
+fn remember_picked(app: &tauri::AppHandle, picked: Option<Vec<FilePath>>) -> Vec<String> {
+    let paths: Vec<PathBuf> = picked
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|path| path.into_path().ok())
+        .collect();
+    app.state::<ChosenPaths>().add(paths.iter().cloned());
+    // A name that is no text cannot be sent to the UI, nor handed to FFmpeg.
+    let texts = paths.iter().filter_map(|path| path.to_str());
+    texts.map(str::to_owned).collect()
+}
+
 /// Turns the files and folders the user dropped or picked into the list of files to read.
 /// A large folder takes a while to search, so this runs on a blocking thread.
 #[tauri::command]
-async fn expand_paths(paths: Vec<String>) -> Result<Expanded, CommandError> {
+async fn expand_paths(
+    chosen: tauri::State<'_, ChosenPaths>,
+    paths: Vec<String>,
+) -> Result<Expanded, CommandError> {
+    paths.iter().try_for_each(|path| chosen.check(path))?;
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     blocking("The search for files", move || import::expand_paths(&paths)).await?
 }
@@ -204,6 +262,7 @@ fn probe_with(
 /// One call runs ffprobe once, on a blocking thread. The UI limits how many it has in flight.
 #[tauri::command]
 async fn probe_file(app: tauri::AppHandle, path: String) -> Result<MediaInfo, CommandError> {
+    app.state::<ChosenPaths>().check(&path)?;
     blocking("Reading the file", move || {
         let runner = SystemRunner {
             timeout: PROBE_TIMEOUT,
@@ -381,7 +440,7 @@ fn build_proxy(
 /// rest on what is on disk now.
 #[tauri::command]
 async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSource, CommandError> {
-    full_path(&path)?;
+    app.state::<ChosenPaths>().check(&path)?;
     blocking("Opening the preview", move || {
         let source = Path::new(&path);
         let runner = SystemRunner {
@@ -391,9 +450,7 @@ async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSour
         let found = preview::source_for(&cache_dir(&app)?, source, &media)?;
         match (found.kind, &found.path) {
             // The webview may load files of the cache only. A file that is played as it is
-            // is let in here, this one file and nothing around it.
-            // FIXME: any full path is taken, and it stays let in until the app ends; only files
-            // that came in through the import should be (issue #78, ADR 0009).
+            // is let in here, this one file and nothing around it, until the app ends.
             (PreviewKind::Direct, _) => {
                 app.asset_protocol_scope()
                     .allow_file(source)
@@ -420,12 +477,11 @@ async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSour
 /// protocol's scope, that one file, so that the webview can show it.
 #[tauri::command]
 async fn find_cover(app: tauri::AppHandle, path: String) -> Result<Option<String>, CommandError> {
-    full_path(&path)?;
+    app.state::<ChosenPaths>().check(&path)?;
     blocking("The search for a cover", move || {
         let Some(found) = cover::find_cover(Path::new(&path)) else {
             return Ok(None);
         };
-        // FIXME(#78): like `open_preview`, this takes any full path from the webview.
         app.asset_protocol_scope()
             .allow_file(&found)
             .map_err(|error| {
@@ -444,17 +500,6 @@ fn cancel_preview(worker: tauri::State<'_, ProxyWorker>, path: String) {
     worker.0.cancel(&path);
 }
 
-/// Checks that `path` is a full path, as every command that takes a file does.
-fn full_path(path: &str) -> Result<(), CommandError> {
-    if Path::new(path).is_absolute() {
-        return Ok(());
-    }
-    Err(CommandError::new(
-        ErrorKind::InvalidArgument,
-        format!("\"{path}\" cannot be used: a full path is needed."),
-    ))
-}
-
 /// Asks for the poster and the thumbnail strip of the file at `path`. `duration` is its
 /// length in seconds, as the probe reported it.
 ///
@@ -465,11 +510,12 @@ fn full_path(path: &str) -> Result<(), CommandError> {
 // work, so the main thread is not held up. The same goes for `cancel_thumbnails`.
 #[tauri::command]
 fn request_thumbnails(
+    chosen: tauri::State<'_, ChosenPaths>,
     worker: tauri::State<'_, ThumbnailWorker>,
     path: String,
     duration: Option<f64>,
 ) -> Result<(), CommandError> {
-    full_path(&path)?;
+    chosen.check(&path)?;
     worker.0.submit(path, duration);
     Ok(())
 }
@@ -574,6 +620,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ToolchainCache::default())
+        .manage(ChosenPaths::default())
+        // The window's own event, which the webview cannot send. The UI hears of the drop too
+        // and asks for the files; it is answered on this thread, so never before this is done.
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                window.state::<ChosenPaths>().add(paths.iter().cloned());
+            }
+        })
         .setup(|app| {
             // Logging first, so that what the settings have to report is recorded.
             start_logging(app);
@@ -587,6 +641,8 @@ pub fn run() {
             ffmpeg_status,
             get_settings,
             update_settings,
+            pick_files,
+            pick_folders,
             expand_paths,
             probe_file,
             request_thumbnails,

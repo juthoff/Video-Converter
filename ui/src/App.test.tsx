@@ -125,8 +125,8 @@ const backend = vi.hoisted(() => ({
   isTauri: true,
   appInfo: (): Promise<unknown> => Promise.resolve(null),
   ffmpegStatus: (): Promise<unknown> => Promise.resolve(null),
-  /** What the file dialog returns. */
-  open: (): Promise<unknown> => Promise.resolve(null),
+  /** What the user picks in the backend's file dialog: nothing. */
+  open: (): Promise<unknown> => Promise.resolve([]),
   expandPaths: (paths: string[]): Promise<unknown> =>
     Promise.resolve({
       files: paths,
@@ -148,6 +148,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
     if (command === "app_info") return backend.appInfo();
     if (command === "ffmpeg_status") return backend.ffmpegStatus();
+    if (command === "pick_files" || command === "pick_folders") return backend.open();
     if (command === "expand_paths") return backend.expandPaths(args?.paths as string[]);
     if (command === "probe_file") return backend.probeFile(args?.path as string);
     if (command === "find_cover") return backend.findCover(args?.path as string);
@@ -156,10 +157,6 @@ vi.mock("@tauri-apps/api/core", () => ({
     throw new Error(`unexpected command ${command}`);
   }),
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
-}));
-
-vi.mock("@tauri-apps/plugin-dialog", () => ({
-  open: () => backend.open(),
 }));
 
 // The library listens for thumbnails; none arrive in these tests.
@@ -293,7 +290,7 @@ beforeEach(() => {
   backend.isTauri = true;
   backend.appInfo = () => Promise.resolve(APP_INFO);
   backend.ffmpegStatus = () => Promise.resolve(FFMPEG_STATUS);
-  backend.open = () => Promise.resolve(null);
+  backend.open = () => Promise.resolve([]);
   backend.expandPaths = (paths) =>
     Promise.resolve({
       files: paths,

@@ -31,14 +31,16 @@
  * 17. `probeFile` sends the path to `probe_file` and resolves with the media: arguments passed
  *     to `invoke`, resolved value.
  * 18. A file the backend cannot read rejects with the backend error as is: rejection value.
- * 19. The UI's video extensions are the 17 of `vc-core`, in the same order: `VIDEO_EXTENSIONS`.
- * 20. `pickFiles` opens a multiple-file dialog titled "Add files" with a video filter and an
- *     all-files filter: options passed to `open`, resolved value.
- * 21. `pickFolders` opens a multiple-folder dialog titled "Add folder": options passed to
- *     `open`, resolved value.
- * 22. A cancelled dialog resolves with no paths, and a single path with a list of one, for
- *     both pickers: resolved value.
- * 23. A dialog that fails rejects with a `BackendError`, for both pickers: rejection value.
+ * 19. `pickFiles` runs `pick_files` and resolves with the files picked: arguments passed to
+ *     `invoke` (the command, and nothing else: the dialog is the backend's), resolved value.
+ * 20. `pickFolders` runs `pick_folders` and resolves with the folders picked: arguments passed
+ *     to `invoke`, resolved value.
+ * 21. A cancelled dialog resolves with no paths, for both pickers: command passed to `invoke`,
+ *     resolved value.
+ * 22. A dialog that fails rejects with the backend error as is, for both pickers: command
+ *     passed to `invoke`, rejection value.
+ * 23. A picker that Tauri fails rejects with the normalised error, for both pickers: command
+ *     passed to `invoke`, rejection value.
  * 24. `onFilesDropped` forwards enter, drop (with its paths) and leave, but not over, without
  *     Tauri's positions: events the handler receives.
  * 25. `onFilesDropped` resolves with Tauri's own unlisten function: resolved value.
@@ -102,7 +104,6 @@
  */
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type DropEvent,
@@ -114,7 +115,6 @@ import {
   type ProxyEvent,
   type Settings,
   type ThumbnailEvent,
-  VIDEO_EXTENSIONS,
   assetUrl,
   cancelPreview,
   cancelThumbnails,
@@ -152,16 +152,17 @@ function asset(path: string) {
   return `asset://localhost/${encodeURIComponent(path)}`;
 }
 
-vi.mock("@tauri-apps/plugin-dialog", () => ({
-  open: vi.fn(),
-}));
-
 /** The webview `getCurrentWebview()` returns; each test sets what `onDragDropEvent` does. */
 const webview = vi.hoisted(() => ({ onDragDropEvent: vi.fn() }));
 
 vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => webview,
 }));
+
+// So that an answer a failing test did not use up does not reach the next one.
+beforeEach(() => {
+  vi.mocked(invoke).mockReset();
+});
 
 describe("hasBackend", () => {
   it.each([true, false])("returns %s when isTauri() does", (inTauri) => {
@@ -406,70 +407,47 @@ describe("probeFile", () => {
   });
 });
 
-describe("VIDEO_EXTENSIONS", () => {
-  it("lists the 17 extensions of vc-core in the same order", () => {
-    expect(VIDEO_EXTENSIONS).toEqual([
-      "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "mts",
-      "vob", "3gp", "ogv", "mxf",
-    ]);
-  });
-});
-
-describe("pickFiles", () => {
-  it("opens a multiple-file dialog with a video filter and an all-files filter", async () => {
-    vi.mocked(open).mockResolvedValueOnce(["/Users/me/a.mp4", "/Users/me/b.txt"]);
-
-    await expect(pickFiles()).resolves.toEqual(["/Users/me/a.mp4", "/Users/me/b.txt"]);
-    expect(vi.mocked(open).mock.lastCall).toEqual([
-      {
-        multiple: true,
-        directory: false,
-        title: "Add files",
-        filters: [
-          { name: "Video", extensions: [...VIDEO_EXTENSIONS] },
-          { name: "All files", extensions: ["*"] },
-        ],
-      },
-    ]);
-  });
-});
-
-describe("pickFolders", () => {
-  it("opens a multiple-folder dialog titled Add folder", async () => {
-    vi.mocked(open).mockResolvedValueOnce(["/Users/me/Movies", "/Volumes/Camera"]);
-
-    await expect(pickFolders()).resolves.toEqual(["/Users/me/Movies", "/Volumes/Camera"]);
-    expect(vi.mocked(open).mock.lastCall).toEqual([
-      { multiple: true, directory: true, title: "Add folder" },
-    ]);
-  });
-});
-
 describe.each([
-  ["pickFiles", () => pickFiles()],
-  ["pickFolders", () => pickFolders()],
-])("%s answers", (_name, pick) => {
+  ["pickFiles", "pick_files", () => pickFiles()],
+  ["pickFolders", "pick_folders", () => pickFolders()],
+])("%s", (_name, command, pick) => {
+  it(`runs ${command} without arguments and resolves with what the user picked`, async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(["/Users/me/a.mp4", "/Volumes/Camera"]);
+
+    await expect(pick()).resolves.toEqual(["/Users/me/a.mp4", "/Volumes/Camera"]);
+    const [invoked, args] = vi.mocked(invoke).mock.lastCall ?? [];
+    expect(invoked).toBe(command);
+    expect(args).toBeUndefined();
+  });
+
   it("resolves with no paths when the dialog is cancelled", async () => {
-    vi.mocked(open).mockResolvedValueOnce(null);
+    vi.mocked(invoke).mockResolvedValueOnce([]);
 
     await expect(pick()).resolves.toEqual([]);
+    expect(vi.mocked(invoke).mock.lastCall?.[0]).toBe(command);
   });
 
-  it("resolves with a list of one when the dialog returns a single path", async () => {
-    // The dialog's type allows a single string; a platform may return one.
-    vi.mocked(open).mockResolvedValueOnce("/Users/me/only.mov" as unknown as string[]);
+  it("rejects with the backend error as is when the dialog fails", async () => {
+    const failure = {
+      kind: "internal",
+      message: "The dialog could not be opened.",
+      detail: "no portal found",
+    };
+    vi.mocked(invoke).mockRejectedValueOnce(failure);
 
-    await expect(pick()).resolves.toEqual(["/Users/me/only.mov"]);
+    await expect(pick()).rejects.toEqual(failure);
+    expect(vi.mocked(invoke).mock.lastCall?.[0]).toBe(command);
   });
 
-  it("rejects with a BackendError when the dialog fails", async () => {
-    vi.mocked(open).mockRejectedValueOnce("dialog.open not allowed");
+  it("rejects with the normalised error when Tauri fails", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce(`command ${command} not found`);
 
     await expect(pick()).rejects.toEqual({
       kind: "internal",
-      message: "dialog.open not allowed",
+      message: `command ${command} not found`,
       detail: null,
     });
+    expect(vi.mocked(invoke).mock.lastCall?.[0]).toBe(command);
   });
 });
 
@@ -931,8 +909,8 @@ describe("a Tauri function that throws at once", () => {
 
   it.each<[string, () => void, () => Promise<unknown>]>([
     ["getAppInfo", () => vi.mocked(invoke).mockImplementationOnce(thrown), () => getAppInfo()],
-    ["pickFiles", () => vi.mocked(open).mockImplementationOnce(thrown), () => pickFiles()],
-    ["pickFolders", () => vi.mocked(open).mockImplementationOnce(thrown), () => pickFolders()],
+    ["pickFiles", () => vi.mocked(invoke).mockImplementationOnce(thrown), () => pickFiles()],
+    ["pickFolders", () => vi.mocked(invoke).mockImplementationOnce(thrown), () => pickFolders()],
     [
       "onFilesDropped",
       () => webview.onDragDropEvent.mockImplementationOnce(thrown),

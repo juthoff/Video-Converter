@@ -1,20 +1,20 @@
 /**
  * Scenarios and the attributes they check (the Library view inside ErrorProvider and
- * LibraryProvider, with the backend and the file dialog faked):
+ * LibraryProvider, with the backend, which shows the file dialogs, faked):
  *
  * Toolbar
  * 1. A toolbar named "Library" offers Add files, Add folder and Clear; Clear is marked disabled
  *    while the list is empty, and pressing it then runs nothing: role `toolbar`, button names,
  *    `aria-disabled`, calls to `invoke`.
- * 2. Add files opens the file dialog and adds what was picked: options passed to `open`,
- *    arguments of `expand_paths`, rows.
- * 3. Add folder opens the folder dialog and adds what the folder holds: options passed to
- *    `open`, arguments of `expand_paths`, rows.
- * 4. A cancelled dialog adds nothing and runs no `expand_paths`, for both buttons: calls to
- *    `invoke`, table.
+ * 2. Add files asks the backend for files once and adds what was picked: the picking commands
+ *    run, arguments of `expand_paths`, rows.
+ * 3. Add folder asks the backend for folders once and adds what the folder holds: the picking
+ *    commands run, arguments of `expand_paths`, rows.
+ * 4. A cancelled dialog adds nothing and runs no `expand_paths`, for both buttons: names of all
+ *    commands run, table.
  * 5. A dialog that fails shows its error in the banner: role `alert` and its text.
  * 6. Without a backend the three buttons are marked disabled and call nothing:
- *    `aria-disabled`, calls to `open` and `invoke`.
+ *    `aria-disabled`, calls to `invoke`.
  *
  * The list
  * 7. An empty list shows the Library's summary and the drop hint, and no table: texts, role
@@ -141,7 +141,6 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -163,11 +162,11 @@ function pending() {
   return { promise, resolve, reject };
 }
 
-/** What the fake backend and dialog answer; each test may replace it. */
+/** What the fake backend answers; each test may replace it. */
 const backend = vi.hoisted(() => ({
   isTauri: true,
-  /** What the dialog returns. The options it was opened with are in `open`'s mock calls. */
-  open: (): Promise<unknown> => Promise.resolve(null),
+  /** What the user picks in the backend's file or folder dialog: nothing. */
+  open: (): Promise<unknown> => Promise.resolve([]),
   expandPaths: (paths: string[]): Promise<unknown> =>
     Promise.resolve({
       files: paths,
@@ -185,6 +184,7 @@ const backend = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => backend.isTauri,
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
+    if (command === "pick_files" || command === "pick_folders") return backend.open();
     if (command === "expand_paths") return backend.expandPaths(args.paths as string[]);
     if (command === "probe_file") return backend.probeFile(args.path as string);
     if (command === "find_cover") return backend.findCover(args.path as string);
@@ -212,10 +212,6 @@ vi.mock("@tauri-apps/api/event", () => ({
       };
     },
   ),
-}));
-
-vi.mock("@tauri-apps/plugin-dialog", () => ({
-  open: vi.fn(() => backend.open()),
 }));
 
 vi.mock("@tauri-apps/api/webview", () => ({
@@ -362,6 +358,16 @@ function statusText() {
   return screen.getByRole("status").textContent;
 }
 
+/** The names of the commands run so far, in order. */
+function commandsRun() {
+  return vi.mocked(invoke).mock.calls.map(([command]) => command);
+}
+
+/** The commands run so far that let the user pick something, in order. */
+function pickCommands() {
+  return commandsRun().filter((command) => command.startsWith("pick_"));
+}
+
 function expandCalls() {
   return vi.mocked(invoke).mock.calls.filter(([command]) => command === "expand_paths");
 }
@@ -381,13 +387,12 @@ async function addFiles(paths: string[]) {
 
 beforeEach(() => {
   backend.isTauri = true;
-  backend.open = () => Promise.resolve(null);
+  backend.open = () => Promise.resolve([]);
   backend.expandPaths = (paths) => Promise.resolve(found(paths));
   backend.probeFile = (path) =>
     path in MEDIA ? Promise.resolve(MEDIA[path]) : Promise.reject(UNREADABLE);
   backend.findCover = () => Promise.resolve(null);
   vi.mocked(invoke).mockClear();
-  vi.mocked(open).mockClear();
   vi.mocked(listen).mockClear();
   events.handlers.clear();
 });
@@ -414,12 +419,7 @@ describe("Library toolbar", () => {
 
     await addFiles([FILM, HOLIDAY]);
 
-    expect(open).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(open).mock.lastCall?.[0]).toMatchObject({
-      multiple: true,
-      directory: false,
-      title: "Add files",
-    });
+    expect(pickCommands()).toEqual(["pick_files"]);
     expect(expandCalls()).toEqual([["expand_paths", { paths: [FILM, HOLIDAY] }]]);
     expect(rowPaths()).toEqual([FILM, HOLIDAY]);
   });
@@ -432,18 +432,17 @@ describe("Library toolbar", () => {
     await userEvent.click(toolbarButton("Add folder"));
 
     await waitFor(() => expect(rowPaths()).toEqual([FILM, HOLIDAY]));
-    expect(vi.mocked(open).mock.lastCall?.[0]).toMatchObject({
-      multiple: true,
-      directory: true,
-      title: "Add folder",
-    });
+    expect(pickCommands()).toEqual(["pick_folders"]);
     expect(expandCalls()).toEqual([["expand_paths", { paths: ["/Users/me/Movies"] }]]);
   });
 
-  it.each(["Add files", "Add folder"])(
-    "adds nothing and runs no command when the %s dialog is cancelled",
-    async (name) => {
-      backend.open = () => Promise.resolve(null);
+  it.each([
+    ["Add files", "pick_files"],
+    ["Add folder", "pick_folders"],
+  ])(
+    "adds nothing and runs no further command when the %s dialog is cancelled",
+    async (name, command) => {
+      backend.open = () => Promise.resolve([]);
       renderLibrary();
 
       await userEvent.click(toolbarButton(name));
@@ -451,8 +450,7 @@ describe("Library toolbar", () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
 
-      expect(open).toHaveBeenCalledTimes(1);
-      expect(invoke).not.toHaveBeenCalled();
+      expect(commandsRun()).toEqual([command]);
       expect(screen.queryByRole("table")).not.toBeInTheDocument();
     },
   );
@@ -482,7 +480,6 @@ describe("Library toolbar", () => {
       await userEvent.click(button);
     }
 
-    expect(open).not.toHaveBeenCalled();
     expect(invoke).not.toHaveBeenCalled();
   });
 });

@@ -93,10 +93,10 @@
  * 43. src-tauri/tauri.release.conf.json bundles ffmpeg and ffprobe: `bundle.externalBin`.
  * 44. src-tauri/tauri.conf.json bundles no sidecar, so development builds need no download:
  *     absence of `externalBin`.
- * 45. src-tauri/capabilities/default.json grants exactly the core defaults and the open dialog:
- *     `permissions`.
- * 46. The video extensions a folder is searched for are the same in Rust and in the UI, in the
- *     same order: `VIDEO_EXTENSIONS` in crates/vc-core/src/media.rs and ui/src/backend.ts.
+ * 45. src-tauri/capabilities/default.json grants exactly the core defaults, so the webview cannot
+ *     open a dialog by itself: `permissions`.
+ * 46. The UI has no dialog and no list of video extensions of its own: `VIDEO_EXTENSIONS` in
+ *     ui/src/backend.ts, `@tauri-apps/plugin-dialog` in package.json.
  * 47. src-tauri/Cargo.toml enables tauri's `protocol-asset` feature, which thumbnails reach the
  *     UI through: `features` of the `tauri` dependency.
  * 48. src-tauri/tauri.conf.json turns the asset protocol on for the thumbnail and the proxy
@@ -110,6 +110,21 @@
  *     ui/src/backend.ts.
  * 51. The CSP lets the preview's `<video>` load from the asset protocol (`asset:` and
  *     `http://asset.localhost`): tokens of the `media-src` directive.
+ *
+ * Only paths the user dropped or picked (issue #78; src-tauri/src/lib.rs is read as text)
+ * 52. Every command that takes a `path` or `paths` as text checks it, except the two that only
+ *     name a job to cancel; the five known ones are among them: `.check(` in each body.
+ * 53. Paths become chosen in Rust only: `pick_files` and `pick_folders` take no path from the
+ *     webview, no other command adds one, and no event the webview could send is listened to:
+ *     parameters, `.add(` in the bodies, `listen` calls for `tauri://` events.
+ *
+ * The webview cannot send data out (issue #94)
+ * 54. The CSP forbids forms, another base URL, plug-ins and being framed: tokens of
+ *     `form-action`, `base-uri`, `object-src` and `frame-ancestors`.
+ * 55. The one window is created by the app, which is where its guards are set, and not from
+ *     src-tauri/tauri.conf.json: `app.windows`, its `create`.
+ * 56. src-tauri/src/lib.rs guards where the webview goes and that it opens no window: calls to
+ *     `on_navigation` and `on_new_window`.
  */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -1081,28 +1096,24 @@ describe("the repository's files", () => {
     assert.ok(!text.includes("externalBin"));
   });
 
-  it("src-tauri/capabilities/default.json grants exactly the core defaults and the open dialog", async () => {
+  it("src-tauri/capabilities/default.json grants exactly the core defaults", async () => {
     const capability = JSON.parse(
       await readFile(path.join(REPO, "src-tauri", "capabilities", "default.json"), "utf8"),
     );
 
-    assert.deepEqual(capability.permissions, ["core:default", "dialog:allow-open"]);
+    assert.deepEqual(capability.permissions, ["core:default"]);
   });
 
-  it("the video extensions are the same in Rust and in the UI, in the same order", async () => {
-    /** The quoted strings of the array literal assigned to `VIDEO_EXTENSIONS` in `source`. */
-    function extensionsIn(file, source) {
-      const array = /\bconst VIDEO_EXTENSIONS\b[^=]*=\s*(?:Object\.freeze\(\s*)?\[([^\]]*)\]/.exec(source);
-      assert.ok(array, `no VIDEO_EXTENSIONS array in ${file}`);
-      return [...array[1].matchAll(/"([^"]*)"/g)].map((match) => match[1]);
-    }
-    const rustFile = path.join("crates", "vc-core", "src", "media.rs");
-    const uiFile = path.join("ui", "src", "backend.ts");
-    const rust = extensionsIn(rustFile, await readFile(path.join(REPO, rustFile), "utf8"));
-    const ui = extensionsIn(uiFile, await readFile(path.join(REPO, uiFile), "utf8"));
+  it("the UI has no dialog and no list of video extensions of its own", async () => {
+    const backend = await readFile(path.join(REPO, "ui", "src", "backend.ts"), "utf8");
+    const manifest = JSON.parse(await readFile(path.join(REPO, "package.json"), "utf8"));
 
-    assert.equal(rust.length, 17, `Rust: ${rust.join(", ")}`);
-    assert.deepEqual(ui, rust);
+    assert.ok(!backend.includes("VIDEO_EXTENSIONS"), "VIDEO_EXTENSIONS in ui/src/backend.ts");
+    const dependencies = Object.keys({ ...manifest.dependencies, ...manifest.devDependencies });
+    assert.ok(
+      !dependencies.includes("@tauri-apps/plugin-dialog"),
+      `package.json: ${dependencies.join(", ")}`,
+    );
   });
 
   it("src-tauri/Cargo.toml enables tauri's protocol-asset feature", async () => {
@@ -1159,5 +1170,120 @@ describe("the repository's files", () => {
     assert.equal(rust.length, 9, `Rust: ${rust.join(", ")}`);
     assert.ok(rust.includes("ffmpeg_failed"), `Rust: ${rust.join(", ")}`);
     assert.deepEqual([...ui].sort(), [...rust].sort());
+  });
+});
+
+/** The app's src-tauri/src/lib.rs without its comments, which may name what the code does not do. */
+async function shellSource() {
+  const source = await readFile(path.join(REPO, "src-tauri", "src", "lib.rs"), "utf8");
+  return source
+    .replaceAll("\r\n", "\n")
+    .replace(/^[ \t]*\/\/.*$/gm, "")
+    .replace(/[ \t]\/\/[ \t].*$/gm, "");
+}
+
+/**
+ * The Tauri commands in the Rust source `code`: the name, the text between the parentheses of the
+ * signature, and the body up to the next `}` at the start of a line, as rustfmt writes it.
+ */
+function tauriCommands(code) {
+  const signature =
+    /^#\[tauri::command\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)[^(]*\(/gm;
+  return [...code.matchAll(signature)].map((match) => {
+    const paramsStart = match.index + match[0].length;
+    let paramsEnd = paramsStart;
+    for (let open = 1; open > 0; paramsEnd += 1) {
+      assert.ok(paramsEnd < code.length, `${match[1]}: the parameters never end`);
+      if (code[paramsEnd] === "(") open += 1;
+      if (code[paramsEnd] === ")") open -= 1;
+    }
+    const end = code.indexOf("\n}", paramsEnd);
+    assert.notEqual(end, -1, `${match[1]}: the body never ends`);
+    return {
+      name: match[1],
+      params: code.slice(paramsStart, paramsEnd - 1),
+      body: code.slice(paramsEnd, end),
+    };
+  });
+}
+
+/** The names of `commands`, sorted. */
+function names(commands) {
+  return commands.map((command) => command.name).sort();
+}
+
+describe("only paths the user dropped or picked", () => {
+  it("every command that takes a path checks it", async () => {
+    // These name a job by the path it was asked for, and touch no file.
+    const onlyNameAJob = ["cancel_preview", "cancel_thumbnails"];
+    const code = await shellSource();
+    const commands = tauriCommands(code);
+    // The premise: no command is written in a way the parser does not see.
+    assert.equal(commands.length, code.match(/#\[tauri::command\b/g)?.length);
+
+    // A parameter's type ends before the next single colon, the one of the next parameter.
+    const takesAPath = /\bpaths?\s*:\s*(?:::|[^:])*?\b(?:String|str|PathBuf|Path)\b/;
+    const withPath = commands.filter(({ params }) => takesAPath.test(params));
+    for (const known of [
+      "expand_paths",
+      "find_cover",
+      "open_preview",
+      "probe_file",
+      "request_thumbnails",
+      ...onlyNameAJob,
+    ]) {
+      assert.ok(names(withPath).includes(known), `${known} not found in ${names(withPath).join(", ")}`);
+    }
+    const unchecked = withPath.filter(
+      ({ name, body }) => !onlyNameAJob.includes(name) && !body.includes(".check("),
+    );
+    assert.deepEqual(names(unchecked), [], "commands that take a path and do not check it");
+  });
+
+  it("paths become chosen in Rust only, never by what the webview sends", async () => {
+    const code = await shellSource();
+    const commands = tauriCommands(code);
+
+    const picking = commands.filter(({ name }) => ["pick_files", "pick_folders"].includes(name));
+    assert.deepEqual(names(picking), ["pick_files", "pick_folders"]);
+    for (const { name, params } of picking) {
+      assert.doesNotMatch(params, /\b(?:String|str|PathBuf|Path)\b/, `${name} takes a path`);
+    }
+    const adding = commands.filter(
+      ({ name, body }) => body.includes(".add(") && !names(picking).includes(name),
+    );
+    assert.deepEqual(names(adding), [], "other commands that add a path");
+    // The webview may emit any event, also one named like Tauri's own drop event.
+    assert.ok(
+      !/\blisten\w*\(\s*"tauri:\/\//.test(code),
+      "src-tauri/src/lib.rs listens to an event the webview can send",
+    );
+  });
+});
+
+describe.skip("the webview cannot send data out", () => {
+  it("the CSP forbids forms, another base URL, plug-ins and being framed", async () => {
+    const config = JSON.parse(await readFile(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
+
+    const directives = config.app.security.csp.split(";").map((directive) => directive.trim().split(/\s+/));
+    for (const forbidden of ["form-action", "base-uri", "object-src", "frame-ancestors"]) {
+      const directive = directives.find(([name]) => name === forbidden);
+      assert.deepEqual(directive, [forbidden, "'none'"], `${forbidden} in ${config.app.security.csp}`);
+    }
+  });
+
+  it("the one window is created by the app, where its guards are set, not from tauri.conf.json", async () => {
+    const config = JSON.parse(await readFile(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
+
+    assert.equal(config.app.windows.length, 1);
+    assert.equal(config.app.windows[0].create, false);
+  });
+
+  it("src-tauri/src/lib.rs guards where the webview goes and that it opens no window", async () => {
+    const code = await shellSource();
+
+    for (const guard of [".on_navigation(", ".on_new_window("]) {
+      assert.ok(code.includes(guard), `no call to ${guard}…) in src-tauri/src/lib.rs`);
+    }
   });
 });

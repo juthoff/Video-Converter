@@ -164,12 +164,13 @@ with ffprobe's own words as the detail; a file that is not there gives `io`.
 
 ## Importing files
 
-The user drops files or folders on the window or picks them with the system dialog
-(`tauri-plugin-dialog`, with only the `dialog:allow-open` permission). Either way the UI holds
-a list of paths, and two commands turn it into the library:
+The user drops files or folders on the window or picks them with the system dialog, which the
+shell opens (`tauri-plugin-dialog`, called from Rust; the webview has no permission for it).
+Either way the UI holds a list of paths, and these commands turn it into the library:
 
 | Command | Does |
 |---|---|
+| `pick_files`, `pick_folders` | show the dialog and return what was picked |
 | `expand_paths` | turns files and folders into the files to read (`src-tauri/src/import.rs`) |
 | `probe_file` | reads one file as described under [Reading a file](#reading-a-file) |
 
@@ -193,9 +194,16 @@ When more files are found than one call returns, the first in the order of the l
 At the entry limit the search stops and keeps what it found by then.
 The answer says which limit cut it short (`leftOut`), whether folders below the depth limit were
 passed over (`skippedDeep`), and what the limits are, so that the UI can say what is missing
-without a copy of the numbers. Network paths are accepted here: films on
-a NAS are a normal source. The commands that take a file take any absolute path the UI sends;
-they do not yet check that the user dropped or picked it (#78).
+without a copy of the numbers.
+
+**Only what the user chose.** The webview sends paths as text, and one that was taken over could
+send any. The shell therefore keeps what the user dropped or picked (`ChosenPaths` in
+`src-tauri/src/chosen.rs`), fed only by the window's own drop event and the dialogs opened from
+Rust. Every command that uses a file (`expand_paths`, `probe_file`, `request_thumbnails`,
+`open_preview`, `find_cover`) refuses a path that is neither one of those nor inside a chosen
+folder, and any path with `..` in it. Network paths the user chose are accepted, since films on a
+NAS are a normal source; Windows device paths (`\\.\`) never are. A choice counts until the app
+ends.
 
 The UI reads at most four files at a time (`PROBE_CONCURRENCY` in
 `ui/src/library/LibraryProvider.tsx`). Each read is one ffprobe process on a blocking thread, so
@@ -231,8 +239,7 @@ film runs for two minutes or two hours.
 `request_thumbnails` returns at once. The answer is an event, `thumbnails://ready` with the
 paths of the picture files or `thumbnails://failed` with the error, and the UI loads the files
 through Tauri's asset protocol. The protocol's scope is `$APPCACHE/thumbs/**` only: the webview
-can load what is in the thumbnail cache and nothing else from the disk. Like the import
-commands, `request_thumbnails` takes any absolute path the UI sends (#78).
+can load what is in the thumbnail cache and nothing else from the disk.
 
 One picture gets 30 seconds. A poster that takes longer fails the file with `ffmpeg_failed`; a
 strip frame that takes longer ends the strip there, so that one odd file cannot hold up the
@@ -255,8 +262,8 @@ was read.
   protocol's scope. The Library row shows it in place of the frame from the video, the
   inspector under "File". A file named like a cover that is no picture fails to load, and the
   row shows the frame again.
-- Not done yet: `find_cover` takes any path (#78), and a large cover is loaded at full size
-  for a small row and looked up once per file (#107).
+- Not done yet: a large cover is loaded at full size for a small row and looked up once per
+  file (#107).
 
 ## Preview
 
@@ -283,7 +290,7 @@ The Editor plays the file that was opened from the Library. Why it works this wa
   minutes for a film and must not keep the Library's pictures waiting. Both will move into the
   job queue of M3.
 - The asset protocol's static scope is `$APPCACHE/thumbs/**` and `$APPCACHE/proxies/**`.
-- Not done yet: `open_preview` takes any path (#78), and the cache is never emptied (#41).
+- Not done yet: the cache is never emptied (#41).
 
 ## Errors and logging
 

@@ -5,7 +5,6 @@
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open } from "@tauri-apps/plugin-dialog";
 
 /** Mirrors `ErrorKind` in `crates/vc-core/src/error.rs`. */
 export type ErrorKind =
@@ -276,57 +275,18 @@ export function probeFile(path: string): Promise<MediaInfo> {
 }
 
 /**
- * The file extensions a folder is searched for, and the file dialog's filter. Mirrors
- * `VIDEO_EXTENSIONS` in `crates/vc-core/src/media.rs`; a test compares the two.
+ * Lets the user choose files with the system dialog. Resolves with none when they cancel.
+ *
+ * The backend opens the dialog, so that it knows the answer is the user's: the commands that
+ * take a path take only what was picked here or dropped on the window.
  */
-export const VIDEO_EXTENSIONS: readonly string[] = [
-  "mp4",
-  "m4v",
-  "mov",
-  "mkv",
-  "webm",
-  "avi",
-  "wmv",
-  "flv",
-  "mpg",
-  "mpeg",
-  "ts",
-  "m2ts",
-  "mts",
-  "vob",
-  "3gp",
-  "ogv",
-  "mxf",
-];
-
-/** What the system dialog answered, as a list: nothing chosen is an empty one. */
-function chosen(answer: string | string[] | null): string[] {
-  if (answer === null) return [];
-  return typeof answer === "string" ? [answer] : answer;
-}
-
-/** Lets the user choose files with the system dialog. Resolves with none when they cancel. */
 export function pickFiles(): Promise<string[]> {
-  return asBackend(async () =>
-    chosen(
-      await open({
-        multiple: true,
-        directory: false,
-        title: "Add files",
-        filters: [
-          { name: "Video", extensions: [...VIDEO_EXTENSIONS] },
-          { name: "All files", extensions: ["*"] },
-        ],
-      }),
-    ),
-  );
+  return call<string[]>("pick_files");
 }
 
-/** Lets the user choose folders with the system dialog. Resolves with none when they cancel. */
+/** Lets the user choose folders, as `pickFiles` does files. */
 export function pickFolders(): Promise<string[]> {
-  return asBackend(async () =>
-    chosen(await open({ multiple: true, directory: true, title: "Add folder" })),
-  );
+  return call<string[]>("pick_folders");
 }
 
 /** What happens while the user drags files over the window. */

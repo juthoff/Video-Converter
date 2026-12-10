@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "What the main window may do. Keep this list as short as possible.",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-open"]
+  "permissions": ["core:default"]
 }

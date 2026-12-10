@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 /// The file extensions a folder is searched for when it is imported, lower case and without
 /// the dot. A file the user picks by itself is read whatever its name; this list only keeps a
-/// folder's pictures, subtitles and notes out of the library. Mirrored in `ui/src/backend.ts`,
-/// where it is the file dialog's filter.
+/// folder's pictures, subtitles and notes out of the library. It is also the file dialog's
+/// filter.
 pub const VIDEO_EXTENSIONS: [&str; 17] = [
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "mts",
     "vob", "3gp", "ogv", "mxf",
@@ -304,7 +304,7 @@ mod tests {
     //!     grey, little and big endian), and unknown, float, empty or multi-byte names have none
     //!     without panicking: `bit_depth_of_pixel_format()`.
     //! 11. A folder is searched for exactly the 17 video extensions, lower case, without the dot,
-    //!     each once, in the order `ui/src/backend.ts` mirrors: `VIDEO_EXTENSIONS`.
+    //!     each once: `VIDEO_EXTENSIONS`.
     //! 12. Every listed extension counts as video in any letter case, also behind folders and a
     //!     name with spaces or non-ASCII letters: `has_video_extension()`.
     //! 13. Other extensions, no extension, an extension only as part of a longer one (`mp4.part`,
