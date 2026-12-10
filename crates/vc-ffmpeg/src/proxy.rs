@@ -15,6 +15,22 @@ use crate::job::{self, CancelToken, JobEnd, Priority};
 use crate::progress;
 use crate::thumbnail::file_argument;
 
+/// How long after FFmpeg's zero the main video starts, in seconds, if it does. The player counts
+/// from the first picture, so the proxy has to as well.
+fn video_lead(media: &MediaInfo) -> Option<f64> {
+    let video = media.main_video()?.start_time?;
+    // EXTERNAL: FFmpeg counts from the start of the file. In transport and program streams, whose
+    // times may jump, it counts from the first of the streams that it was asked for.
+    let jumps = |name| matches!(name, "mpegts" | "mpeg");
+    let zero = if media.container.split(',').any(jumps) {
+        let audio = media.main_audio().and_then(|audio| audio.start_time);
+        audio.map_or(video, |audio| audio.min(video))
+    } else {
+        media.start_time?
+    };
+    Some(video - zero).filter(|lead| *lead > 0.0)
+}
+
 /// The arguments that write the proxy of `source` to `out`.
 ///
 /// Only the main video and the main audio are taken; subtitles, further tracks, cover art,
@@ -28,6 +44,8 @@ pub fn proxy_args(
     let out = file_argument(out)?;
     let video = media.main_video();
     let audio = media.main_audio();
+    // INVARIANT: picture and sound are moved by the same time, or they come apart.
+    let lead = video_lead(media).map(|seconds| format!("{seconds:.6}"));
 
     // `-y`: `build` has created the file already, which FFmpeg writes over without a question.
     let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error", "-y", "-i"]
@@ -46,8 +64,14 @@ pub fn proxy_args(
             let height = proxy_height(video.video.as_ref().map_or(0, |props| props.height));
             // `-2`: the width follows the height, rounded to an even number as 4:2:0 needs.
             let scale = format!("scale=-2:{height}");
+            let filters: Vec<String> = lead
+                .as_ref()
+                .map(|lead| format!("setpts=PTS-round({lead}/TB)"))
+                .into_iter()
+                .chain([scale])
+                .collect();
             add(&["-c:v", "libx264", "-preset", "veryfast", "-crf", "28"]);
-            add(&["-vf", &scale, "-pix_fmt", "yuv420p"]);
+            add(&["-vf", &filters.join(","), "-pix_fmt", "yuv420p"]);
             // INVARIANT: `-g 12` and `-fps_mode passthrough` are what make the timecode true.
             // Passthrough keeps every frame of the source with its own time, so frame N of the
             // proxy is frame N of the source; the short distance between keyframes lets the
@@ -58,7 +82,13 @@ pub fn proxy_args(
         None => add(&["-vn"]),
     }
     match audio {
-        Some(_) => add(&["-c:a", "aac", "-ac", "2", "-b:a", "128k"]),
+        Some(_) => {
+            if let Some(lead) = lead {
+                let shifted = format!("atrim=start={lead},asetpts=PTS-round({lead}/TB)");
+                add(&["-af", &shifted]);
+            }
+            add(&["-c:a", "aac", "-ac", "2", "-b:a", "128k"]);
+        }
         None => add(&["-an"]),
     }
     // `+faststart` puts the index first, so the webview can seek without reading to the end.
@@ -190,6 +220,10 @@ mod tests {
     //!    `file:`: the argument after `-i`, the last argument.
     //! 7. A relative or empty source or output is refused naming it: error variant, `path`.
     //! 8. A source or output that is not UTF-8 is refused (Unix only): error variant, `path`.
+    //! 25. A video that starts after FFmpeg's zero is moved there, and the sound by as much; which
+    //!     zero that is depends on the container: the values after `-vf` and `-af`.
+    //! 26. A video that starts first, or of which that is not known, is not moved: the value
+    //!     after `-vf`, no `-af`.
     //!
     //! `build` (fake ffmpeg)
     //! 9. FFmpeg is run once with `proxy_args` for `<out>.part`, into a folder that is created;
@@ -522,6 +556,65 @@ mod tests {
         // The premise: the heights above are not all the same.
         assert_eq!(proxy_height(361), 360);
         assert_eq!(proxy_height(2160), 540);
+    }
+
+    /// A film in `container` whose streams start at these times, in seconds: the file, the video,
+    /// the audio.
+    fn starting(container: &str, file: f64, video: f64, audio: f64) -> MediaInfo {
+        let mut film = film_1080p();
+        film.container = container.to_owned();
+        film.start_time = Some(file);
+        film.streams[0].start_time = Some(video);
+        film.streams[1].start_time = Some(audio);
+        film
+    }
+
+    #[test]
+    fn a_video_that_starts_after_the_sound_is_moved_to_zero_with_it() {
+        for (film, lead) in [
+            (starting("matroska,webm", 0.0, 0.52, 0.0), "0.520000"),
+            (starting("mpegts", 11.4, 11.4232, 11.4), "0.023200"),
+            // FFmpeg counts from the start of the file, whatever stream that is of.
+            (starting("matroska,webm", 1.0, 1.5, 1.5), "0.500000"),
+            // FFmpeg counts from the first stream that is taken.
+            (starting("mpegts", 10.4, 11.5, 11.4), "0.100000"),
+            (starting("mpeg", 0.1, 0.54, 0.5), "0.040000"),
+            (starting("matroska,webm", -0.007, 0.0, -0.007), "0.007000"),
+        ] {
+            let args = args_for(&film);
+
+            assert_eq!(
+                value_after(&args, "-vf"),
+                format!("setpts=PTS-round({lead}/TB),scale=-2:540")
+            );
+            assert_eq!(
+                value_after(&args, "-af"),
+                format!("atrim=start={lead},asetpts=PTS-round({lead}/TB)")
+            );
+        }
+    }
+
+    #[test]
+    fn a_video_that_starts_first_or_at_a_time_nobody_knows_stays_where_it_is() {
+        let mut unknown_video = starting("matroska,webm", 0.0, 0.5, 0.0);
+        unknown_video.streams[0].start_time = None;
+        let mut unknown_file = starting("matroska,webm", 0.0, 0.5, 0.0);
+        unknown_file.start_time = None;
+        let mut unknown_audio = starting("mpegts", 0.0, 0.5, 0.0);
+        unknown_audio.streams[1].start_time = None;
+        for film in [
+            film_1080p(),
+            starting("matroska,webm", 3.0, 3.0, 3.5),
+            starting("mpegts", 1.0, 3.0, 3.5),
+            unknown_video,
+            unknown_file,
+            unknown_audio,
+        ] {
+            let args = args_for(&film);
+
+            assert_eq!(value_after(&args, "-vf"), "scale=-2:540", "{film:?}");
+            assert!(!args.contains(&"-af".to_owned()), "{args:?}");
+        }
     }
 
     #[test]

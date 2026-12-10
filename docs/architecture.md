@@ -318,8 +318,10 @@ The Editor plays the file that was opened from the Library. Why it works this wa
   tenth and five seconds longer than the file says (`proxy_max_duration`). One that goes past
   either ends as `ffmpeg_failed` and leaves nothing behind.
 - The proxy keeps every frame of the source, in order and with the same distances in time,
-  counted from zero. The player shows the start time of
-  the frame on screen and steps by seeking to the middle of a frame (`ui/src/player/timecode.ts`).
+  counted from zero, also where the sound starts before the picture: both are then moved by the
+  same time, and the sound before the first picture is left out. The player shows the start time
+  of the frame on screen and steps by seeking to the middle of a frame
+  (`ui/src/player/timecode.ts`).
 - The proxy worker is a second `KeyedWorker`, apart from the one for thumbnails: a proxy takes
   minutes for a film and must not keep the Library's pictures waiting. Both will move into the
   job queue of M3.

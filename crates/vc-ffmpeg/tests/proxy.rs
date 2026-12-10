@@ -21,8 +21,12 @@
 //!    test) gives a proxy with the same video frames, counted from zero (ADR 0009): its first
 //!    video frame is at 0, and every frame lies as far from the first as in the source: number
 //!    of frames and of packets, time of the first frame, times of all frames against the
-//!    source's minus its first. (Not covered: sound that starts before the video. The proxy's
-//!    first frame then lies one frame's length after 0, which is still open.)
+//!    source's minus its first.
+//! 7. The same holds for files whose sound starts before the video (issue #103): a transport
+//!    stream where it does by a part of a frame, as they usually are, and by half a second, also
+//!    next to another sound that starts earlier still, and a Matroska file. Sound and picture
+//!    stay together: the time of the first frame, times of all frames against the source's minus
+//!    its first, the time at which a tone sets in against its time in the source.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -398,12 +402,20 @@ fn a_source_that_starts_late_with_b_frames_gives_a_proxy_counted_from_zero() {
 
     made(&source, &out);
 
-    let proxy_times = frame_times(&out);
-    assert_eq!(proxy_times.len(), source_times.len(), "video frames");
+    assert_counted_from_zero(&out, &source);
     assert_eq!(video_packets(&out), video_packets(&source), "video packets");
+}
+
+/// Checks that the proxy `out` has the video frames of `source`, the first one at 0 and every
+/// other one as far from it as in the source.
+fn assert_counted_from_zero(out: &Path, source: &Path) {
+    let proxy_times = frame_times(out);
+    let source_times = frame_times(source);
+    let first = source_times[0];
+    assert_eq!(proxy_times.len(), source_times.len(), "{source:?}: frames");
     assert!(
         proxy_times[0].abs() < 1e-6,
-        "the proxy's first frame is at {} s",
+        "{source:?}: the proxy's first frame is at {} s",
         proxy_times[0]
     );
     for (index, (proxy, source)) in proxy_times.iter().zip(&source_times).enumerate() {
@@ -411,6 +423,103 @@ fn a_source_that_starts_late_with_b_frames_gives_a_proxy_counted_from_zero() {
             (proxy - (source - first)).abs() < 1e-3,
             "frame {index}: {proxy} s in the proxy, {} s from the source's first",
             source - first
+        );
+    }
+}
+
+/// Writes a file in `format` to `path` whose video, 2.4 seconds of it, starts `lead` seconds
+/// after its sound. The sound is silent for a second, and then a tone. `earlier` adds a second
+/// sound that starts 0.3 seconds before the first one.
+fn write_with_leading_sound(path: &Path, format: &str, lead: f64, earlier: bool) {
+    let sound_at = if earlier { 0.3 } else { 0.0 };
+    let video_at = (sound_at + lead).to_string();
+    let sound_at = sound_at.to_string();
+    let tone = "aevalsrc='if(gte(t,1),0.5*sin(2*PI*440*t),0)':duration=3";
+    #[rustfmt::skip] // one option and its value per line
+    let mut args = vec![
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-itsoffset", &video_at,
+        "-f", "lavfi", "-i", "testsrc2=duration=2.4:size=320x180:rate=25",
+        "-itsoffset", &sound_at,
+        "-f", "lavfi", "-i", tone,
+        "-f", "lavfi", "-i", "anullsrc=duration=3",
+        "-map", "0:v",
+        "-map", "1:a",
+    ];
+    if earlier {
+        args.extend(["-map", "2:a"]);
+    }
+    #[rustfmt::skip]
+    args.extend([
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-bf", "3",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-t", "4",
+        "-f", format,
+    ]);
+    let output = Command::new(FFMPEG)
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+    assert!(
+        output.status.success(),
+        "ffmpeg could not write {path:?}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// When the sound of `path` is first more than silence, in seconds.
+fn sound_sets_in(path: &Path) -> f64 {
+    let output = Command::new(FFMPEG)
+        .args(["-hide_banner", "-nostdin", "-nostats", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-af", "silencedetect=noise=-30dB:d=0.1"])
+        .args(["-f", "null", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("ffmpeg could not be started: {error}"));
+    let said = String::from_utf8_lossy(&output.stderr);
+    said.split("silence_end: ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        .unwrap_or_else(|| panic!("{path:?}: no end of the silence in:\n{said}"))
+}
+
+#[test]
+fn a_source_whose_sound_starts_before_the_video_gives_a_proxy_counted_from_zero() {
+    for (name, format, lead, earlier) in [
+        ("usual.ts", "mpegts", 0.0, false),
+        ("half.ts", "mpegts", 0.5, false),
+        ("third.ts", "mpegts", 0.5, true),
+        ("half.mkv", "matroska", 0.5, false),
+        ("third.mkv", "matroska", 0.5, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join(name);
+        write_with_leading_sound(&source, format, lead, earlier);
+        let start = |kind| {
+            let media = probed(&source);
+            let stream = media.streams.into_iter().find(|s| s.kind == kind).unwrap();
+            stream.start_time.unwrap()
+        };
+        assert!(
+            start(StreamKind::Audio) < start(StreamKind::Video),
+            "premise: the sound of {name} starts first"
+        );
+        let out = dir.path().join("proxies").join("0123456789abcdef.mp4");
+
+        made(&source, &out);
+
+        assert_counted_from_zero(&out, &source);
+        let heard = sound_sets_in(&out);
+        assert!(
+            (heard - (1.0 - lead)).abs() < 0.05,
+            "{name}: the tone sets in at {heard} s, {} s after the first frame in the source",
+            1.0 - lead
         );
     }
 }
