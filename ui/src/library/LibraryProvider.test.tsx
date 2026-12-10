@@ -58,11 +58,40 @@
  * 23. `clear` selects nothing: `selected`.
  * 24. The selection survives the selected entry's probe answering: `selected`, the entry's
  *     `status`.
+ *
+ * Thumbnails (Tauri's `listen` is faked; events go to every handler still subscribed)
+ * 25. A new entry has no thumbnails: `thumbnails` is null (pinned by 1, 4, 14 and 15 too).
+ * 26. With a backend the provider subscribes to `thumbnails://ready` and `thumbnails://failed`
+ *     on mount, once each, and ends both on unmount: handlers subscribed per event.
+ * 27. Without a backend it subscribes to nothing: calls to `listen`.
+ * 28. A subscription that resolves only after unmount is ended as soon as it resolves: calls to
+ *     each unlisten function, number of `listen` calls.
+ * 29. In StrictMode exactly one subscription per event stays: handlers subscribed per event.
+ * 30. Thumbnails are requested once, with the duration, when a file with a main video is read,
+ *     not before, and not again when another file is read: arguments of the
+ *     `request_thumbnails` calls.
+ * 31. An unknown duration is requested as null: arguments of `request_thumbnails`.
+ * 32. Nothing is requested for an audio-only file, a file whose only picture is cover art, or a
+ *     file that could not be read: calls to `request_thumbnails`.
+ * 33. "Ready" for a listed file sets its thumbnails as asset URLs and leaves the other entries
+ *     alone: every entry's `thumbnails`.
+ * 34. "Ready" for a path that is not listed changes nothing: entries.
+ * 35. "Failed" leaves the entry's thumbnails null and raises no alert: `thumbnails`, role
+ *     `alert`.
+ * 36. A rejected request goes to the error banner: role `alert` and its text.
+ * 37. Removing a file whose thumbnails were requested and have not come cancels them; removing
+ *     one whose thumbnails came, failed or were never asked for (audio only, still being read)
+ *     cancels nothing: arguments of the `cancel_thumbnails` calls.
+ * 38. `clear` cancels exactly the thumbnails still awaited: paths of the `cancel_thumbnails`
+ *     calls.
+ * 39. A rejected cancel is ignored: role `alert`, entries.
  */
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { act, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { MediaInfo } from "../backend";
+import type { MediaInfo, MediaStream } from "../backend";
 import { ErrorBanner, ErrorProvider } from "../errors";
 import { type Library, LibraryProvider, PROBE_CONCURRENCY, useLibrary } from "./LibraryProvider";
 
@@ -94,26 +123,73 @@ function pending() {
 type Pending = ReturnType<typeof pending>;
 
 /** What the fake backend answers; each test may replace it. */
-const backend = vi.hoisted(() => ({
-  expandPaths: (paths: string[]): Promise<unknown> =>
-    Promise.resolve({ files: paths, truncated: false }),
-  probeFile: (path: string): Promise<unknown> => Promise.reject(new Error(`no media for ${path}`)),
-}));
+const backend = vi.hoisted(() => {
+  /** Accepts at once and answers nothing, as Tauri does for a command without a result. */
+  const accept = (): Promise<unknown> => Promise.resolve(null);
+  return {
+    isTauri: true,
+    expandPaths: (paths: string[]): Promise<unknown> =>
+      Promise.resolve({ files: paths, truncated: false }),
+    probeFile: (path: string): Promise<unknown> =>
+      Promise.reject(new Error(`no media for ${path}`)),
+    requestThumbnails: accept as (args: Record<string, unknown>) => Promise<unknown>,
+    cancelThumbnails: accept as (args: Record<string, unknown>) => Promise<unknown>,
+  };
+});
 
 vi.mock("@tauri-apps/api/core", () => ({
-  isTauri: () => true,
+  isTauri: () => backend.isTauri,
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
     if (command === "expand_paths") return backend.expandPaths(args.paths as string[]);
     if (command === "probe_file") return backend.probeFile(args.path as string);
+    if (command === "request_thumbnails") return backend.requestThumbnails(args);
+    if (command === "cancel_thumbnails") return backend.cancelThumbnails(args);
     throw new Error(`unexpected command ${command}`);
   }),
+  // What Tauri does on macOS and Linux.
+  convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
 }));
+
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
 vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({ onDragDropEvent: vi.fn() }),
 }));
+
+type TauriHandler = (event: { event: string; id: number; payload: unknown }) => void;
+
+/** The handlers subscribed right now, by event name. */
+let subscribed: Map<string, Set<TauriHandler>>;
+
+/** Subscribes `handler` to `event` and returns its unlisten function. */
+function subscribe(event: string, handler: TauriHandler) {
+  const handlers = subscribed.get(event) ?? new Set();
+  handlers.add(handler);
+  subscribed.set(event, handlers);
+  return vi.fn(() => {
+    handlers.delete(handler);
+  });
+}
+
+function handlerCount(event: string) {
+  return subscribed.get(event)?.size ?? 0;
+}
+
+/** Delivers an event as Tauri would, to every handler still subscribed to it. */
+function emit(event: string, payload: unknown) {
+  act(() => {
+    for (const handler of [...(subscribed.get(event) ?? [])]) {
+      handler({ event, id: 1, payload });
+    }
+  });
+}
+
+/** The asset URL the faked `convertFileSrc` makes of `path`. */
+function asset(path: string) {
+  return `asset://localhost/${encodeURIComponent(path)}`;
+}
 
 function media(duration: number): MediaInfo {
   return {
@@ -128,6 +204,50 @@ function media(duration: number): MediaInfo {
     mp4Layout: null,
   };
 }
+
+function stream(index: number, kind: MediaStream["kind"], coverArt = false): MediaStream {
+  return {
+    index,
+    kind,
+    codec: kind === "video" ? (coverArt ? "mjpeg" : "h264") : "aac",
+    profile: null,
+    codecTag: null,
+    language: null,
+    title: null,
+    duration: null,
+    bitRate: null,
+    dispositions: coverArt ? ["attached_pic"] : ["default"],
+    tags: [],
+    encrypted: false,
+    video:
+      kind === "video"
+        ? {
+            width: coverArt ? 600 : 1920,
+            height: coverArt ? 600 : 1080,
+            pixelFormat: "yuv420p",
+            frameRate: coverArt ? null : { num: 25, den: 1 },
+            bitDepth: 8,
+            coverArt,
+          }
+        : null,
+    audio:
+      kind === "audio" ? { channels: 2, channelLayout: "stereo", sampleRate: 48000 } : null,
+  };
+}
+
+/** A film: a main video and sound. */
+function film(duration: number | null): MediaInfo {
+  return { ...media(0), duration, streams: [stream(0, "video"), stream(1, "audio")] };
+}
+
+/** Sound only. */
+const AUDIO_ONLY: MediaInfo = { ...media(180), streams: [stream(0, "audio")] };
+
+/** Sound with a cover picture, which is a video stream for ffprobe and no video to play. */
+const AUDIO_WITH_COVER: MediaInfo = {
+  ...media(180),
+  streams: [stream(0, "audio"), stream(1, "video", true)],
+};
 
 const UNREADABLE = {
   kind: "media_unreadable",
@@ -148,15 +268,16 @@ function library(): Library {
   return latest;
 }
 
-function renderLibrary() {
-  render(
+function renderLibrary({ strict = false } = {}) {
+  const tree = (
     <ErrorProvider>
       <ErrorBanner />
       <LibraryProvider>
         <LibraryProbe />
       </LibraryProvider>
-    </ErrorProvider>,
+    </ErrorProvider>
   );
+  return render(strict ? <StrictMode>{tree}</StrictMode> : tree);
 }
 
 /** Lets every pending promise callback and the React updates they cause run. */
@@ -228,9 +349,17 @@ function videos(count: number) {
 
 beforeEach(() => {
   latest = null;
+  backend.isTauri = true;
   backend.expandPaths = (paths) => Promise.resolve({ files: paths, truncated: false });
   backend.probeFile = (path) => Promise.reject(new Error(`no media for ${path}`));
+  backend.requestThumbnails = () => Promise.resolve(null);
+  backend.cancelThumbnails = () => Promise.resolve(null);
   vi.mocked(invoke).mockClear();
+  subscribed = new Map();
+  vi.mocked(listen).mockReset();
+  vi.mocked(listen).mockImplementation(async (event, handler) =>
+    subscribe(String(event), handler as unknown as TauriHandler),
+  );
 });
 
 describe("LibraryProvider adding", () => {
@@ -250,8 +379,16 @@ describe("LibraryProvider adding", () => {
         status: "probing",
         media: null,
         error: null,
+        thumbnails: null,
       },
-      { path: "/videos/a.mp4", name: "a.mp4", status: "probing", media: null, error: null },
+      {
+        path: "/videos/a.mp4",
+        name: "a.mp4",
+        status: "probing",
+        media: null,
+        error: null,
+        thumbnails: null,
+      },
     ]);
 
     await probes.resolve("/videos/b/Film (2020).mkv", media(6730));
@@ -264,8 +401,16 @@ describe("LibraryProvider adding", () => {
         status: "ready",
         media: media(6730),
         error: null,
+        thumbnails: null,
       },
-      { path: "/videos/a.mp4", name: "a.mp4", status: "ready", media: media(2), error: null },
+      {
+        path: "/videos/a.mp4",
+        name: "a.mp4",
+        status: "ready",
+        media: media(2),
+        error: null,
+        thumbnails: null,
+      },
     ]);
   });
 
@@ -308,6 +453,7 @@ describe("LibraryProvider adding", () => {
         status: "failed",
         media: null,
         error: UNREADABLE,
+        thumbnails: null,
       },
     ]);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -477,6 +623,7 @@ describe("LibraryProvider removing and clearing", () => {
       status: "ready",
       media: media(5),
       error: null,
+      thumbnails: null,
     });
   });
 
@@ -495,13 +642,13 @@ describe("LibraryProvider removing and clearing", () => {
     await probes.resolve(path, media(111));
 
     expect(library().entries).toEqual([
-      { path, name: "a.mp4", status: "probing", media: null, error: null },
+      { path, name: "a.mp4", status: "probing", media: null, error: null, thumbnails: null },
     ]);
 
     await probes.resolve(path, media(222));
 
     expect(library().entries).toEqual([
-      { path, name: "a.mp4", status: "ready", media: media(222), error: null },
+      { path, name: "a.mp4", status: "ready", media: media(222), error: null, thumbnails: null },
     ]);
   });
 
@@ -627,6 +774,259 @@ describe("LibraryProvider selection", () => {
 
     expect(statuses()).toEqual([["/videos/a.mp4", "ready"]]);
     expect(library().selected).toBe("/videos/a.mp4");
+  });
+});
+
+describe("LibraryProvider thumbnail subscription", () => {
+  it("subscribes to ready and failed once each on mount and ends both on unmount", async () => {
+    const { unmount } = renderLibrary();
+    await settle();
+
+    expect(handlerCount("thumbnails://ready")).toBe(1);
+    expect(handlerCount("thumbnails://failed")).toBe(1);
+
+    unmount();
+
+    expect(handlerCount("thumbnails://ready")).toBe(0);
+    expect(handlerCount("thumbnails://failed")).toBe(0);
+  });
+
+  it("subscribes to nothing without a backend", async () => {
+    backend.isTauri = false;
+
+    renderLibrary();
+    await settle();
+
+    expect(listen).not.toHaveBeenCalled();
+  });
+
+  it("ends a subscription that resolves only after unmount", async () => {
+    const held: ((unlisten: () => void) => void)[] = [];
+    vi.mocked(listen).mockImplementation(
+      () => new Promise<() => void>((resolve) => held.push(resolve)),
+    );
+    const { unmount } = renderLibrary();
+    await settle();
+
+    unmount();
+    // Each subscription resolves now; one made only after another resolved is answered too.
+    const ends: ReturnType<typeof vi.fn>[] = [];
+    for (let round = 0; round < 5; round += 1) {
+      while (ends.length < held.length) {
+        const end = vi.fn();
+        held[ends.length]!(end);
+        ends.push(end);
+      }
+      await settle();
+    }
+
+    expect(held).toHaveLength(2);
+    for (const end of ends) expect(end).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps exactly one subscription per event in StrictMode", async () => {
+    renderLibrary({ strict: true });
+    await settle();
+
+    expect(handlerCount("thumbnails://ready")).toBe(1);
+    expect(handlerCount("thumbnails://failed")).toBe(1);
+  });
+});
+
+describe("LibraryProvider thumbnails", () => {
+  const FILM = "/videos/Film (2020).mkv";
+  const HOLIDAY = "/videos/Holiday.mov";
+  const THUMBS = "/cache/thumbs/0123456789abcdef";
+
+  /** What the backend sends when the thumbnails of `path` are made: file paths. */
+  function ready(path: string) {
+    return {
+      path,
+      poster: `${THUMBS}/poster.jpg`,
+      strip: [`${THUMBS}/strip-00.jpg`, `${THUMBS}/strip-01.jpg`],
+    };
+  }
+
+  /** What the entry of `path` holds once `ready(path)` arrived: asset URLs. */
+  const READY_THUMBNAILS = {
+    poster: asset(`${THUMBS}/poster.jpg`),
+    strip: [asset(`${THUMBS}/strip-00.jpg`), asset(`${THUMBS}/strip-01.jpg`)],
+  };
+
+  const FAILED = {
+    kind: "ffmpeg_failed",
+    message: "FFmpeg could not finish the work.",
+    detail: "Invalid data found when processing input",
+  };
+
+  function thumbnailsOf(path: string) {
+    const entry = library().entries.find((candidate) => candidate.path === path);
+    if (entry === undefined) throw new Error(`${path} is not listed`);
+    return entry.thumbnails;
+  }
+
+  function cancelledPaths() {
+    return calls("cancel_thumbnails").map(([, args]) => (args as { path: string }).path);
+  }
+
+  it("requests thumbnails once, with the duration, when a file with a main video is read", async () => {
+    const probes = holdProbes();
+    renderLibrary();
+    await add([FILM]);
+
+    expect(calls("request_thumbnails")).toEqual([]);
+
+    await probes.resolve(FILM, film(6730.48));
+
+    expect(calls("request_thumbnails")).toEqual([
+      ["request_thumbnails", { path: FILM, duration: 6730.48 }],
+    ]);
+
+    await add(["/videos/other.mp4"]);
+    await probes.resolve("/videos/other.mp4", media(2));
+
+    expect(calls("request_thumbnails")).toHaveLength(1);
+  });
+
+  it("requests an unknown duration as null", async () => {
+    backend.probeFile = () => Promise.resolve(film(null));
+    renderLibrary();
+
+    await add([FILM]);
+
+    expect(calls("request_thumbnails")).toEqual([
+      ["request_thumbnails", { path: FILM, duration: null }],
+    ]);
+  });
+
+  it("requests nothing for sound only, cover art only, or a file that could not be read", async () => {
+    const answers: Record<string, MediaInfo> = {
+      "/music/song.m4a": AUDIO_ONLY,
+      "/music/album.m4a": AUDIO_WITH_COVER,
+    };
+    backend.probeFile = (path) =>
+      path in answers ? Promise.resolve(answers[path]) : Promise.reject(UNREADABLE);
+    renderLibrary();
+
+    await add(["/music/song.m4a", "/music/album.m4a", "/videos/notes.txt"]);
+
+    expect(statuses()).toEqual([
+      ["/music/song.m4a", "ready"],
+      ["/music/album.m4a", "ready"],
+      ["/videos/notes.txt", "failed"],
+    ]);
+    expect(calls("request_thumbnails")).toEqual([]);
+  });
+
+  it("sets the thumbnails of a listed file as asset URLs and leaves the others", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    renderLibrary();
+    await add([FILM, HOLIDAY]);
+
+    emit("thumbnails://ready", ready(FILM));
+
+    expect(thumbnailsOf(FILM)).toEqual(READY_THUMBNAILS);
+    expect(thumbnailsOf(HOLIDAY)).toBeNull();
+  });
+
+  it("changes nothing for thumbnails of a path that is not listed", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    renderLibrary();
+    await add([FILM]);
+    const before = library().entries;
+
+    emit("thumbnails://ready", ready("/videos/gone.mp4"));
+
+    expect(library().entries).toEqual(before);
+  });
+
+  it("keeps no thumbnails and raises no alert when they failed", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    renderLibrary();
+    await add([FILM]);
+
+    emit("thumbnails://failed", { path: FILM, error: FAILED });
+    await settle();
+
+    expect(thumbnailsOf(FILM)).toBeNull();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("reports a rejected request in the error banner", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    backend.requestThumbnails = () =>
+      Promise.reject({ kind: "internal", message: "The thumbnails could not be asked for.", detail: null });
+    renderLibrary();
+
+    await add([FILM]);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("The thumbnails could not be asked for.");
+  });
+
+  it("cancels the thumbnails of a removed file that has not got them yet", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    renderLibrary();
+    await add([FILM]);
+    expect(calls("request_thumbnails")).toHaveLength(1);
+
+    act(() => library().remove(FILM));
+    await settle();
+
+    expect(calls("cancel_thumbnails")).toEqual([["cancel_thumbnails", { path: FILM }]]);
+  });
+
+  it("cancels nothing on remove when the thumbnails came, failed or were never asked for", async () => {
+    const came = "/videos/came.mkv";
+    const failed = "/videos/failed.mkv";
+    const song = "/music/song.m4a";
+    const reading = "/videos/still-reading.mkv";
+    const probes = holdProbes();
+    renderLibrary();
+    await add([came, failed, song, reading]);
+    await probes.resolve(came, film(60));
+    await probes.resolve(failed, film(60));
+    await probes.resolve(song, AUDIO_ONLY);
+    emit("thumbnails://ready", ready(came));
+    emit("thumbnails://failed", { path: failed, error: FAILED });
+
+    for (const path of [came, failed, song, reading]) act(() => library().remove(path));
+    await settle();
+
+    expect(library().entries).toEqual([]);
+    expect(calls("cancel_thumbnails")).toEqual([]);
+  });
+
+  it("cancels on clear exactly the thumbnails still awaited", async () => {
+    const waitingA = "/videos/a.mkv";
+    const came = "/videos/came.mkv";
+    const failed = "/videos/failed.mkv";
+    const song = "/music/song.m4a";
+    const waitingB = "/videos/b.mkv";
+    const answers: Record<string, MediaInfo> = { [song]: AUDIO_ONLY };
+    backend.probeFile = (path) => Promise.resolve(answers[path] ?? film(60));
+    renderLibrary();
+    await add([waitingA, came, failed, song, waitingB]);
+    emit("thumbnails://ready", ready(came));
+    emit("thumbnails://failed", { path: failed, error: FAILED });
+
+    act(() => library().clear());
+    await settle();
+
+    expect(cancelledPaths().sort()).toEqual([waitingA, waitingB]);
+  });
+
+  it("ignores a cancel that is rejected", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    backend.cancelThumbnails = () => Promise.reject("the worker is gone");
+    renderLibrary();
+    await add([FILM]);
+
+    act(() => library().remove(FILM));
+    await settle();
+
+    expect(calls("cancel_thumbnails")).toHaveLength(1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(library().entries).toEqual([]);
   });
 });
 

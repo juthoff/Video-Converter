@@ -43,6 +43,14 @@
  *
  * A stream that is neither video nor audio shows only the rows every stream has: pinned by 1
  * (subtitle) and 7 (attachment).
+ *
+ * Frames (Tauri's `listen` is faked; thumbnails arrive as a "thumbnails://ready" event)
+ * 14. With a strip, the last group is "Frames": one `<img alt="">` per strip URL, in order,
+ *     after its level-3 heading and outside any `dl`, `ol` or `li`, each decoded off the main
+ *     thread: group headings, `src`, `alt` and `decoding` of every `img`, their document
+ *     position, their ancestors.
+ * 15. Without thumbnails, or with an empty strip, there is no "Frames" group and no picture:
+ *     level-3 headings, number of `img` elements.
  */
 import { act, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -79,8 +87,30 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
     if (command === "expand_paths") return { files: args.paths, truncated: false };
     if (command === "probe_file") return backend.probeFile(args.path as string);
+    // Thumbnails are asked for and cancelled without an answer; they arrive as events.
+    if (command === "request_thumbnails" || command === "cancel_thumbnails") return null;
     throw new Error(`unexpected command ${command}`);
   }),
+  // What Tauri does on macOS and Linux.
+  convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
+}));
+
+/** Tauri's event subscriptions: the handlers subscribed right now, by event name. */
+const events = vi.hoisted(() => ({
+  handlers: new Map<string, Set<(event: { event: string; id: number; payload: unknown }) => void>>(),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(
+    async (event: string, handler: (event: { event: string; id: number; payload: unknown }) => void) => {
+      const handlers = events.handlers.get(event) ?? new Set();
+      handlers.add(handler);
+      events.handlers.set(event, handlers);
+      return () => {
+        handlers.delete(handler);
+      };
+    },
+  ),
 }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
@@ -410,6 +440,7 @@ function list(heading: string, items: string[]): Group {
 
 beforeEach(() => {
   latest = null;
+  events.handlers.clear();
   const media: Record<string, MediaInfo> = { [MOVIE]: FULL, [CLIP]: MINIMAL };
   backend.probeFile = (path) =>
     path in media ? Promise.resolve(media[path]) : Promise.reject(UNREADABLE);
@@ -851,6 +882,74 @@ describe("Inspector safety and selection", () => {
 
     expect(within(inspector()).getByText(HINT)).toBeInTheDocument();
     expect(within(inspector()).queryByRole("heading", { level: 2 })).not.toBeInTheDocument();
+  });
+});
+
+describe("Inspector frames", () => {
+  const THUMBS = "/cache/thumbs/0123456789abcdef";
+  const STRIP = [0, 1, 2].map((index) => `${THUMBS}/strip-0${index}.jpg`);
+
+  function asset(path: string) {
+    return `asset://localhost/${encodeURIComponent(path)}`;
+  }
+
+  /** Delivers thumbnails of `path` with `strip` as the backend would. */
+  async function thumbnailsReady(path: string, strip: string[]) {
+    act(() => {
+      for (const handler of [...(events.handlers.get("thumbnails://ready") ?? [])]) {
+        handler({
+          event: "thumbnails://ready",
+          id: 1,
+          payload: { path, poster: `${THUMBS}/poster.jpg`, strip },
+        });
+      }
+    });
+    await settle();
+  }
+
+  function headings(region: HTMLElement) {
+    return within(region)
+      .queryAllByRole("heading", { level: 3 })
+      .map((heading) => heading.textContent);
+  }
+
+  it("shows the strip as the last group, Frames, one picture per frame in order", async () => {
+    const region = await inspect(MOVIE);
+
+    await thumbnailsReady(MOVIE, STRIP);
+
+    expect(headings(region)).toEqual([
+      "File",
+      "Stream 0: Video",
+      "Stream 1: Audio",
+      "Stream 2: Subtitle",
+      "Stream 3: Video",
+      "Stream 4: Audio",
+      "Tags",
+      "Chapters",
+      "Frames",
+    ]);
+    const frames = within(region).getByRole("heading", { level: 3, name: "Frames" });
+    const pictures = Array.from(region.querySelectorAll("img"));
+    expect(pictures.map((picture) => picture.getAttribute("src"))).toEqual(STRIP.map(asset));
+    for (const picture of pictures) {
+      expect(picture).toHaveAttribute("alt", "");
+      expect(picture).toHaveAttribute("decoding", "async");
+      expect(frames.compareDocumentPosition(picture) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(picture.closest("dl, ol, li")).toBeNull();
+    }
+  });
+
+  it("has no Frames group without thumbnails or with an empty strip", async () => {
+    const region = await inspect(MOVIE);
+
+    expect(headings(region)).not.toContain("Frames");
+    expect(region.querySelectorAll("img")).toHaveLength(0);
+
+    await thumbnailsReady(MOVIE, []);
+
+    expect(headings(region)).not.toContain("Frames");
+    expect(region.querySelectorAll("img")).toHaveLength(0);
   });
 });
 

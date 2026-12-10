@@ -156,6 +156,16 @@ const Selected = memo(function Selected({ entry }: { entry: LibraryEntry }) {
         </>
       )}
       {entry.media !== null && <Contents media={entry.media} />}
+      {entry.thumbnails !== null && entry.thumbnails.strip.length > 0 && (
+        <Group heading="Frames">
+          {/* Decoration: the frames carry nothing a reader of the rows above would miss. */}
+          <div className="inspector-strip">
+            {entry.thumbnails.strip.map((frame) => (
+              <img key={frame} src={frame} alt="" decoding="async" />
+            ))}
+          </div>
+        </Group>
+      )}
     </>
   );
 });

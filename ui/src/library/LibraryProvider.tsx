@@ -7,19 +7,25 @@ import {
   type ReactNode,
   use,
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import {
   type BackendError,
+  cancelThumbnails,
   expandPaths,
+  hasBackend,
   type MediaInfo,
+  onThumbnails,
   probeFile,
+  requestThumbnails,
+  type Thumbnails,
   toBackendError,
 } from "../backend";
 import { useReportError } from "../errors";
-import { fileName } from "../format";
+import { fileName, mainVideo } from "../format";
 
 /**
  * How many files are read at the same time. Each one is an ffprobe process: four keep a fast
@@ -39,6 +45,8 @@ export interface LibraryEntry {
   media: MediaInfo | null;
   /** Why the file could not be read, when `status` is "failed". */
   error: BackendError | null;
+  /** The file's poster and frame strip, once they are made. Audio files never get any. */
+  thumbnails: Thumbnails | null;
 }
 
 export interface Library {
@@ -85,15 +93,67 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const running = useRef(0);
   const nextTicket = useRef(0);
 
+  // The paths whose thumbnails were asked for and have neither arrived nor failed: the ones
+  // there is still something to cancel for.
+  const awaited = useRef(new Set<string>());
+
+  /** Replaces part of the entry with this path. The other entries keep their identity. */
+  const change = useCallback((path: string, part: Partial<LibraryEntry>) => {
+    setEntries((current) =>
+      current.map((entry) => (entry.path === path ? { ...entry, ...part } : entry)),
+    );
+  }, []);
+
   const finish = useCallback(
     (path: string, ticket: number, result: Pick<LibraryEntry, "status" | "media" | "error">) => {
       if (listed.current.get(path) !== ticket) return;
-      setEntries((current) =>
-        current.map((entry) => (entry.path === path ? { ...entry, ...result } : entry)),
-      );
+      change(path, result);
+      // Pictures only for what has a picture: not for audio files, and cover art is none.
+      if (result.media === null || mainVideo(result.media) === undefined) return;
+      awaited.current.add(path);
+      requestThumbnails(path, result.media.duration).catch((error: unknown) => {
+        awaited.current.delete(path);
+        reportError(error);
+      });
     },
-    [],
+    [change, reportError],
   );
+
+  useEffect(() => {
+    if (!hasBackend()) return;
+    let unmounted = false;
+    let unlisten: (() => void) | undefined;
+    onThumbnails((event) => {
+      if (unmounted) return;
+      awaited.current.delete(event.path);
+      // A file without thumbnails keeps its placeholder; that needs no message. And an answer
+      // for a file that was removed meanwhile has nowhere to go.
+      if (event.type === "ready" && listed.current.has(event.path)) {
+        change(event.path, { thumbnails: event.thumbnails });
+      }
+    }).then(
+      (stop) => {
+        // See `DropZone`: a subscription that resolves after unmount must still be ended.
+        if (unmounted) stop();
+        else unlisten = stop;
+      },
+      (error: unknown) => {
+        if (!unmounted) reportError(error);
+      },
+    );
+    return () => {
+      unmounted = true;
+      unlisten?.();
+    };
+  }, [change, reportError]);
+
+  /** Stops the work on thumbnails nobody is waiting for any more. */
+  const cancelAwaited = useCallback((path: string) => {
+    // The backend sends no event for cancelled work, so the path is forgotten here.
+    if (!awaited.current.delete(path)) return;
+    // Nothing depends on the cancel: at worst the pictures are made and never shown.
+    cancelThumbnails(path).catch(() => undefined);
+  }, []);
 
   /** Starts reading waiting files until `PROBE_CONCURRENCY` are being read. */
   const readNext = useCallback(() => {
@@ -133,7 +193,14 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         if (listed.current.has(path)) continue;
         listed.current.set(path, nextTicket.current++);
         waiting.current.push(path);
-        added.push({ path, name: fileName(path), status: "probing", media: null, error: null });
+        added.push({
+          path,
+          name: fileName(path),
+          status: "probing",
+          media: null,
+          error: null,
+          thumbnails: null,
+        });
       }
       if (added.length > 0) setEntries((current) => [...current, ...added]);
       if (expanded.truncated) setTruncated(true);
@@ -146,9 +213,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     listed.current.delete(path);
     // Also from the queue: added again before its turn, the path would be read twice.
     waiting.current = waiting.current.filter((queued) => queued !== path);
+    cancelAwaited(path);
     setEntries((current) => current.filter((entry) => entry.path !== path));
     setSelected((current) => (current === path ? null : current));
-  }, []);
+  }, [cancelAwaited]);
 
   const select = useCallback((path: string | null) => {
     // A path that is not listed (any more) leaves the selection as it is.
@@ -158,11 +226,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const clear = useCallback(() => {
     listed.current.clear();
     waiting.current = [];
+    for (const path of [...awaited.current]) cancelAwaited(path);
     // `running` stays as it is: the reads under way still end and count themselves down.
     setEntries([]);
     setTruncated(false);
     setSelected(null);
-  }, []);
+  }, [cancelAwaited]);
 
   const library = useMemo(
     () => ({ entries, truncated, selected, add, remove, clear, select }),
