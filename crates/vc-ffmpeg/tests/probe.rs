@@ -36,6 +36,7 @@ const FFPROBE: &str = "ffprobe";
 fn try_probe(path: &Path) -> Result<MediaInfo, FfmpegError> {
     let runner = SystemRunner {
         timeout: PROBE_TIMEOUT,
+        ..SystemRunner::default()
     };
     probe(Path::new(FFPROBE), &runner, path)
 }

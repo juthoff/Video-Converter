@@ -12,6 +12,7 @@ pub mod job;
 pub mod job_log;
 pub mod locate;
 pub mod probe;
+mod process;
 pub mod progress;
 pub mod proxy;
 pub mod run;

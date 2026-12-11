@@ -20,6 +20,7 @@ do run FFmpeg generate their own clips of a few seconds.
 | `encoders` | parsing of `-encoders` output and the encoders the app requires |
 | `locate` | finding `ffmpeg` and `ffprobe` (bundled, settings, `PATH`) and checking them |
 | `probe` | reading a file with `ffprobe` into `vc_core::media::MediaInfo`, and the MP4 box headers ffprobe does not report on |
+| `process` | starting a program and reading what it prints, for `job` and `run` |
 | `run` | running a program to completion with a time limit, for short questions to FFmpeg |
 | `version` | parsing of `-version` output and the minimum version, 6.0 |
 

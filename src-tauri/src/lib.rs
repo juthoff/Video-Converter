@@ -21,7 +21,7 @@ use vc_ffmpeg::error::FfmpegError;
 use vc_ffmpeg::job::CancelToken;
 use vc_ffmpeg::locate::{locate, SearchEnv, Tool, Toolchain};
 use vc_ffmpeg::probe::{probe, PROBE_TIMEOUT};
-use vc_ffmpeg::run::{Runner, SystemRunner};
+use vc_ffmpeg::run::{Questions, Runner, SystemRunner};
 use vc_ffmpeg::thumbnail::Thumbnails;
 
 use crate::chosen::ChosenPaths;
@@ -117,35 +117,56 @@ fn ffmpeg_search(
     }
 }
 
-/// Looks for ffmpeg and ffprobe and checks them, starting the programs to do so.
-fn find_ffmpeg(settings: &Settings) -> Result<Toolchain, FfmpegError> {
+/// Runs FFmpeg for a short question, which ends with the app.
+fn question_runner(app: &tauri::AppHandle) -> SystemRunner {
+    SystemRunner {
+        questions: app.state::<Questions>().inner().clone(),
+        ..SystemRunner::default()
+    }
+}
+
+/// [`question_runner`] with the time that reading a file may take.
+fn probe_runner(app: &tauri::AppHandle) -> SystemRunner {
+    SystemRunner {
+        timeout: PROBE_TIMEOUT,
+        ..question_runner(app)
+    }
+}
+
+/// Looks for ffmpeg and ffprobe where the current settings say, and checks them, starting the
+/// programs to do so. For the [`ToolchainCache`], which calls it while it is locked.
+// INVARIANT: the settings are read in here and not handed in, so that they are read under the
+// lock of the cache. `update_settings` forgets the toolchain only after it stored new settings;
+// read before the lock, the FFmpeg of the old folder could get back into the cache.
+fn find_current_ffmpeg(app: &tauri::AppHandle) -> Result<Toolchain, FfmpegError> {
+    let settings = app.state::<SettingsStore>().get();
     // Release builds carry ffmpeg and ffprobe next to the app's executable.
     let bundled_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_owned));
     let search = ffmpeg_search(
         bundled_dir,
-        settings,
+        &settings,
         std::env::var_os("PATH").as_deref(),
         cfg!(target_os = "macos"),
     );
-    let found = locate(&search, &SystemRunner::default());
-    match &found {
+    let found = locate(&search, &question_runner(app));
+    log_search(&found);
+    found
+}
+
+/// Logs what a search for FFmpeg gave: without the folders, for the reason given at
+/// [`warn_kind`]. `source` tells which kind of folder it was.
+fn log_search(found: &Result<Toolchain, FfmpegError>) {
+    match found {
         Ok(toolchain) => tracing::info!(
             source = toolchain.source.as_str(),
-            ffmpeg = %toolchain.ffmpeg.path.display(),
             ffmpeg_version = toolchain.ffmpeg.version,
-            ffprobe = %toolchain.ffprobe.path.display(),
             ffprobe_version = toolchain.ffprobe.version,
             "FFmpeg found"
         ),
-        Err(error) => tracing::warn!(
-            kind = error.kind().as_str(),
-            detail = error.detail(),
-            "FFmpeg is not usable: {error}"
-        ),
+        Err(error) => tracing::warn!(kind = error.kind().as_str(), "FFmpeg is not usable"),
     }
-    found
 }
 
 /// Runs `work` on a blocking thread and not on the one that serves commands. `what` names the
@@ -169,9 +190,7 @@ async fn blocking<T: Send + 'static>(
 #[tauri::command]
 async fn ffmpeg_status(app: tauri::AppHandle) -> Result<FfmpegStatus, CommandError> {
     let found = blocking("The FFmpeg check", move || {
-        check_with(&app.state::<ToolchainCache>(), || {
-            find_ffmpeg(&app.state::<SettingsStore>().get())
-        })
+        check_with(&app.state::<ToolchainCache>(), || find_current_ffmpeg(&app))
     })
     .await?;
     Ok(found?.into())
@@ -271,16 +290,10 @@ fn probe_with(
 async fn probe_file(app: tauri::AppHandle, path: String) -> Result<MediaInfo, CommandError> {
     app.state::<ChosenPaths>().check(&path)?;
     blocking("Reading the file", move || {
-        let runner = SystemRunner {
-            timeout: PROBE_TIMEOUT,
-        };
         probe_with(
             &app.state::<ToolchainCache>(),
-            // INVARIANT: the settings are read while the cache is locked, and
-            // `update_settings` forgets the toolchain only after it stored new ones. Read
-            // earlier, a probe could put the FFmpeg of the old folder back into the cache.
-            || find_ffmpeg(&app.state::<SettingsStore>().get()),
-            &runner,
+            || find_current_ffmpeg(&app),
+            &probe_runner(&app),
             Path::new(&path),
         )
         .inspect_err(warn_kind("A file could not be read"))
@@ -406,8 +419,7 @@ fn cache_dir(app: &tauri::AppHandle) -> Result<PathBuf, CommandError> {
 fn toolchain(app: &tauri::AppHandle) -> Result<Toolchain, CommandError> {
     Ok(app
         .state::<ToolchainCache>()
-        // INVARIANT: the settings are read under the cache lock; see `probe_file`.
-        .get_or_locate(|| find_ffmpeg(&app.state::<SettingsStore>().get()))?)
+        .get_or_locate(|| find_current_ffmpeg(app))?)
 }
 
 /// The worker that makes preview proxies, one file at a time. Its payload is what the file
@@ -491,10 +503,7 @@ async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSour
     app.state::<ChosenPaths>().check(&path)?;
     blocking("Opening the preview", move || {
         let source = Path::new(&path);
-        let runner = SystemRunner {
-            timeout: PROBE_TIMEOUT,
-        };
-        let media = probe(&toolchain(&app)?.ffprobe.path, &runner, source)?;
+        let media = probe(&toolchain(&app)?.ffprobe.path, &probe_runner(&app), source)?;
         let mut found = preview::source_for(&cache_dir(&app)?, source, &media)?;
         match (found.kind, &found.path) {
             // Apart from what was dropped, the webview may load files of the cache only. A file
@@ -617,16 +626,11 @@ fn update_settings(
     cache: tauri::State<'_, ToolchainCache>,
     settings: Settings,
 ) -> Result<Settings, CommandError> {
-    let stored = store.update(settings).inspect_err(|error| {
-        tracing::warn!(
-            kind = error.kind.as_str(),
-            detail = error.detail,
-            "{}",
-            error.message
-        );
-    })?;
+    let stored = store
+        .update(settings)
+        .inspect_err(warn_kind("The settings could not be changed"))?;
     // The FFmpeg folder may be what changed; the next use searches again either way.
-    // INVARIANT: only after the new settings are stored, never before; see `probe_file`.
+    // INVARIANT: only after the new settings are stored; see `find_current_ffmpeg`.
     cache.clear();
     // Folder paths usually hold the account name, and logs get attached to bug reports.
     tracing::info!(
@@ -671,13 +675,12 @@ fn start_logging(app: &tauri::App) {
         .path()
         .app_log_dir()
         .map_err(std::io::Error::other)
-        .and_then(|dir| logging::init(&dir).map(|guard| (dir, guard)));
+        .and_then(|dir| logging::init(&dir));
     match started {
-        Ok((dir, guard)) => {
+        Ok(guard) => {
             app.manage(LogGuard(Mutex::new(Some(guard))));
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
-                log_dir = %dir.display(),
                 "Video Converter started"
             );
         }
@@ -685,23 +688,26 @@ fn start_logging(app: &tauri::App) {
     }
 }
 
-/// Ends the work of both workers, so that their FFmpeg does not outlive the app and no
-/// unfinished file stays in the cache. A piece that does not stop is not waited for: the app
+/// Ends the work of both workers and the questions to FFmpeg, so that no FFmpeg outlives the app
+/// and no unfinished file stays in the cache. A piece that does not stop is not waited for: the app
 /// must exit.
 fn stop_background_work(app: &tauri::AppHandle) {
-    /// For both together.
+    /// For all together.
     const LIMIT: Duration = Duration::from_secs(2);
     // Not there when the app exits because it could not start.
     let thumbnails = app.try_state::<ThumbnailWorker>();
     let proxies = app.try_state::<ProxyWorker>();
     let until = Instant::now() + LIMIT;
-    // INVARIANT: told before the first wait, so that both stop at the same time.
+    let questions = app.state::<Questions>();
+    // INVARIANT: told before the first wait, so that all stop at the same time.
+    questions.close();
     if let Some(proxies) = &proxies {
         proxies.0.close();
     }
     let left = || until.saturating_duration_since(Instant::now());
     let ended = thumbnails.is_none_or(|worker| worker.0.shutdown(left()))
-        & proxies.is_none_or(|worker| worker.0.shutdown(left()));
+        & proxies.is_none_or(|worker| worker.0.shutdown(left()))
+        & questions.wait(left());
     if !ended {
         tracing::warn!("Background work did not stop before the app exited");
     }
@@ -749,6 +755,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ToolchainCache::default())
+        .manage(Questions::default())
         .manage(ChosenPaths::default())
         // The window's own event, which the webview cannot send. Tauri tells the UI of the drop
         // just before it calls this, but the UI's request for the files comes through the same
@@ -829,6 +836,12 @@ mod tests {
     //! 10. The log line carries no path: an error whose message and detail name
     //!     `/Users/alice/Films/secret.mkv` logs a line that contains neither `alice` nor
     //!     `secret.mkv`, nor the error's message or detail.
+    //!
+    //! `log_search` (what a search for FFmpeg logs; issue #113)
+    //! 15. A toolchain that was found is logged as one INFO line with its source and both
+    //!     versions, and no path: `level`, `fields`.
+    //! 16. A failed search, of each kind, is logged as one WARN line with the kind and no path:
+    //!     `level`, `fields.kind`.
     //!
     //! `check_with` and `probe_with` over the `ToolchainCache` (a failed search is remembered for
     //! `toolchain::FAILURE_MEMORY`; issue #79)
@@ -1217,6 +1230,71 @@ mod tests {
             assert_eq!(line["level"], json!("WARN"), "{line}");
             assert_eq!(line["fields"]["kind"], json!(wire_name), "{line}");
             assert_eq!(line["fields"]["message"], json!(message), "{line}");
+        }
+    }
+
+    /// `line` as it was logged, which must not hold a path.
+    fn logged_search(found: &Result<Toolchain, FfmpegError>) -> Value {
+        let lines = logged(|| log_search(found));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for leak in ["alice", "/", "\\"] {
+            assert!(!lines[0].contains(leak), "{leak:?} in {}", lines[0]);
+        }
+        serde_json::from_str(&lines[0]).unwrap()
+    }
+
+    /// A folder below the home folder of an account.
+    fn home_folder() -> PathBuf {
+        PathBuf::from("/Users/alice/ffmpeg")
+    }
+
+    #[test]
+    fn a_found_toolchain_is_logged_without_its_paths() {
+        let tool = |name: &str, version: &str| Tool {
+            path: home_folder().join(name),
+            version: version.to_owned(),
+        };
+
+        let line = logged_search(&Ok(Toolchain {
+            ffmpeg: tool("ffmpeg", "9.1"),
+            ffprobe: tool("ffprobe", "9.0"),
+            ..located()
+        }));
+
+        assert_eq!(line["level"], json!("INFO"), "{line}");
+        assert_eq!(
+            line["fields"],
+            json!({
+                "message": "FFmpeg found",
+                "source": "settings",
+                "ffmpeg_version": "9.1",
+                "ffprobe_version": "9.0"
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_search_is_logged_with_its_kind_and_without_its_paths() {
+        for (error, kind) in [
+            (
+                FfmpegError::NotFound {
+                    settings_dir: Some(home_folder()),
+                    searched: vec![home_folder()],
+                },
+                "ffmpeg_not_found",
+            ),
+            (
+                FfmpegError::Unusable {
+                    path: home_folder().join("ffmpeg"),
+                    reason: "/Users/alice/ffmpeg/ffmpeg: not an executable".to_owned(),
+                },
+                "ffmpeg_unusable",
+            ),
+        ] {
+            let line = logged_search(&Err(error));
+
+            assert_eq!(line["level"], json!("WARN"), "{line}");
+            assert_eq!(line["fields"]["kind"], json!(kind), "{line}");
         }
     }
 

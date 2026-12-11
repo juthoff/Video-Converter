@@ -63,6 +63,7 @@ fn a_process_running_past_the_timeout_is_killed() {
     thread::spawn(move || {
         let runner = SystemRunner {
             timeout: Duration::from_millis(300),
+            ..SystemRunner::default()
         };
         let started = Instant::now();
         let args = [
