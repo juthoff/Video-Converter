@@ -4,21 +4,26 @@
 //! everything FFmpeg-related in `vc-ffmpeg`.
 
 use std::ffi::OsStr;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::webview::NewWindowResponse;
 use tauri::{DragDropEvent, Emitter, Manager, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_dialog::{DialogExt, FilePath};
+use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDialogKind};
 use tracing_appender::non_blocking::WorkerGuard;
 use vc_core::error::ErrorKind;
+use vc_core::export::{Capabilities, Choices};
 use vc_core::media::{MediaInfo, VIDEO_EXTENSIONS};
+use vc_core::queue::{default_target, Job, JobId};
 use vc_core::settings::Settings;
 use vc_ffmpeg::error::FfmpegError;
+use vc_ffmpeg::export::Target;
 use vc_ffmpeg::job::CancelToken;
+use vc_ffmpeg::job_log::JobLog;
 use vc_ffmpeg::locate::{locate, SearchEnv, Tool, Toolchain};
 use vc_ffmpeg::probe::{probe, PROBE_TIMEOUT};
 use vc_ffmpeg::run::{Questions, Runner, SystemRunner};
@@ -26,6 +31,7 @@ use vc_ffmpeg::thumbnail::Thumbnails;
 
 use crate::chosen::ChosenPaths;
 use crate::error::CommandError;
+use crate::exports::{Exports, Work};
 use crate::guard::is_app_url;
 use crate::import::Expanded;
 use crate::keyed_worker::KeyedWorker;
@@ -38,6 +44,7 @@ use crate::toolchain::ToolchainCache;
 pub mod chosen;
 pub mod cover;
 pub mod error;
+pub mod exports;
 pub mod guard;
 pub mod import;
 pub mod keyed_worker;
@@ -688,15 +695,229 @@ fn start_logging(app: &tauri::App) {
     }
 }
 
-/// Ends the work of both workers and the questions to FFmpeg, so that no FFmpeg outlives the app
-/// and no unfinished file stays in the cache. A piece that does not stop is not waited for: the app
-/// must exit.
+/// Starts the export queue. Its jobs run with the FFmpeg the app uses at the time, and tell the
+/// UI through `export://changed` and `export://progress`.
+fn start_exports(app: &tauri::App) {
+    let runner = app.handle().clone();
+    let run: Box<exports::Run> = Box::new(move |job, work, cancel, on_line| {
+        let toolchain = toolchain(&runner)?;
+        let target = Target {
+            path: PathBuf::from(&job.target),
+            replace: job.replace,
+        };
+        let done = vc_ffmpeg::export::export(
+            (&toolchain).into(),
+            Path::new(&job.source),
+            &work.media,
+            &work.plan,
+            &target,
+            cancel,
+            on_line,
+        )
+        .map_err(CommandError::from);
+        if let Err(error) = &done {
+            warn_kind("An export failed")(error);
+            keep_job_log(&runner, job.id, error);
+        }
+        done
+    });
+    let teller = app.handle().clone();
+    let notify: Box<exports::Notify> = Box::new(move |event| {
+        let sent = match event {
+            exports::Event::Changed(jobs) => teller.emit(exports::CHANGED_EVENT, jobs),
+            exports::Event::Progress(progress) => teller.emit(exports::PROGRESS_EVENT, progress),
+        };
+        if let Err(error) = sent {
+            tracing::warn!("The UI could not be told about an export: {error}");
+        }
+    });
+    app.manage(Exports::new(run, notify));
+}
+
+/// Keeps what FFmpeg said about the failed export `id` in a file of its own in the log folder.
+fn keep_job_log(app: &tauri::AppHandle, id: JobId, error: &CommandError) {
+    let Some(detail) = &error.detail else {
+        return;
+    };
+    let detail = logging::without_home(detail, app.path().home_dir().ok().as_deref());
+    let kept = app.path().app_log_dir().ok().and_then(|dir| {
+        let mut log = JobLog::create(&dir, &format!("export-{id}")).ok()?;
+        log.write_all(detail.as_bytes()).ok()
+    });
+    if kept.is_none() {
+        tracing::warn!("What FFmpeg said about a failed export could not be kept");
+    }
+}
+
+/// Adds the export of the file at `path` to the queue, as `choices` say, and returns its job.
+///
+/// The file is read and planned again here: the queue does not take a plan from the UI. The
+/// export goes beside the file, or into the folder from the settings, as `<name>.mp4`.
+#[tauri::command]
+async fn add_export(
+    app: tauri::AppHandle,
+    path: String,
+    choices: Choices,
+) -> Result<Job, CommandError> {
+    app.state::<ChosenPaths>().check(&path)?;
+    blocking("Adding the export", move || {
+        let source = Path::new(&path);
+        let media = probe(&toolchain(&app)?.ffprobe.path, &probe_runner(&app), source)?;
+        // Which encoders work is found out with issue #16; until then only H.264.
+        let plan = vc_core::export::plan(source, &media, &choices, Capabilities::default())?;
+        let folder = app
+            .state::<SettingsStore>()
+            .get()
+            .output_dir
+            .map(PathBuf::from);
+        let target = default_target(source, folder.as_deref());
+        app.state::<Exports>()
+            .enqueue(source, &target, false, Work { media, plan })
+    })
+    .await?
+    .inspect_err(warn_kind("An export could not be added"))
+}
+
+/// The export jobs, in their order.
+#[tauri::command]
+fn list_exports(exports: tauri::State<'_, Exports>) -> Vec<Job> {
+    exports.list()
+}
+
+/// Stops export `id`; one that runs leaves nothing behind.
+#[tauri::command]
+fn cancel_export(exports: tauri::State<'_, Exports>, id: JobId) {
+    exports.cancel(id);
+}
+
+/// Lets export `id`, which failed or was cancelled, wait again at the end of the queue.
+#[tauri::command]
+fn retry_export(exports: tauri::State<'_, Exports>, id: JobId) {
+    exports.retry(id);
+}
+
+/// Moves export `id` to place `to` of the queue.
+#[tauri::command]
+fn move_export(exports: tauri::State<'_, Exports>, id: JobId, to: usize) {
+    exports.move_to(id, to);
+}
+
+/// Takes export `id` off the list, unless it runs.
+#[tauri::command]
+fn remove_export(exports: tauri::State<'_, Exports>, id: JobId) {
+    exports.remove(id);
+}
+
+/// Set once the user said that the app may quit while exports run.
+static MAY_QUIT: AtomicBool = AtomicBool::new(false);
+/// Set while the question is open, so that it is asked once.
+static ASKING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the app has to ask before it quits: exports wait or run.
+fn must_ask(app: &tauri::AppHandle) -> bool {
+    !MAY_QUIT.load(Ordering::SeqCst)
+        && app
+            .try_state::<Exports>()
+            .is_some_and(|exports| exports.is_busy())
+}
+
+/// Asks whether to quit while exports run, and quits when the user says so. Returns at once.
+fn ask_to_quit(app: &tauri::AppHandle) {
+    if ASKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    app.dialog()
+        .message(
+            "Exports are still running. If you quit now, they stop and their unfinished files \
+             are removed.",
+        )
+        .title("Quit Video Converter?")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Quit".to_owned(),
+            "Keep exporting".to_owned(),
+        ))
+        .show(move |quit| {
+            ASKING.store(false, Ordering::SeqCst);
+            if quit {
+                // INVARIANT: set before the exit, so that the exit does not ask again.
+                MAY_QUIT.store(true, Ordering::SeqCst);
+                app.exit(0);
+            }
+        });
+}
+
+/// Quits, or asks first while exports run.
+fn quit(app: &tauri::AppHandle) {
+    if must_ask(app) {
+        ask_to_quit(app);
+    } else {
+        app.exit(0);
+    }
+}
+
+/// The id of the app's own Quit item.
+const QUIT_ITEM: &str = "quit";
+
+/// The menu bar of macOS: what Tauri gives by default, but with a Quit of the app's own.
+// EXTERNAL: Tauri's Quit ends the app without `RunEvent::ExitRequested`, so it could not ask.
+// The Dock's Quit and logging out do the same; they still stop every export (`RunEvent::Exit`).
+#[cfg(target_os = "macos")]
+fn set_menu(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+    let quit_item = MenuItemBuilder::with_id(QUIT_ITEM, "Quit Video Converter")
+        .accelerator("CmdOrCtrl+Q")
+        .build(app)?;
+    let app_menu = SubmenuBuilder::new(app, "Video Converter")
+        .about(None)
+        .separator()
+        .services()
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .item(&quit_item)
+        .build()?;
+    let edit = SubmenuBuilder::new(app, "Edit")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+    let view = SubmenuBuilder::new(app, "View").fullscreen().build()?;
+    let window = SubmenuBuilder::new(app, "Window")
+        .minimize()
+        .maximize()
+        .separator()
+        .close_window()
+        .build()?;
+    let menu = MenuBuilder::new(app)
+        .items(&[&app_menu, &edit, &view, &window])
+        .build()?;
+    app.set_menu(menu)?;
+    app.on_menu_event(|app, event| {
+        if event.id() == QUIT_ITEM {
+            quit(app);
+        }
+    });
+    Ok(())
+}
+
+/// Ends the work of the workers, the exports and the questions to FFmpeg, so that no FFmpeg
+/// outlives the app and no unfinished file stays behind. A piece that does not stop is not waited
+/// for: the app must exit.
 fn stop_background_work(app: &tauri::AppHandle) {
     /// For all together.
     const LIMIT: Duration = Duration::from_secs(2);
     // Not there when the app exits because it could not start.
     let thumbnails = app.try_state::<ThumbnailWorker>();
     let proxies = app.try_state::<ProxyWorker>();
+    let exports = app.try_state::<Exports>();
     let until = Instant::now() + LIMIT;
     let questions = app.state::<Questions>();
     // INVARIANT: told before the first wait, so that all stop at the same time.
@@ -705,7 +926,8 @@ fn stop_background_work(app: &tauri::AppHandle) {
         proxies.0.close();
     }
     let left = || until.saturating_duration_since(Instant::now());
-    let ended = thumbnails.is_none_or(|worker| worker.0.shutdown(left()))
+    let ended = exports.is_none_or(|exports| exports.shutdown(left()))
+        & thumbnails.is_none_or(|worker| worker.0.shutdown(left()))
         & proxies.is_none_or(|worker| worker.0.shutdown(left()))
         & questions.wait(left());
     if !ended {
@@ -760,10 +982,16 @@ pub fn run() {
         // The window's own event, which the webview cannot send. Tauri tells the UI of the drop
         // just before it calls this, but the UI's request for the files comes through the same
         // event loop, so only after this is done.
-        .on_window_event(|window, event| {
-            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
                 window.state::<ChosenPaths>().add(paths.iter().cloned());
             }
+            // Closing the one window ends the app.
+            WindowEvent::CloseRequested { api, .. } if must_ask(window.app_handle()) => {
+                api.prevent_close();
+                ask_to_quit(window.app_handle());
+            }
+            _ => {}
         })
         .setup(|app| {
             // Logging first, so that what the settings have to report is recorded.
@@ -771,6 +999,9 @@ pub fn run() {
             load_settings(app);
             start_thumbnail_worker(app);
             start_proxy_worker(app);
+            start_exports(app);
+            #[cfg(target_os = "macos")]
+            set_menu(app)?;
             // INVARIANT: the window comes last. Its page calls commands, and those need the state
             // that the steps above manage.
             open_window(app)?;
@@ -790,11 +1021,27 @@ pub fn run() {
             open_preview,
             cancel_preview,
             find_cover,
-            small_cover
+            small_cover,
+            add_export,
+            list_exports,
+            cancel_export,
+            retry_export,
+            move_export,
+            remove_export
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Video Converter")
         .run(|app, event| {
+            // `code` is set when the app itself exits (`quit`); without it, the last window went.
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = &event
+            {
+                if must_ask(app) {
+                    api.prevent_exit();
+                    ask_to_quit(app);
+                }
+            }
             if let tauri::RunEvent::Exit = event {
                 tracing::info!("Video Converter exits");
                 // INVARIANT: before the log is closed, since what is stopped may still log.

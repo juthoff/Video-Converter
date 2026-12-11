@@ -13,6 +13,7 @@ take data and return data, which keeps every rule testable in microseconds.
 | `media` | the media model: `MediaInfo` with its streams, tags and chapters, as ffprobe reports them |
 | `media_player` | the Media Player compatibility profile (`docs/media-player-compatibility.md`): the `verdict` whether a file plays, and why not |
 | `preview` | which frames stand for a file (poster, thumbnail strip), the name of its cache folder, and whether the webview plays it directly or needs a proxy |
+| `queue` | the export queue as plain state: lanes, order, which job may start, and where an export goes by default |
 | `settings` | the user's `Settings`: reading them from JSON leniently, migrating older files, checking new values |
 
 Planned modules, by milestone: `project` and `edit` (M4),

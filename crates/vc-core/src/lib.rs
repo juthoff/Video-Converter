@@ -8,4 +8,5 @@ pub mod export;
 pub mod media;
 pub mod media_player;
 pub mod preview;
+pub mod queue;
 pub mod settings;

@@ -22,6 +22,25 @@ pub fn fraction(out_time: f64, duration: Option<f64>) -> Option<f64> {
     Some((out_time / duration).clamp(0.0, 1.0))
 }
 
+/// How many times as fast as the film plays the work goes, from a line `speed=1.5x`. `None` for
+/// every other line, and while FFmpeg does not know (`N/A`).
+pub fn speed(line: &str) -> Option<f64> {
+    let (key, value) = line.trim().split_once('=')?;
+    if key.trim() != "speed" {
+        return None;
+    }
+    let speed: f64 = value.trim().strip_suffix('x')?.trim().parse().ok()?;
+    Some(speed).filter(|speed| speed.is_finite() && *speed > 0.0)
+}
+
+/// Roughly how many seconds the work takes still, at `speed`. `None` when the length of the
+/// film or the speed is not known.
+pub fn seconds_left(out_time: f64, duration: Option<f64>, speed: Option<f64>) -> Option<f64> {
+    let duration = duration.filter(|seconds| seconds.is_finite() && *seconds > 0.0)?;
+    let speed = speed.filter(|speed| speed.is_finite() && *speed > 0.0)?;
+    Some((duration - out_time).max(0.0) / speed)
+}
+
 #[cfg(test)]
 mod tests {
     //! Scenarios and the attributes they check (pure functions, no FFmpeg):
@@ -41,6 +60,12 @@ mod tests {
     //! 6. The output time over the duration: return value for 0, a quarter, a half and the end.
     //! 7. It is clamped to 0..=1: return value for a time past the end and a negative time.
     //! 8. An unknown, zero, negative, NaN or infinite duration gives nothing: `None`.
+    //!
+    //! `speed` and `seconds_left`
+    //! 9. `speed=1.5x` is 1.5, also with spaces; `N/A`, 0, a value without `x` and other keys
+    //!    give nothing: return value.
+    //! 10. The time left is what is left of the film over the speed, never below 0; without a
+    //!     usable length or speed it is not known: return value.
 
     use super::*;
 
@@ -147,5 +172,41 @@ mod tests {
         ] {
             assert_eq!(fraction(1.0, duration), None, "{duration:?}");
         }
+    }
+
+    // ----- speed and seconds_left -----
+
+    #[test]
+    fn the_speed_is_read_from_its_line() {
+        assert_seconds(speed("speed=1.5x"), 1.5, "1.5x");
+        assert_seconds(speed("speed= 12.3x\r"), 12.3, "spaces");
+        for line in [
+            "speed=N/A",
+            "speed=0x",
+            "speed=1.5",
+            "speed=-2x",
+            "fps=25",
+            "",
+        ] {
+            assert_eq!(speed(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_time_left_is_what_is_left_over_the_speed() {
+        assert_seconds(
+            seconds_left(20.0, Some(100.0), Some(2.0)),
+            40.0,
+            "half speed",
+        );
+        assert_seconds(
+            seconds_left(120.0, Some(100.0), Some(2.0)),
+            0.0,
+            "past the end",
+        );
+        assert_eq!(seconds_left(20.0, None, Some(2.0)), None);
+        assert_eq!(seconds_left(20.0, Some(f64::NAN), Some(2.0)), None);
+        assert_eq!(seconds_left(20.0, Some(100.0), None), None);
+        assert_eq!(seconds_left(20.0, Some(100.0), Some(0.0)), None);
     }
 }

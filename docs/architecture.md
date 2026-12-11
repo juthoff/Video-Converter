@@ -123,7 +123,19 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
 
 6. **A bounded job queue.** One encode uses all cores already, so encodes run one at a time by
    default while remux jobs may run in parallel. Jobs report progress, speed and remaining time,
-   and can be paused, cancelled and reordered.
+   and can be cancelled, tried again and reordered (pausing comes later, #42).
+
+   `vc_core::queue` is the queue as plain state: lanes (encode 1, remux 2), order, and which job
+   may start. `src-tauri/src/exports.rs` runs each started job on a thread of its own and tells
+   the UI the whole list after every change (`export://changed`) and the progress of each
+   running job at least once a second (`export://progress`). `add_export` reads and plans the
+   file again: the queue never takes a plan from the UI. A failed job keeps what FFmpeg said, in
+   the job and in `<log folder>/jobs/export-<id>.log`.
+
+   While exports wait or run, closing the window and Cmd+Q ask first. On macOS the app has its
+   own Quit item for that: Tauri's ends the app without a word. The Dock's Quit and logging out
+   cannot be asked about; they still stop every export and leave no part file, as every exit
+   does.
 
 7. **Nothing large crosses the bridge.** Video frames never pass through Tauri's command channel.
    The UI gets file URLs (asset protocol) for previews and thumbnails, and small JSON for
