@@ -18,6 +18,10 @@ with FFmpeg's `lavfi` test sources and caching it in `tests/fixtures/`.
 | `Mp4H264NoAudio` | MP4, H.264 only | a file without audio |
 | `Mp4Rich` | MP4, H.264, AAC `eng` (default) + AAC `deu`, `mov_text` subtitle `eng`, container tags `title` and `artist`, chapters "Opening" and "Ending", MJPEG cover picture | a real film file with everything ffprobe can report |
 | `Mp4Fragmented` | MP4, H.264 + AAC, fragmented (`moof`/`mdat` after an empty `moov`) | what streaming recorders write |
+| `Mp4Hvc1Aac`, `Mp4Hev1Aac` | MP4, HEVC + AAC, faststart, marked `hvc1` or `hev1` | a file that plays as is, and one Safari shows no picture of |
+| `Mp4Ac3ThenAac` | MP4, H.264 + AC-3 (default) and AAC, faststart | a file whose main track does not play |
+| `MkvH264TenBit` | Matroska, 10-bit H.264 + AAC | video that devices cannot decode |
+| `MkvH264Surround` | Matroska, H.264 + AC-3 5.1 | sound in more than two channels |
 
 To add a clip, add a variant with its `spec` and file name. `Clip::recipe` derives the FFmpeg
 arguments from the spec; teach it the encoder and the muxer if the codec or the extension is new.

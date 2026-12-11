@@ -92,6 +92,7 @@ fn every_clip_of_the_catalogue_is_probed_as_its_spec_says() {
         if let Some(codec) = spec.video {
             let props = video.and_then(|stream| stream.video.as_ref());
             let (pixel_format, bit_depth) = match codec {
+                _ if clip == Clip::MkvH264TenBit => ("yuv420p10le", 10),
                 "prores" => ("yuv422p10le", 10),
                 _ => ("yuv420p", 8),
             };
