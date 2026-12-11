@@ -104,8 +104,9 @@
  *
  * Exports
  * 49. `addExport` sends the path and the choices (none by default) to `add_export` and resolves
- *     with the job; the other export commands send the job's id, and `moveExport` its place:
- *     arguments passed to `invoke`, resolved value.
+ *     with the job; the other export commands send the job's id, and `moveExport` its place;
+ *     `availableEncoders` sends nothing and resolves with the names: arguments passed to
+ *     `invoke`, resolved value.
  * 50. `onExports` hands on the list after a change and the progress of a job, and resolves with
  *     one function that ends both subscriptions: events the handler receives, unlisten calls.
  * 51. When the second subscription fails, the first is ended and the promise rejects with a
@@ -128,6 +129,7 @@ import {
   type ThumbnailEvent,
   assetUrl,
   addExport,
+  availableEncoders,
   cancelExport,
   cancelPreview,
   listExports,
@@ -1002,6 +1004,8 @@ describe("export commands", () => {
     await removeExport(7);
     vi.mocked(invoke).mockResolvedValue([JOB]);
     await expect(listExports()).resolves.toEqual([JOB]);
+    vi.mocked(invoke).mockResolvedValue(["libx264", "h264_videotoolbox"]);
+    await expect(availableEncoders()).resolves.toEqual(["libx264", "h264_videotoolbox"]);
 
     expect(vi.mocked(invoke).mock.calls).toEqual([
       ["cancel_export", { id: 7 }],
@@ -1009,6 +1013,7 @@ describe("export commands", () => {
       ["move_export", { id: 7, to: 0 }],
       ["remove_export", { id: 7 }],
       ["list_exports", undefined],
+      ["available_encoders", undefined],
     ]);
   });
 });

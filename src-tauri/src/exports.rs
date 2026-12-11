@@ -56,9 +56,16 @@ pub struct Work {
     pub plan: ExportPlan,
 }
 
-/// Runs one job: `on_line` hears what FFmpeg prints with `-progress`. Gives the path of the
-/// file, or `None` when `cancel` was set.
-pub type Run = dyn Fn(&Job, &Work, &CancelToken, &mut dyn FnMut(&str)) -> Result<Option<PathBuf>, CommandError>
+/// A job that has done its work.
+pub struct Finished {
+    pub path: PathBuf,
+    /// See [`JobState::Done`].
+    pub note: Option<String>,
+}
+
+/// Runs one job: `on_line` hears what FFmpeg prints with `-progress`. Gives what it made, or
+/// `None` when `cancel` was set.
+pub type Run = dyn Fn(&Job, &Work, &CancelToken, &mut dyn FnMut(&str)) -> Result<Option<Finished>, CommandError>
     + Send
     + Sync;
 
@@ -320,8 +327,9 @@ impl Shared {
             (self.run)(job, work, cancel, &mut on_line)
         }));
         let state = match ran {
-            Ok(Ok(Some(path))) => JobState::Done {
-                path: path.to_string_lossy().into_owned(),
+            Ok(Ok(Some(finished))) => JobState::Done {
+                path: finished.path.to_string_lossy().into_owned(),
+                note: finished.note,
             },
             Ok(Ok(None)) => JobState::Cancelled,
             Ok(Err(error)) => JobState::Failed {
@@ -389,8 +397,8 @@ impl Shared {
 mod tests {
     //! Scenarios and the attributes they check (no FFmpeg: the runs are closures that wait for
     //! the test, print lines or fail):
-    //! 1. An added job runs, ends as done with its path, and the UI hears the list after each
-    //!    change: returned job, `Changed` events, states.
+    //! 1. An added job runs, ends as done with its path and the note of its run, and the UI hears
+    //!    the list after each change: returned job, `Changed` events, states.
     //! 2. A job that fails, and one that panics, end as failed with the kind and message: states.
     //! 3. Only one encode runs at a time, and the next starts when it ends: runs that started.
     //! 4. A cancelled running job is stopped through its token and ends as cancelled within a
@@ -534,7 +542,10 @@ mod tests {
                 }
                 Act::Panic => panic!("a bug"),
             }
-            Ok(Some(PathBuf::from(&job.target)))
+            Ok(Some(Finished {
+                path: PathBuf::from(&job.target),
+                note: Some("A note.".to_owned()),
+            }))
         });
         let notify: Box<Notify> = Box::new(move |event| heard.lock().unwrap().push(event));
         Harness {
@@ -653,7 +664,8 @@ mod tests {
         assert_eq!(
             harness.ended(1),
             JobState::Done {
-                path: "/nowhere/film.mp4".to_owned()
+                path: "/nowhere/film.mp4".to_owned(),
+                note: Some("A note.".to_owned()),
             }
         );
         assert_eq!(harness.changes(), [vec!["1: running"], vec!["1: done"]]);

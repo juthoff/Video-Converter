@@ -16,7 +16,7 @@ use tauri::{DragDropEvent, Emitter, Manager, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDialogKind};
 use tracing_appender::non_blocking::WorkerGuard;
 use vc_core::error::ErrorKind;
-use vc_core::export::{Capabilities, Choices};
+use vc_core::export::{Capabilities, Choices, Encoder};
 use vc_core::media::{MediaInfo, VIDEO_EXTENSIONS};
 use vc_core::queue::{default_target, Job, JobId};
 use vc_core::settings::Settings;
@@ -30,6 +30,7 @@ use vc_ffmpeg::run::{Questions, Runner, SystemRunner};
 use vc_ffmpeg::thumbnail::Thumbnails;
 
 use crate::chosen::ChosenPaths;
+use crate::encoders::Encoders;
 use crate::error::CommandError;
 use crate::exports::{Exports, Work};
 use crate::guard::is_app_url;
@@ -43,6 +44,7 @@ use crate::toolchain::ToolchainCache;
 
 pub mod chosen;
 pub mod cover;
+pub mod encoders;
 pub mod error;
 pub mod exports;
 pub mod guard;
@@ -715,11 +717,22 @@ fn start_exports(app: &tauri::App) {
             on_line,
         )
         .map_err(CommandError::from);
-        if let Err(error) = &done {
-            warn_kind("An export failed")(error);
-            keep_job_log(&runner, job.id, error);
+        match &done {
+            Ok(Some(exported)) if exported.instead_of.is_some() => {
+                tracing::warn!("A hardware encoder failed; software did the export");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn_kind("An export failed")(error);
+                keep_job_log(&runner, job.id, error);
+            }
         }
-        done
+        done.map(|done| {
+            done.map(|exported| exports::Finished {
+                note: exported.note(),
+                path: exported.path,
+            })
+        })
     });
     let teller = app.handle().clone();
     let notify: Box<exports::Notify> = Box::new(move |event| {
@@ -732,6 +745,52 @@ fn start_exports(app: &tauri::App) {
         }
     });
     app.manage(Exports::new(run, notify));
+}
+
+/// Tests which video encoders work, in the background, so that the first export need not wait.
+fn start_encoder_test(app: &tauri::App) {
+    let test: Box<encoders::Test> = Box::new(|ffmpeg, cancel| {
+        let candidates = vc_ffmpeg::encoders::candidates(std::env::consts::OS);
+        vc_ffmpeg::encoders::working(ffmpeg, candidates, cancel)
+    });
+    app.manage(Encoders::new(test));
+    let handle = app.handle().clone();
+    let started = std::thread::Builder::new()
+        .name("encoder test".to_owned())
+        .spawn(move || {
+            // Without FFmpeg there is nothing to test; the UI says so elsewhere.
+            if let Ok(toolchain) = toolchain(&handle) {
+                handle.state::<Encoders>().working(&toolchain.ffmpeg.path);
+            }
+        });
+    if started.is_err() {
+        // The first export tests them then.
+        tracing::warn!("The encoders could not be tested in the background");
+    }
+}
+
+/// What a film can be encoded with here, with the encoder the settings name as the preferred one.
+fn capabilities(app: &tauri::AppHandle, ffmpeg: &Path) -> Capabilities {
+    Capabilities {
+        preferred: app
+            .state::<SettingsStore>()
+            .get()
+            .preferred_video_encoder
+            .as_deref()
+            .and_then(Encoder::from_name),
+        ..Capabilities::of(&app.state::<Encoders>().working(ffmpeg))
+    }
+}
+
+/// The video encoders that work here: the software ones, and the hardware ones that passed their
+/// test.
+#[tauri::command]
+async fn available_encoders(app: tauri::AppHandle) -> Result<Vec<Encoder>, CommandError> {
+    blocking("Listing the encoders", move || {
+        let ffmpeg = toolchain(&app)?.ffmpeg.path;
+        Ok(app.state::<Encoders>().working(&ffmpeg))
+    })
+    .await?
 }
 
 /// Keeps what FFmpeg said about the failed export `id` in a file of its own in the log folder.
@@ -762,9 +821,10 @@ async fn add_export(
     app.state::<ChosenPaths>().check(&path)?;
     blocking("Adding the export", move || {
         let source = Path::new(&path);
-        let media = probe(&toolchain(&app)?.ffprobe.path, &probe_runner(&app), source)?;
-        // Which encoders work is found out with issue #16; until then only H.264.
-        let plan = vc_core::export::plan(source, &media, &choices, Capabilities::default())?;
+        let toolchain = toolchain(&app)?;
+        let media = probe(&toolchain.ffprobe.path, &probe_runner(&app), source)?;
+        let capabilities = capabilities(&app, &toolchain.ffmpeg.path);
+        let plan = vc_core::export::plan(source, &media, &choices, capabilities)?;
         let folder = app
             .state::<SettingsStore>()
             .get()
@@ -919,6 +979,10 @@ fn stop_background_work(app: &tauri::AppHandle) {
     let proxies = app.try_state::<ProxyWorker>();
     let exports = app.try_state::<Exports>();
     let until = Instant::now() + LIMIT;
+    let encoders = app.try_state::<Encoders>();
+    if let Some(encoders) = &encoders {
+        encoders.stop();
+    }
     let questions = app.state::<Questions>();
     // INVARIANT: told before the first wait, so that all stop at the same time.
     questions.close();
@@ -929,7 +993,8 @@ fn stop_background_work(app: &tauri::AppHandle) {
     let ended = exports.is_none_or(|exports| exports.shutdown(left()))
         & thumbnails.is_none_or(|worker| worker.0.shutdown(left()))
         & proxies.is_none_or(|worker| worker.0.shutdown(left()))
-        & questions.wait(left());
+        & questions.wait(left())
+        & encoders.is_none_or(|encoders| encoders.wait(left()));
     if !ended {
         tracing::warn!("Background work did not stop before the app exited");
     }
@@ -1000,6 +1065,7 @@ pub fn run() {
             start_thumbnail_worker(app);
             start_proxy_worker(app);
             start_exports(app);
+            start_encoder_test(app);
             #[cfg(target_os = "macos")]
             set_menu(app)?;
             // INVARIANT: the window comes last. Its page calls commands, and those need the state
@@ -1023,6 +1089,7 @@ pub fn run() {
             find_cover,
             small_cover,
             add_export,
+            available_encoders,
             list_exports,
             cancel_export,
             retry_export,

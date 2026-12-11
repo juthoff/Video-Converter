@@ -523,7 +523,7 @@ export type ExportClass = "nothing" | "remux" | "audio_transcode" | "full_transc
 export type JobState =
   | { state: "waiting" }
   | { state: "running" }
-  | { state: "done"; path: string }
+  | { state: "done"; path: string; note: string | null }
   | { state: "failed"; kind: ErrorKind; message: string; detail: string | null }
   | { state: "cancelled" };
 
@@ -553,6 +553,15 @@ export interface ExportProgress {
  */
 export function addExport(path: string, choices: Choices = {}): Promise<ExportJob> {
   return call<ExportJob>("add_export", { path, choices });
+}
+
+/**
+ * The FFmpeg names of the video encoders that work on this computer: `libx264` always, `libx265`
+ * when FFmpeg has it, and the hardware encoders that passed a test encode. The first call after
+ * the start may wait for that test.
+ */
+export function availableEncoders(): Promise<string[]> {
+  return call<string[]>("available_encoders");
 }
 
 export function listExports(): Promise<ExportJob[]> {

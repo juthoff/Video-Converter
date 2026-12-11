@@ -12,16 +12,21 @@
 //!    before the cancel comes; the fake FFmpeg of the unit tests pins the cancel itself.
 //! 7. Of a file whose main track is AC-3, the AAC made of it is the main track, beside the AAC
 //!    there was: codec of the main audio, codecs of all audio.
+//! 8. Every encoder that works here, in hardware or software, makes a film that Media Player
+//!    plays, in 8 bits and, for HEVC from a 10-bit source, in 10; HEVC from each is `hvc1`:
+//!    `verdict()`, no fallback, bit depth, codec tag. Where no hardware passes its test (CI),
+//!    the software ones still run.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use vc_core::export::{plan, Capabilities, Choices, ExportPlan};
+use vc_core::export::{plan, Capabilities, Choices, Encoder, ExportPlan, StreamChoice, VideoCodec};
 use vc_core::media::{MediaInfo, Stream, StreamKind};
 use vc_core::media_player::{verdict, WarningKind};
+use vc_ffmpeg::encoders::{candidates, working};
 use vc_ffmpeg::error::FfmpegError;
-use vc_ffmpeg::export::{export, Target};
+use vc_ffmpeg::export::{export, Exported, Target};
 use vc_ffmpeg::job::CancelToken;
 use vc_ffmpeg::probe::{probe, PROBE_TIMEOUT};
 use vc_ffmpeg::proxy::Ffmpeg;
@@ -44,12 +49,16 @@ fn probed(path: &Path) -> MediaInfo {
         .unwrap_or_else(|error| panic!("{path:?}: {error} ({:?})", error.detail()))
 }
 
+/// Software only: the same on every computer.
+const SOFTWARE: Capabilities = Capabilities {
+    x265: true,
+    hardware_h264: None,
+    hardware_hevc: None,
+    preferred: None,
+};
+
 fn planned(path: &Path, media: &MediaInfo) -> ExportPlan {
-    let capabilities = Capabilities {
-        hevc: true,
-        hardware: false,
-    };
-    plan(path, media, &Choices::default(), capabilities).unwrap()
+    plan(path, media, &Choices::default(), SOFTWARE).unwrap()
 }
 
 /// Exports `source` to `film.mp4` in `dir`, calling `on_line` for every line of progress.
@@ -60,12 +69,23 @@ fn export_to(
     on_line: &mut dyn FnMut(&str),
 ) -> Result<Option<PathBuf>, FfmpegError> {
     let media = probed(source);
+    let plan = planned(source, &media);
+    export_plan(source, &media, &plan, dir, cancel, on_line).map(|done| done.map(|done| done.path))
+}
+
+fn export_plan(
+    source: &Path,
+    media: &MediaInfo,
+    plan: &ExportPlan,
+    dir: &Path,
+    cancel: &CancelToken,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Option<Exported>, FfmpegError> {
     let target = Target {
         path: dir.join("film.mp4"),
         replace: false,
     };
-    let plan = planned(source, &media);
-    export(ffmpeg(), source, &media, &plan, &target, cancel, on_line)
+    export(ffmpeg(), source, media, plan, &target, cancel, on_line)
 }
 
 fn exported(source: &Path, dir: &Path) -> PathBuf {
@@ -249,6 +269,65 @@ fn the_main_track_stays_the_main_track() {
         main(&after) - after.main_video().unwrap().index,
         main(&before) - before.main_video().unwrap().index
     );
+}
+
+#[test]
+fn every_encoder_that_works_here_makes_a_film_that_plays() {
+    let encoders = working(
+        Path::new("ffmpeg"),
+        candidates(std::env::consts::OS),
+        &CancelToken::default(),
+    );
+    assert!(encoders.contains(&Encoder::Libx264), "{encoders:?}");
+    let capabilities = Capabilities::of(&encoders);
+    for encoder in encoders {
+        // 10-bit ProRes becomes 8-bit H.264, or 10-bit HEVC. 8-bit H.264 is encoded again, so
+        // that HEVC is made in 8 bits too.
+        let clips: &[Clip] = match encoder.codec() {
+            VideoCodec::H264 => &[Clip::MovProresPcm],
+            VideoCodec::Hevc => &[Clip::MovProresPcm, Clip::MkvH264Ac3],
+        };
+        for clip in clips {
+            let dir = tempfile::tempdir().unwrap();
+            let source = vc_testkit::clip(*clip);
+            let media = probed(&source);
+            let film = media.main_video().unwrap().index;
+            let choices = Choices {
+                streams: [(film, StreamChoice::Encode)].into(),
+                encoder: Some(encoder),
+                ..Choices::default()
+            };
+            let plan = plan(&source, &media, &choices, capabilities).unwrap();
+
+            let done = export_plan(
+                &source,
+                &media,
+                &plan,
+                dir.path(),
+                &CancelToken::default(),
+                &mut |_| {},
+            )
+            .unwrap_or_else(|error| panic!("{encoder:?} {clip:?}: {error} ({:?})", error.detail()))
+            .expect("nobody cancelled it");
+
+            assert_eq!(done.instead_of, None, "{encoder:?} passed its test");
+            let after = probed(&done.path);
+            assert!(verdict(&done.path, &after).plays(), "{encoder:?} {clip:?}");
+            let video = after.main_video().unwrap();
+            let bits = video.video.as_ref().and_then(|props| props.bit_depth);
+            let hevc = encoder.codec() == VideoCodec::Hevc;
+            let expected = if hevc && *clip == Clip::MovProresPcm {
+                10
+            } else {
+                8
+            };
+            assert_eq!(bits, Some(expected), "{encoder:?} {clip:?}");
+            if hevc {
+                let tag = video.codec_tag.as_deref();
+                assert_eq!(tag, Some("hvc1"), "{encoder:?} {clip:?}");
+            }
+        }
+    }
 }
 
 #[test]

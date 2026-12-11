@@ -180,6 +180,26 @@ distributions such as Ubuntu 24.04, which ships 6.1, usable, and nothing older i
 `MIN_VERSION` in `vc_ffmpeg::version`; raise it there and here together. The UI
 asks for the result with the `ffmpeg_status` command.
 
+### Hardware encoders
+
+FFmpeg lists the hardware encoders it was built with, also where the chip or its driver is
+missing. So each candidate of the system is tested with a one-frame encode, at most ten seconds
+each, when the app starts, in the background (`vc_ffmpeg::encoders::working`). HEVC encoders
+are tested in 8 and in 10 bits. The answer is kept per FFmpeg while the app runs
+(`src-tauri/src/encoders.rs`), and `available_encoders` gives it to the UI.
+
+| System | Candidates, best first |
+|---|---|
+| macOS | VideoToolbox |
+| Windows | NVENC, Quick Sync, AMF |
+| Linux | NVENC, Quick Sync, VAAPI (`/dev/dri/renderD128`) |
+
+An export uses the encoder the user chose, else the one the settings name if it works here,
+else the first hardware encoder of the codec that passed its test, else `libx264` or `libx265`
+(ADR 0005). One quality value from 0 to 100 becomes each encoder's own rate control
+(`vc_ffmpeg::encoders::setup`). When FFmpeg fails with a hardware encoder, the export starts
+again in software, and the finished job says so in its `note`.
+
 ## Reading a file
 
 Every feature starts from knowing what a file holds. `vc_ffmpeg::probe::probe` answers that with

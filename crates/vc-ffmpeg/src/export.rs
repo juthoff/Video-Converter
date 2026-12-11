@@ -9,11 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use vc_core::export::{
-    numbered_name, Action, Encoder, ExportPlan, StreamPlan, VideoCodec, MAX_QUALITY,
-};
+use vc_core::export::{numbered_name, Action, Encoder, ExportPlan, StreamPlan, VideoCodec};
 use vc_core::media::{MediaInfo, Stream, StreamKind};
 
+use crate::encoders;
 use crate::error::FfmpegError;
 use crate::input::{file_argument, input_arguments};
 use crate::job::{self, CancelToken, JobEnd, Priority};
@@ -70,6 +69,10 @@ pub fn export_args(
     args.option("-max_alloc", &MAX_ALLOC.to_string());
     // Packets of an AVI and the like do not say when they are shown, which MP4 wants to know.
     args.option("-fflags", "+genpts");
+    // VAAPI's device is named for the whole run, so before the input.
+    for setup in videos.iter().filter_map(|(_, plan)| encoder_setup(plan)) {
+        args.0.extend(setup.global);
+    }
     args.0.extend(source);
     let duration = known_duration(media);
     if plan.add_silence {
@@ -173,29 +176,20 @@ fn video_options(
         } else {
             None
         };
-        let filters: Vec<String> = scale.into_iter().chain(colors).collect();
+        let setup = encoders::setup(encode.encoder, encode.codec, encode.quality, encode.ten_bit);
+        // The upload to the chip last: the other filters work on pictures in memory.
+        let filters: Vec<String> = scale
+            .into_iter()
+            .chain(colors)
+            .chain(setup.filter)
+            .collect();
         if !filters.is_empty() {
             args.option(&option("filter"), &filters.join(","));
         }
-        // Hardware encoders take other options, and come with their test (issue #16). Until
-        // then the software encoder of the same codec does their work.
-        let encoder = software_encoder(encode.codec);
-        args.option(&option("c"), encoder.name());
-        args.option(&option("preset"), "medium");
-        args.option(
-            &option("crf"),
-            &crf(encode.codec, encode.quality).to_string(),
-        );
-        if encode.codec == VideoCodec::Hevc {
-            // It prints to stderr by itself, whatever `-v` says.
-            args.option(&option("x265-params"), "log-level=error");
+        args.option(&option("c"), encode.encoder.name());
+        for (name, value) in &setup.options {
+            args.option(&option(name), value);
         }
-        let pixels = if encode.ten_bit {
-            "yuv420p10le"
-        } else {
-            "yuv420p"
-        };
-        args.option(&option("pix_fmt"), pixels);
         encode.codec == VideoCodec::Hevc
     } else {
         args.option(&option("c"), "copy");
@@ -210,21 +204,16 @@ fn video_options(
     args.option(&option("disposition"), "default");
 }
 
-fn software_encoder(codec: VideoCodec) -> Encoder {
-    match codec {
-        VideoCodec::H264 => Encoder::Libx264,
-        VideoCodec::Hevc => Encoder::Libx265,
-    }
-}
-
-/// The constant rate factor of x264 and x265 for a quality from 0 to 100: smaller is better.
-/// x265 gives the same picture with a factor that is about four higher.
-fn crf(codec: VideoCodec, quality: u8) -> u8 {
-    // 0 to 100 become 35 to 15.
-    let x264 = 35 - quality.min(MAX_QUALITY) / 5;
-    match codec {
-        VideoCodec::H264 => x264,
-        VideoCodec::Hevc => x264 + 4,
+/// How the encoder of the film is set up, when it is encoded. Covers are copied.
+fn encoder_setup(plan: &StreamPlan) -> Option<encoders::EncoderSetup> {
+    match &plan.action {
+        Action::EncodeVideo(encode) if plan.is_default => Some(encoders::setup(
+            encode.encoder,
+            encode.codec,
+            encode.quality,
+            encode.ten_bit,
+        )),
+        _ => None,
     }
 }
 
@@ -313,11 +302,36 @@ pub struct Target {
     pub replace: bool,
 }
 
+/// A finished export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exported {
+    /// Where the file is.
+    pub path: PathBuf,
+    /// The hardware encoder that failed, after which the software one did the work.
+    pub instead_of: Option<Encoder>,
+}
+
+impl Exported {
+    /// What the user should know about how it went, as a sentence.
+    pub fn note(&self) -> Option<String> {
+        self.instead_of.map(|encoder| {
+            format!(
+                "The hardware encoder {} failed on this film, so the processor encoded it, \
+                 which took longer.",
+                encoder.name()
+            )
+        })
+    }
+}
+
 /// Exports `source`, which holds `media`, as `plan` says, and returns where the file is, or
 /// `None` when `cancel` was set. `on_line` hears every line of `-progress` that FFmpeg prints.
 ///
 /// The file is written in a folder of its own beside the target, and gets its name when it is
 /// whole. Whatever happens, no part of it is left behind.
+///
+/// When FFmpeg fails with a hardware encoder, the export starts again with the software encoder
+/// of the codec: a driver can fail on a film where it passed its test.
 ///
 /// A file that turns out to hold far more than it says is a [`FfmpegError::JobFailed`]. The
 /// export ends itself then, through `cancel`.
@@ -329,7 +343,7 @@ pub fn export(
     target: &Target,
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(&str),
-) -> Result<Option<PathBuf>, FfmpegError> {
+) -> Result<Option<Exported>, FfmpegError> {
     if cancel.is_cancelled() {
         return Ok(None);
     }
@@ -346,44 +360,92 @@ pub fn export(
         })?;
     let work = new_work_folder(folder).map_err(io_error)?;
     let part = work.join("export.part");
-    let result = File::create_new(&part)
-        .map_err(io_error)
-        .and_then(|_| export_args(source, media, plan, &part, ffmpeg.tone_mapping))
-        .and_then(|args| {
-            let limit = known_duration(media).map(|seconds| seconds * 1.1 + 60.0);
-            let mut too_long = false;
-            let mut on_line = |line: &str| {
-                let time = progress::out_time(line);
-                if let (Some(time), Some(limit)) = (time, limit) {
-                    if time > limit && !too_long {
-                        too_long = true;
-                        cancel.cancel();
-                    }
+    let result = File::create_new(&part).map_err(io_error).and_then(|_| {
+        let mut instead_of = None;
+        let mut ran = encode(ffmpeg, source, media, plan, &part, cancel, on_line);
+        if let (Err(FfmpegError::JobFailed { .. }), Some(software)) = (&ran, in_software(plan)) {
+            // INVARIANT: a film longer than it says sets `cancel` too, and is not tried again:
+            // software would fail on it the same way, only slower.
+            if !cancel.is_cancelled() {
+                let again = encode(ffmpeg, source, media, &software, &part, cancel, on_line);
+                // When software fails too, the first error says more: the film is the trouble,
+                // or the software encoder is not there.
+                if again.is_ok() {
+                    instead_of = hardware_encoder(plan);
+                    ran = again;
                 }
-                on_line(line);
-            };
-            let end =
-                job::run_with_output(ffmpeg.path, &args, Priority::Normal, cancel, &mut on_line)?;
-            match end {
-                _ if too_long => {
-                    return Err(failed("The film is longer than its file says."));
-                }
-                JobEnd::Finished => {}
-                JobEnd::Cancelled => return Ok(None),
-                // `run_with_output` sets no time limit.
-                JobEnd::TimedOut => return Err(failed("FFmpeg took too long.")),
             }
-            if fs::metadata(&part).map_err(io_error)?.len() == 0 {
-                return Err(failed("FFmpeg ended without writing the file."));
-            }
-            put_in_place(&part, source, target)
-                .map(Some)
-                .map_err(io_error)
-        });
+        }
+        if !ran? {
+            return Ok(None);
+        }
+        if fs::metadata(&part).map_err(io_error)?.len() == 0 {
+            return Err(failed("FFmpeg ended without writing the file."));
+        }
+        let path = put_in_place(&part, source, target).map_err(io_error)?;
+        Ok(Some(Exported { path, instead_of }))
+    });
     // After the rename the part file is gone, and that is fine.
     let _ = fs::remove_file(&part);
     let _ = fs::remove_dir(&work);
     result
+}
+
+/// Runs FFmpeg once, writing `part`. Says whether it finished; `false` when it was cancelled.
+fn encode(
+    ffmpeg: Ffmpeg,
+    source: &Path,
+    media: &MediaInfo,
+    plan: &ExportPlan,
+    part: &Path,
+    cancel: &CancelToken,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<bool, FfmpegError> {
+    let args = export_args(source, media, plan, part, ffmpeg.tone_mapping)?;
+    let limit = known_duration(media).map(|seconds| seconds * 1.1 + 60.0);
+    let mut too_long = false;
+    let mut on_line = |line: &str| {
+        let time = progress::out_time(line);
+        if let (Some(time), Some(limit)) = (time, limit) {
+            if time > limit && !too_long {
+                too_long = true;
+                cancel.cancel();
+            }
+        }
+        on_line(line);
+    };
+    let end = job::run_with_output(ffmpeg.path, &args, Priority::Normal, cancel, &mut on_line);
+    match end {
+        // Not a failure of the encoder: the file lies about its length.
+        _ if too_long => Err(failed("The film is longer than its file says.")),
+        Ok(JobEnd::Finished) => Ok(true),
+        Ok(JobEnd::Cancelled) => Ok(false),
+        // `run_with_output` sets no time limit.
+        Ok(JobEnd::TimedOut) => Err(failed("FFmpeg took too long.")),
+        // The user stopped it as it failed: what they asked for counts.
+        Err(_) if cancel.is_cancelled() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The hardware encoder of the film in `plan`, if it has one.
+fn hardware_encoder(plan: &ExportPlan) -> Option<Encoder> {
+    plan.streams.iter().find_map(|stream| match &stream.action {
+        Action::EncodeVideo(encode) if encode.encoder.is_hardware() => Some(encode.encoder),
+        _ => None,
+    })
+}
+
+/// `plan` with the software encoder in place of a hardware one; `None` when it has none.
+fn in_software(plan: &ExportPlan) -> Option<ExportPlan> {
+    hardware_encoder(plan)?;
+    let mut software = plan.clone();
+    for stream in &mut software.streams {
+        if let Action::EncodeVideo(encode) = &mut stream.action {
+            encode.encoder = Encoder::software(encode.codec);
+        }
+    }
+    Some(software)
 }
 
 fn failed(reason: &str) -> FfmpegError {
@@ -490,8 +552,9 @@ mod tests {
     //! 4. HEVC is marked `hvc1`, copied or encoded, and nothing else is: the value of
     //!    `-tag:v:0`.
     //! 5. The quality becomes a rate factor, about four higher for x265, which is told to keep
-    //!    quiet; a hardware encoder in the plan is done by the software one until issue #16: the
-    //!    values of `-crf:v:0`, `-c:v:0` and `-x265-params:v:0`.
+    //!    quiet: the values of `-crf:v:0`, `-c:v:0` and `-x265-params:v:0`.
+    //!    A hardware encoder of the plan gets its own options; VAAPI its device before the input
+    //!    and its upload as the last filter: values, positions.
     //! 6. A smaller height, odd sizes and special colours each take a filter, and 10 bits a pixel
     //!    format: the values of `-filter:v:0` and `-pix_fmt:v:0`.
     //! 7. A film without sound gets silence as long as it is; where that is not known (also a
@@ -517,6 +580,9 @@ mod tests {
     //!     and leaves nothing: error variant, `reason`, files.
     //! 19. A relative source runs nothing and leaves nothing; a folder that is not there is an
     //!     I/O error: error variants, files.
+    //! 20. When FFmpeg fails with a hardware encoder, the export runs again with the software one
+    //!     and says so; software that fails is not tried again: `Exported`, the arguments of the
+    //!     second run, error variant, files.
 
     use super::*;
     use vc_core::export::{plan, Capabilities, Choices, StreamChoice};
@@ -612,12 +678,16 @@ mod tests {
         }
     }
 
+    /// Software only, as on a computer without hardware that passed its test.
+    const SOFTWARE: Capabilities = Capabilities {
+        x265: true,
+        hardware_h264: None,
+        hardware_hevc: None,
+        preferred: None,
+    };
+
     fn planned(media: &MediaInfo, choices: &Choices) -> ExportPlan {
-        let capabilities = Capabilities {
-            hevc: true,
-            hardware: false,
-        };
-        plan(Path::new("film.mkv"), media, choices, capabilities).unwrap()
+        plan(Path::new("film.mkv"), media, choices, SOFTWARE).unwrap()
     }
 
     fn args_for(media: &MediaInfo, choices: &Choices) -> Vec<String> {
@@ -782,18 +852,35 @@ mod tests {
     }
 
     #[test]
-    fn a_hardware_encoder_is_done_by_the_software_one_for_now() {
-        for (encoder, used) in [
-            (Encoder::H264VideoToolbox, "libx264"),
-            (Encoder::HevcNvenc, "libx265"),
-        ] {
-            let choices = Choices {
-                encoder: Some(encoder),
-                ..Choices::default()
+    fn a_hardware_encoder_gets_its_own_options() {
+        let film = media(vec![video(0, "mpeg4"), audio(1, "aac", 2)]);
+        let with = |hardware_h264| {
+            let capabilities = Capabilities {
+                hardware_h264: Some(hardware_h264),
+                ..SOFTWARE
             };
-            let film = media(vec![video(0, "mpeg4"), audio(1, "aac", 2)]);
-            assert_eq!(values(&args_for(&film, &choices), "-c:v:0"), [used]);
-        }
+            let plan = plan(
+                Path::new("film.mkv"),
+                &film,
+                &Choices::default(),
+                capabilities,
+            )
+            .unwrap();
+            let out = absolute("/videos/film.part");
+            export_args(&absolute("/videos/film.mkv"), &film, &plan, &out, false).unwrap()
+        };
+
+        let toolbox = with(Encoder::H264VideoToolbox);
+        assert_eq!(values(&toolbox, "-c:v:0"), ["h264_videotoolbox"]);
+        assert_eq!(values(&toolbox, "-q:v:0"), ["65"]);
+        assert_eq!(values(&toolbox, "-crf:v:0"), Vec::<&str>::new());
+        let vaapi = with(Encoder::H264Vaapi);
+        // The device is named before the input, and the pictures are uploaded last.
+        let device = vaapi.iter().position(|arg| arg == "-vaapi_device").unwrap();
+        let input = vaapi.iter().position(|arg| arg == "-i").unwrap();
+        assert!(device < input, "{vaapi:?}");
+        assert_eq!(values(&vaapi, "-filter:v:0"), ["format=nv12,hwupload"]);
+        assert_eq!(values(&vaapi, "-qp:v:0"), ["22"]);
     }
 
     #[test]
@@ -1017,12 +1104,45 @@ mod tests {
                 on_line: &mut dyn FnMut(&str),
             ) -> Result<Option<PathBuf>, FfmpegError> {
                 let film = media(vec![video(0, "h264"), audio(1, "aac", 2)]);
+                let plan = planned(&film, &Choices::default());
+                self.export_plan(&film, &plan, source, target, cancel, on_line)
+                    .map(|done| done.map(|done| done.path))
+            }
+
+            fn export_plan(
+                &self,
+                film: &MediaInfo,
+                plan: &ExportPlan,
+                source: &Path,
+                target: &Target,
+                cancel: &CancelToken,
+                on_line: &mut dyn FnMut(&str),
+            ) -> Result<Option<Exported>, FfmpegError> {
                 let ffmpeg = Ffmpeg {
                     path: &self.program,
                     tone_mapping: false,
                 };
-                let plan = planned(&film, &Choices::default());
-                export(ffmpeg, source, &film, &plan, target, cancel, on_line)
+                export(ffmpeg, source, film, plan, target, cancel, on_line)
+            }
+
+            /// Exports a film that is encoded with `encoder`.
+            fn encode_with(&self, encoder: Encoder) -> Result<Option<Exported>, FfmpegError> {
+                let film = media(vec![video(0, "mpeg4"), audio(1, "aac", 2)]);
+                let choices = Choices {
+                    encoder: Some(encoder),
+                    ..Choices::default()
+                };
+                let capabilities = Capabilities {
+                    hardware_h264: Some(Encoder::H264VideoToolbox),
+                    ..SOFTWARE
+                };
+                let plan = plan(Path::new("film.mkv"), &film, &choices, capabilities).unwrap();
+                let target = Target {
+                    path: self.out("film.mp4"),
+                    replace: false,
+                };
+                let cancel = CancelToken::default();
+                self.export_plan(&film, &plan, &self.source(), &target, &cancel, &mut |_| {})
             }
 
             fn run(&self, replace: bool) -> Result<Option<PathBuf>, FfmpegError> {
@@ -1048,6 +1168,66 @@ mod tests {
             assert!(wrote.trim().ends_with(".part"), "{wrote}");
             let rights = fs::read_to_string(fake.dir.path().join("rights")).unwrap();
             assert_eq!(rights.trim(), "drwx------");
+        }
+
+        #[test]
+        fn a_failing_hardware_encoder_is_replaced_by_software() {
+            // Fails with VideoToolbox, and writes with any other encoder.
+            let act = format!(
+                "case \"$*\" in *videotoolbox*) echo 'No device' >&2; exit 1;; esac; \
+                 echo \"$*\" > \"$dir/../../args\"; {WRITES}"
+            );
+            let fake = Fake::new(&act);
+
+            let done = fake
+                .encode_with(Encoder::H264VideoToolbox)
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(
+                done,
+                Exported {
+                    path: fake.out("film.mp4"),
+                    instead_of: Some(Encoder::H264VideoToolbox),
+                }
+            );
+            assert!(done.note().unwrap().contains("h264_videotoolbox failed"));
+            let args = fs::read_to_string(fake.dir.path().join("args")).unwrap();
+            assert!(args.contains("-c:v:0 libx264 -preset:v:0 medium"), "{args}");
+            assert_eq!(fake.files(), ["film.mp4: new"]);
+        }
+
+        #[test]
+        fn software_that_fails_is_not_tried_again() {
+            // Each run notes its encoder, then fails with what it was.
+            let act = "for arg in \"$@\"; do case \"$arg\" in lib*|*_videotoolbox) used=\"$arg\";; esac; done; \
+                       echo \"$used\" >> \"$dir/../../runs\"; \
+                       echo \"$used failed\" >&2; exit 1";
+            let runs = |fake: &Fake| {
+                fs::read_to_string(fake.dir.path().join("runs"))
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            let software = Fake::new(act);
+            let hardware = Fake::new(act);
+
+            let error = software.encode_with(Encoder::Libx264).unwrap_err();
+            let first = hardware.encode_with(Encoder::H264VideoToolbox).unwrap_err();
+
+            assert!(matches!(error, FfmpegError::JobFailed { .. }), "{error:?}");
+            assert_eq!(runs(&software), ["libx264"]);
+            assert_eq!(runs(&hardware), ["h264_videotoolbox", "libx264"]);
+            // The error of the hardware run, which says more than that of software.
+            assert!(
+                first
+                    .detail()
+                    .unwrap_or_default()
+                    .contains("h264_videotoolbox failed"),
+                "{first:?}"
+            );
+            assert_eq!(hardware.files(), Vec::<String>::new());
         }
 
         #[test]

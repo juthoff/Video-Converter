@@ -54,6 +54,8 @@ pub enum JobState {
     Done {
         /// Where the file is: the target, or a name with a number when that was taken.
         path: String,
+        /// Something the user should know about how it went, as a sentence.
+        note: Option<String>,
     },
     Failed {
         kind: ErrorKind,
@@ -321,6 +323,7 @@ mod tests {
     fn done() -> JobState {
         JobState::Done {
             path: "/v/out.mp4".to_owned(),
+            note: None,
         }
     }
 

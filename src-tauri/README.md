@@ -6,6 +6,7 @@ The Tauri shell: it creates the window and connects the UI to the Rust crates.
 - `src/chosen.rs`: the paths the user dropped or picked, which are the only ones commands take.
 - `src/cover.rs`: finds the cover picture that lies beside a video as `cover.jpg` and the like.
 - `src/error.rs`: `CommandError`, the `{kind, message, detail}` object a failing command returns.
+- `src/encoders.rs`: remembers which video encoders work with the FFmpeg in use, tested once.
 - `src/exports.rs`: the export jobs, each on a thread of its own as its lane has room, and what
   the UI is told about them.
 - `src/guard.rs`: says which addresses the window may go to, which are the app's own only.

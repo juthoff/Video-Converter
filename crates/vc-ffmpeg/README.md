@@ -18,11 +18,9 @@ do run FFmpeg generate their own clips of a few seconds.
 | `thumbnail` | a file's poster frame and thumbnail strip, made with keyframe seeks into a cache folder |
 | `cache` | writing and checking files in the app's cache folder, without following links |
 | `cover` | the small copy of a cover picture, made into the same cache folder as the thumbnails |
-| `encoders` | parsing of `-encoders` output and the encoders the app requires |
+| `encoders` | parsing of `-encoders` output, the encoders the app requires, each video encoder's options, and the test of which hardware encoders work |
 | `locate` | finding `ffmpeg` and `ffprobe` (bundled, settings, `PATH`) and checking them |
 | `probe` | reading a file with `ffprobe` into `vc_core::media::MediaInfo`, and the MP4 box headers ffprobe does not report on |
 | `process` | starting a program and reading what it prints, for `job` and `run` |
 | `run` | running a program to completion with a time limit, for short questions to FFmpeg |
 | `version` | parsing of `-version` output and the minimum version, 6.0 |
-
-Planned: hardware encoder detection in `encoders` (M3).

@@ -138,6 +138,14 @@ impl Encoder {
     pub fn is_hardware(self) -> bool {
         !matches!(self, Encoder::Libx264 | Encoder::Libx265)
     }
+
+    /// The encoder of `codec` that runs on the processor, and so on every computer.
+    pub fn software(codec: VideoCodec) -> Self {
+        match codec {
+            VideoCodec::H264 => Encoder::Libx264,
+            VideoCodec::Hevc => Encoder::Libx265,
+        }
+    }
 }
 
 pub const MAX_QUALITY: u8 = 100;
@@ -145,13 +153,66 @@ pub const MAX_QUALITY: u8 = 100;
 /// Good enough to not see a difference from a chair, at a fraction of the best's size.
 pub const DEFAULT_QUALITY: u8 = 65;
 
-/// What the FFmpeg and the machine at hand can encode.
+/// What the FFmpeg and the machine at hand can encode. H.264 in software always: the app does
+/// not use an FFmpeg without `libx264`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {
-    /// HEVC at all.
-    pub hevc: bool,
-    /// With hardware, which is several times faster.
-    pub hardware: bool,
+    /// `libx265` is there.
+    pub x265: bool,
+    /// The hardware encoder of each codec that passed its test, which is several times faster.
+    pub hardware_h264: Option<Encoder>,
+    pub hardware_hevc: Option<Encoder>,
+    /// The encoder the settings name, used for its codec where it works here. It does not
+    /// choose the codec: that stays the film's and the user's.
+    pub preferred: Option<Encoder>,
+}
+
+impl Capabilities {
+    /// Of the encoders that work: in software those FFmpeg has, in hardware those that passed a
+    /// test. The first hardware encoder of each codec is used.
+    pub fn of(working: &[Encoder]) -> Self {
+        let hardware = |codec| {
+            working
+                .iter()
+                .copied()
+                .find(|encoder| encoder.is_hardware() && encoder.codec() == codec)
+        };
+        Self {
+            x265: working.contains(&Encoder::Libx265),
+            hardware_h264: hardware(VideoCodec::H264),
+            hardware_hevc: hardware(VideoCodec::Hevc),
+            preferred: None,
+        }
+    }
+
+    /// Whether HEVC can be encoded at all.
+    pub fn hevc(self) -> bool {
+        self.x265 || self.hardware_hevc.is_some()
+    }
+
+    pub fn can_use(self, encoder: Encoder) -> bool {
+        match encoder {
+            Encoder::Libx264 => true,
+            Encoder::Libx265 => self.x265,
+            _ => [self.hardware_h264, self.hardware_hevc].contains(&Some(encoder)),
+        }
+    }
+
+    /// The encoder for `codec` when the user names none: the preferred one, else hardware first
+    /// (ADR 0005).
+    pub fn encoder_for(self, codec: VideoCodec) -> Encoder {
+        if let Some(preferred) = self
+            .preferred
+            .filter(|preferred| preferred.codec() == codec && self.can_use(*preferred))
+        {
+            return preferred;
+        }
+        let hardware = match codec {
+            VideoCodec::H264 => self.hardware_h264,
+            VideoCodec::Hevc => self.hardware_hevc,
+        };
+        hardware.unwrap_or(Encoder::software(codec))
+    }
 }
 
 /// How much work an export is: the path of `docs/architecture.md`, "How it stays fast".
@@ -232,8 +293,8 @@ impl Action {
 #[serde(rename_all = "camelCase")]
 pub struct VideoEncode {
     pub codec: VideoCodec,
-    /// See [`Choices::encoder`].
-    pub encoder: Option<Encoder>,
+    /// The user's ([`Choices::encoder`]), or the best that works here.
+    pub encoder: Encoder,
     pub quality: u8,
     /// 10 bits per colour instead of 8. Only ever with HEVC.
     pub ten_bit: bool,
@@ -323,7 +384,7 @@ pub fn plan(
     let class = classify(path, media, choices, &streams, add_silence);
     let broken_by = broken_by(media, &streams, video, default_audio);
     Ok(ExportPlan {
-        estimate: estimate(class, media, video, &streams, capabilities),
+        estimate: estimate(class, media, video, &streams),
         class,
         streams,
         add_silence,
@@ -391,8 +452,17 @@ fn check(
             return invalid("The encoder is not one for the chosen codec.".to_owned());
         }
     }
-    if choices.video_codec.or(encoder_codec) == Some(VideoCodec::Hevc) && !capabilities.hevc {
+    if choices.video_codec.or(encoder_codec) == Some(VideoCodec::Hevc) && !capabilities.hevc() {
         return invalid("This FFmpeg cannot encode HEVC. Choose H.264.".to_owned());
+    }
+    if let Some(encoder) = choices
+        .encoder
+        .filter(|encoder| !capabilities.can_use(*encoder))
+    {
+        return invalid(format!(
+            "The encoder {} does not work on this computer. Choose another.",
+            encoder.name()
+        ));
     }
     Ok(())
 }
@@ -496,7 +566,7 @@ fn video_action(video: &Stream, choices: &Choices, capabilities: Capabilities) -
     let special_colors = props.is_some_and(|props| props.is_hdr() || props.has_wide_gamut());
     let hdr = props.is_some_and(|props| props.is_hdr());
     let chosen = choices.video_codec.or(choices.encoder.map(Encoder::codec));
-    let codec = chosen.unwrap_or(if hdr && capabilities.hevc {
+    let codec = chosen.unwrap_or(if hdr && capabilities.hevc() {
         VideoCodec::Hevc
     } else {
         VideoCodec::H264
@@ -513,7 +583,9 @@ fn video_action(video: &Stream, choices: &Choices, capabilities: Capabilities) -
         .filter(|max| props.is_some_and(|props| props.height > *max));
     Action::EncodeVideo(VideoEncode {
         codec,
-        encoder: choices.encoder,
+        encoder: choices
+            .encoder
+            .unwrap_or_else(|| capabilities.encoder_for(codec)),
         quality: choices.quality.unwrap_or(DEFAULT_QUALITY),
         ten_bit,
         normal_colors: special_colors && !ten_bit,
@@ -686,7 +758,6 @@ fn estimate(
     media: &MediaInfo,
     video: &Stream,
     streams: &[StreamPlan],
-    capabilities: Capabilities,
 ) -> Option<u64> {
     /// Bytes that are read and written again in a second.
     const COPIED: f64 = 150e6;
@@ -725,11 +796,8 @@ fn estimate(
             f64::from(height) / f64::from(props.height.max(1))
         });
         let pixels = f64::from(props.width) * f64::from(props.height) * scale * scale;
-        let hardware = encode
-            .encoder
-            .map_or(capabilities.hardware, Encoder::is_hardware);
         let speed = match encode.codec {
-            _ if hardware => HARDWARE,
+            _ if encode.encoder.is_hardware() => HARDWARE,
             VideoCodec::H264 => H264,
             VideoCodec::Hevc => HEVC,
         };
@@ -789,6 +857,11 @@ mod tests {
     //! 22. An encoder brings its codec with it, and none but the known ones are read: `codec`,
     //!     wire names, `Encoder::from_name()`.
     //! 23. A taken name gets a number before its extension: `numbered_name()`.
+    //! 24. The hardware encoder of the codec that passed its test comes first, then software; an
+    //!     encoder the user chose wins, unless it does not work here; the settings' encoder is
+    //!     preferred for its own codec only and never picks the codec: `encoder`, error, codec.
+    //! 25. The encoders that work become capabilities; the first hardware one per codec counts:
+    //!     `Capabilities::of()`, `hevc()`, `can_use()`.
 
     use super::*;
     use crate::error::ErrorKind;
@@ -796,8 +869,10 @@ mod tests {
     use serde_json::json;
 
     const ALL: Capabilities = Capabilities {
-        hevc: true,
-        hardware: true,
+        x265: true,
+        hardware_h264: Some(Encoder::H264VideoToolbox),
+        hardware_hevc: Some(Encoder::HevcVideoToolbox),
+        preferred: None,
     };
 
     fn stream(index: u32, kind: StreamKind, codec: &str) -> Stream {
@@ -1247,8 +1322,8 @@ mod tests {
                 ..Choices::default()
             };
             let capabilities = Capabilities {
-                hevc,
-                hardware: false,
+                x265: hevc,
+                ..Capabilities::default()
             };
             let plan = plan(
                 Path::new("Film.mp4"),
@@ -1297,7 +1372,7 @@ mod tests {
             *video_encode(&plan_with(&film, &choices)),
             VideoEncode {
                 codec: VideoCodec::Hevc,
-                encoder: Some(Encoder::HevcVideoToolbox),
+                encoder: Encoder::HevcVideoToolbox,
                 quality: 80,
                 ten_bit: false,
                 normal_colors: false,
@@ -1308,7 +1383,7 @@ mod tests {
             *video_encode(&planned(&film)),
             VideoEncode {
                 codec: VideoCodec::H264,
-                encoder: None,
+                encoder: Encoder::H264VideoToolbox,
                 quality: DEFAULT_QUALITY,
                 ten_bit: false,
                 normal_colors: false,
@@ -1498,6 +1573,86 @@ mod tests {
     }
 
     #[test]
+    fn hardware_that_passed_its_test_comes_first() {
+        let film = media(vec![video(0, "mpeg4"), audio(1, "aac")]);
+        let encoder = |capabilities: Capabilities, choices: &Choices| {
+            plan(Path::new("Film.mp4"), &film, choices, capabilities)
+                .map(|plan| video_encode(&plan).encoder)
+        };
+        let codec = |codec| Choices {
+            video_codec: Some(codec),
+            ..Choices::default()
+        };
+        let chosen = |encoder| Choices {
+            encoder: Some(encoder),
+            ..Choices::default()
+        };
+        let software = Capabilities {
+            x265: true,
+            ..Capabilities::default()
+        };
+        use Encoder::*;
+        use VideoCodec::{Hevc, H264};
+
+        assert_eq!(encoder(ALL, &codec(H264)).unwrap(), H264VideoToolbox);
+        assert_eq!(encoder(ALL, &codec(Hevc)).unwrap(), HevcVideoToolbox);
+        assert_eq!(encoder(software, &codec(H264)).unwrap(), Libx264);
+        assert_eq!(encoder(software, &codec(Hevc)).unwrap(), Libx265);
+        assert_eq!(encoder(ALL, &chosen(Libx264)).unwrap(), Libx264);
+        // An encoder that did not pass its test on this computer, or is not there.
+        let error = encoder(ALL, &chosen(H264Nvenc)).unwrap_err();
+        assert!(matches!(error, CoreError::InvalidArgument(_)), "{error:?}");
+        assert!(error.to_string().contains("h264_nvenc"), "{error}");
+        let no_x265 = Capabilities { x265: false, ..ALL };
+        assert_eq!(encoder(no_x265, &codec(Hevc)).unwrap(), HevcVideoToolbox);
+        assert!(encoder(no_x265, &chosen(Libx265)).is_err());
+
+        // The settings' encoder is used for its own codec only, and only where it works.
+        let prefers = |preferred| Capabilities {
+            preferred: Some(preferred),
+            ..ALL
+        };
+        assert_eq!(encoder(prefers(Libx264), &codec(H264)).unwrap(), Libx264);
+        assert_eq!(
+            encoder(prefers(Libx264), &codec(Hevc)).unwrap(),
+            HevcVideoToolbox
+        );
+        assert_eq!(
+            encoder(prefers(H264Nvenc), &codec(H264)).unwrap(),
+            H264VideoToolbox
+        );
+        let hdr_film = media(vec![hdr(0, "vp9"), audio(1, "aac")]);
+        let hdr_plan = plan(
+            Path::new("Film.mp4"),
+            &hdr_film,
+            &Choices::default(),
+            prefers(Libx264),
+        )
+        .unwrap();
+        assert_eq!(video_encode(&hdr_plan).codec, Hevc, "HDR stays HEVC");
+    }
+
+    #[test]
+    fn the_encoders_that_work_become_capabilities() {
+        use Encoder::*;
+
+        assert_eq!(
+            Capabilities::of(&[Libx264, H264Nvenc, H264Qsv, Libx265]),
+            Capabilities {
+                x265: true,
+                hardware_h264: Some(H264Nvenc),
+                hardware_hevc: None,
+                preferred: None,
+            }
+        );
+        let hardware_hevc_only = Capabilities::of(&[Libx264, HevcVideoToolbox]);
+        assert!(hardware_hevc_only.hevc());
+        assert!(!Capabilities::of(&[Libx264]).hevc());
+        assert!(Capabilities::default().can_use(Libx264));
+        assert!(!Capabilities::default().can_use(Libx265));
+    }
+
+    #[test]
     fn the_encoder_decides_the_codec() {
         let film = media(vec![hdr(0, "vp9"), audio(1, "aac")]);
         let choices = Choices {
@@ -1631,7 +1786,7 @@ mod tests {
             wire["streams"],
             json!([
                 {"stream": 0, "isDefault": true, "language": null, "action": {
-                    "type": "encode_video", "codec": "h264", "encoder": null, "quality": 65,
+                    "type": "encode_video", "codec": "h264", "encoder": "h264_videotoolbox", "quality": 65,
                     "tenBit": false, "normalColors": false, "height": null
                 }},
                 {"stream": 1, "isDefault": true, "language": null, "action": {"type": "copy"}},
