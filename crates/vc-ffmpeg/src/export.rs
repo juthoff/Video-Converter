@@ -443,10 +443,16 @@ fn new_work_folder(folder: &Path) -> io::Result<PathBuf> {
         folder.join(format!(".video-converter-{}-{number}", process::id()))
     });
     claim_first_free(names, |path| {
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(path)
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(path)
+        }
+        // Windows: the folder takes the rights of the folder it is in.
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(path)
+        }
     })
 }
 
