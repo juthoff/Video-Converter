@@ -908,7 +908,8 @@ fn ask_to_quit(app: &tauri::AppHandle) {
         });
 }
 
-/// Quits, or asks first while exports run.
+/// Quits, or asks first while exports run. For the menu that only macOS has.
+#[cfg(target_os = "macos")]
 fn quit(app: &tauri::AppHandle) {
     if must_ask(app) {
         ask_to_quit(app);
@@ -918,6 +919,7 @@ fn quit(app: &tauri::AppHandle) {
 }
 
 /// The id of the app's own Quit item.
+#[cfg(target_os = "macos")]
 const QUIT_ITEM: &str = "quit";
 
 /// The menu bar of macOS: what Tauri gives by default, but with a Quit of the app's own.

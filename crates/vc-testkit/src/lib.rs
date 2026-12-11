@@ -480,22 +480,34 @@ fn run_recipe(
         })?;
 
     let finished = if output.status.success() {
-        fs::rename(&part, path).or_else(|error| {
-            // Another test may have put the same clip in place first; on Windows the rename
-            // then fails while that file is open. The clip is there, which is all that counts.
-            if path.is_file() {
-                Ok(())
-            } else {
-                Err(ClipError::Io(error))
-            }
-        })
+        // A link and not a rename: a rename would replace a clip that another test made first
+        // and is looking at, and change its time of modification under it.
+        fs::hard_link(&part, path)
+            .or_else(|error| {
+                // The same clip was put in place first; where links cannot be made at all, the
+                // rename does, and on Windows fails while that file is open.
+                if path.is_file() {
+                    Ok(())
+                } else if error.kind() == io::ErrorKind::AlreadyExists {
+                    Err(error)
+                } else {
+                    fs::rename(&part, path)
+                }
+            })
+            .or_else(|error| {
+                if path.is_file() {
+                    Ok(())
+                } else {
+                    Err(ClipError::Io(error))
+                }
+            })
     } else {
         Err(ClipError::FfmpegFailed {
             clip: file_name,
             stderr: last_lines(&String::from_utf8_lossy(&output.stderr), 20),
         })
     };
-    // After a successful rename there is nothing left to remove, so the result does not matter.
+    // After a link the part file goes; after a rename it is gone already, which is fine.
     let _ = fs::remove_file(&part);
     finished.map(|()| path.to_owned())
 }
