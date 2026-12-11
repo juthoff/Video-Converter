@@ -78,6 +78,39 @@
  *     `status`, role `alert`.
  * 38. The answer of the check that the second effect run overtook is dropped, even a failure
  *     that would raise an alert: calls to `ffmpeg_status`, role `alert`, sidebar text.
+ *
+ * Library (shared by all views)
+ * 39. The list survives switching views, without reading the files again: rows of grid
+ *     "Files" after Queue and back, calls to `probe_file`.
+ * 40. Files dropped while another view is shown are added and the Library view is shown:
+ *     heading, `aria-current`, arguments of `expand_paths`, rows of grid "Files".
+ * 41. The drop zone's status and the Library's status are both there, each with its own text,
+ *     during a drag: number of role `status` elements, their texts in document order.
+ *
+ * Opening a file in the Editor
+ * 42. A double-click on the row of a read file shows the Editor with the file's name as its
+ *     level-2 heading and asks for its preview: level-1 heading, `aria-current`, level-2
+ *     heading in `main`, arguments of `open_preview`.
+ * 43. Enter on the focused row of a read file does the same: level-1 heading, level-2 heading,
+ *     arguments of `open_preview`.
+ * 44. Space on that row only selects it, and the Library stays; Enter then opens it: level-1
+ *     heading, `aria-selected`, calls to `open_preview`.
+ * 45. A file still being read is not opened by a double-click; once read, it is: level-1
+ *     heading, calls to `open_preview`.
+ * 46. The opened file is still open after a switch to the Library and back: level-1 headings,
+ *     grid "Files", level-2 heading.
+ * 47. Opening a file writes the Editor's hash: `window.location.hash`.
+ *
+ * Routing from outside the sidebar (`showView` in `route.ts`)
+ * 48. `showView` writes the view's hash, and the App follows through `hashchange` without
+ *     anything else being done: `window.location.hash`, level-1 heading, `aria-current`.
+ *
+ * Cover
+ * 49. A file added with Add files whose `find_cover` answers `/videos/cover.jpg` shows the small
+ *     copy of that picture in its row and, once the row is selected, the picture in the
+ *     inspector with its file name:
+ *     arguments of `find_cover`, `src` of the row's `.library-poster`, `src` of the
+ *     inspector's `.inspector-cover`, text of the inspector's "Cover" value.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -85,6 +118,7 @@ import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { showView } from "./route";
 import { VIEWS } from "./views/views";
 
 /** What the fake backend answers; each test may replace it. */
@@ -92,15 +126,64 @@ const backend = vi.hoisted(() => ({
   isTauri: true,
   appInfo: (): Promise<unknown> => Promise.resolve(null),
   ffmpegStatus: (): Promise<unknown> => Promise.resolve(null),
+  /** What the user picks in the backend's file dialog: nothing. */
+  open: (): Promise<unknown> => Promise.resolve([]),
+  expandPaths: (paths: string[]): Promise<unknown> =>
+    Promise.resolve({
+      files: paths,
+      leftOut: null,
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+    }),
+  probeFile: (path: string): Promise<unknown> =>
+    Promise.reject(new Error(`unexpected probe of ${path}`)),
+  openPreview: (path: string): Promise<unknown> =>
+    Promise.resolve({ kind: "direct", path, reason: null, ticket: null }),
+  /** The cover found beside the file at `path`: none. */
+  findCover: (() => Promise.resolve(null)) as (path: string) => Promise<unknown>,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => backend.isTauri,
-  invoke: vi.fn(async (command: string) => {
+  invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
     if (command === "app_info") return backend.appInfo();
     if (command === "ffmpeg_status") return backend.ffmpegStatus();
+    if (command === "pick_files" || command === "pick_folders") return backend.open();
+    if (command === "expand_paths") return backend.expandPaths(args?.paths as string[]);
+    if (command === "probe_file") return backend.probeFile(args?.path as string);
+    if (command === "find_cover") return backend.findCover(args?.path as string);
+    if (command === "small_cover") return "/cache/thumbs/0123456789abcdef/cover.jpg";
+    if (command === "open_preview") return backend.openPreview(args?.path as string);
+    if (command === "cancel_preview") return null;
     throw new Error(`unexpected command ${command}`);
   }),
+  convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,
+}));
+
+// The library listens for thumbnails; none arrive in these tests.
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(() => Promise.resolve(() => undefined)),
+}));
+
+/** Tauri's drag-and-drop subscription: the handlers subscribed right now. */
+const dragDrop = vi.hoisted(() => {
+  const handlers = new Set<(event: { event: string; id: number; payload: unknown }) => void>();
+  return {
+    handlers,
+    onDragDropEvent: (
+      handler: (event: { event: string; id: number; payload: unknown }) => void,
+    ) => {
+      handlers.add(handler);
+      return Promise.resolve(() => {
+        handlers.delete(handler);
+      });
+    },
+  };
+});
+
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({ onDragDropEvent: dragDrop.onDragDropEvent }),
 }));
 
 const APP_INFO = { name: "Video Converter", version: "9.9.9" };
@@ -123,6 +206,42 @@ const IO_ERROR = {
 };
 
 const NAV_NAMES = ["Library", "Editor", "Export", "Queue"] as const;
+
+const FILM = "/Users/me/Movies/Film (2020).mkv";
+const HOLIDAY = "/Users/me/Movies/Holiday.mov";
+
+/** What `probe_file` answers: a readable file without streams. */
+const NO_STREAMS = {
+  container: "matroska,webm",
+  containerName: null,
+  duration: 6730,
+  size: null,
+  bitRate: null,
+  streams: [],
+  tags: [],
+  chapters: [],
+  mp4Layout: null,
+};
+
+function probeFileCalls() {
+  return vi.mocked(invoke).mock.calls.filter(([command]) => command === "probe_file").length;
+}
+
+/** The full paths of the rows in the Library's grid "Files", in order. */
+function libraryRows() {
+  return within(screen.getByRole("grid", { name: "Files" }))
+    .getAllByTitle(/^\//)
+    .map((element) => element.getAttribute("title"));
+}
+
+/** Delivers a drag-and-drop payload as Tauri would, to every handler still subscribed. */
+function emitDragDrop(payload: unknown) {
+  act(() => {
+    for (const handler of [...dragDrop.handlers]) {
+      handler({ event: "tauri://drag-drop", id: 1, payload });
+    }
+  });
+}
 
 function sidebar() {
   return within(screen.getByRole("navigation", { name: "Views" }));
@@ -173,6 +292,19 @@ beforeEach(() => {
   backend.isTauri = true;
   backend.appInfo = () => Promise.resolve(APP_INFO);
   backend.ffmpegStatus = () => Promise.resolve(FFMPEG_STATUS);
+  backend.open = () => Promise.resolve([]);
+  backend.expandPaths = (paths) =>
+    Promise.resolve({
+      files: paths,
+      leftOut: null,
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+    });
+  backend.probeFile = () => Promise.resolve(NO_STREAMS);
+  backend.openPreview = (path) => Promise.resolve({ kind: "direct", path, reason: null, ticket: null });
+  backend.findCover = () => Promise.resolve(null);
+  dragDrop.handlers.clear();
   vi.mocked(invoke).mockClear();
   // `replaceState` rather than `location.hash = ""`: jsdom fires `hashchange` for a hash
   // assignment a task later, which would reach the next test's App.
@@ -739,5 +871,220 @@ describe("App in StrictMode", () => {
     expect(await sidebar().findByText("FFmpeg 9.1")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(sidebar().queryByText("FFmpeg not usable")).not.toBeInTheDocument();
+  });
+});
+
+describe("App library", () => {
+  it("keeps the list when the view is switched, without reading the files again", async () => {
+    backend.open = () => Promise.resolve([FILM, HOLIDAY]);
+    render(<App />);
+
+    const main = within(screen.getByRole("main"));
+    await userEvent.click(main.getByRole("button", { name: "Add files" }));
+    await waitFor(() => expect(libraryRows()).toEqual([FILM, HOLIDAY]));
+    await waitFor(() => expect(probeFileCalls()).toBe(2));
+
+    await userEvent.click(navButton("Queue"));
+    expect(heading("Queue")).toBeInTheDocument();
+    expect(screen.queryByRole("grid", { name: "Files" })).not.toBeInTheDocument();
+    await userEvent.click(navButton("Library"));
+
+    expect(libraryRows()).toEqual([FILM, HOLIDAY]);
+    expect(probeFileCalls()).toBe(2);
+  });
+
+  it("adds files dropped while the Editor is shown and shows the Library", async () => {
+    window.location.hash = "#/editor";
+    render(<App />);
+    await sidebar().findByText("FFmpeg 9.1");
+    // The premise: the window listens for drops while the Editor is on screen.
+    await waitFor(() => expect(dragDrop.handlers.size).toBe(1));
+
+    const position = { type: "Physical", x: 1, y: 1 };
+    emitDragDrop({ type: "enter", paths: [FILM, HOLIDAY], position });
+    emitDragDrop({ type: "drop", paths: [FILM, HOLIDAY], position });
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Library" })).toBeInTheDocument();
+    expect(navButton("Library")).toHaveAttribute("aria-current", "page");
+    await waitFor(() => expect(libraryRows()).toEqual([FILM, HOLIDAY]));
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([command]) => command === "expand_paths"),
+    ).toEqual([["expand_paths", { paths: [FILM, HOLIDAY] }]]);
+  });
+
+  it("keeps the drop zone's status and the Library's status side by side", async () => {
+    backend.open = () => Promise.resolve([FILM]);
+    render(<App />);
+    await sidebar().findByText("FFmpeg 9.1");
+    await waitFor(() => expect(dragDrop.handlers.size).toBe(1));
+    const main = within(screen.getByRole("main"));
+    await userEvent.click(main.getByRole("button", { name: "Add files" }));
+    await waitFor(() => expect(main.getByRole("status")).toHaveTextContent("1 file in the library."));
+
+    emitDragDrop({ type: "enter", paths: [HOLIDAY], position: { type: "Physical", x: 1, y: 1 } });
+
+    // The drop zone comes first in the document, the Library's summary inside `main`.
+    expect(screen.getAllByRole("status").map((status) => status.textContent)).toEqual([
+      "Drop to add to the Library",
+      "1 file in the library.",
+    ]);
+  });
+});
+
+describe("App opening a file in the Editor", () => {
+  function openPreviewCalls() {
+    return vi.mocked(invoke).mock.calls.filter(([command]) => command === "open_preview");
+  }
+
+  /** The row of the file at `path` in the Library's grid "Files". */
+  function row(path: string) {
+    const found = within(screen.getByRole("grid", { name: "Files" }))
+      .getByTitle(path)
+      .closest("tr");
+    if (found === null) throw new Error(`no row for ${path}`);
+    return found;
+  }
+
+  function fileHeading(name: string) {
+    return within(screen.getByRole("main")).queryByRole("heading", { level: 2, name });
+  }
+
+  /** Adds FILM and HOLIDAY with Add files; resolves once both are read. */
+  async function addTwo() {
+    backend.open = () => Promise.resolve([FILM, HOLIDAY]);
+    render(<App />);
+    const main = within(screen.getByRole("main"));
+    await userEvent.click(main.getByRole("button", { name: "Add files" }));
+    await waitFor(() => expect(libraryRows()).toEqual([FILM, HOLIDAY]));
+    await waitFor(() => expect(main.getByRole("status")).toHaveTextContent("2 files in the library."));
+  }
+
+  it("shows the Editor with the file and asks for its preview on a double-click", async () => {
+    await addTwo();
+
+    await userEvent.dblClick(within(row(FILM)).getByTitle(FILM));
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+    expect(navButton("Editor")).toHaveAttribute("aria-current", "page");
+    expect(fileHeading("Film (2020).mkv")).toBeInTheDocument();
+    await waitFor(() => expect(openPreviewCalls()).toEqual([["open_preview", { path: FILM }]]));
+  });
+
+  it("shows the Editor with the file and asks for its preview on Enter", async () => {
+    await addTwo();
+    act(() => row(HOLIDAY).focus());
+
+    fireEvent.keyDown(row(HOLIDAY), { key: "Enter" });
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+    expect(fileHeading("Holiday.mov")).toBeInTheDocument();
+    await waitFor(() => expect(openPreviewCalls()).toEqual([["open_preview", { path: HOLIDAY }]]));
+  });
+
+  it("only selects the row on Space and stays in the Library, where Enter then opens it", async () => {
+    await addTwo();
+    act(() => row(HOLIDAY).focus());
+
+    fireEvent.keyDown(row(HOLIDAY), { key: " " });
+
+    expect(heading("Library")).toBeInTheDocument();
+    expect(row(HOLIDAY)).toHaveAttribute("aria-selected", "true");
+    expect(openPreviewCalls()).toEqual([]);
+
+    fireEvent.keyDown(row(HOLIDAY), { key: "Enter" });
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+  });
+
+  it("does not open a file while it is read, and opens it once it is", async () => {
+    let answer!: (media: unknown) => void;
+    backend.probeFile = () => new Promise((resolve) => (answer = resolve));
+    backend.open = () => Promise.resolve([FILM]);
+    render(<App />);
+    const main = within(screen.getByRole("main"));
+    await userEvent.click(main.getByRole("button", { name: "Add files" }));
+    await waitFor(() => expect(libraryRows()).toEqual([FILM]));
+
+    await userEvent.dblClick(within(row(FILM)).getByTitle(FILM));
+
+    expect(heading("Library")).toBeInTheDocument();
+    expect(openPreviewCalls()).toEqual([]);
+
+    await act(async () => answer(NO_STREAMS));
+    await waitFor(() => expect(main.getByRole("status")).toHaveTextContent("1 file in the library."));
+    await userEvent.dblClick(within(row(FILM)).getByTitle(FILM));
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+    await waitFor(() => expect(openPreviewCalls()).toEqual([["open_preview", { path: FILM }]]));
+  });
+
+  it("keeps the opened file across a switch to the Library and back", async () => {
+    await addTwo();
+    await userEvent.dblClick(within(row(FILM)).getByTitle(FILM));
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+
+    await userEvent.click(navButton("Library"));
+
+    expect(heading("Library")).toBeInTheDocument();
+    expect(screen.getByRole("grid", { name: "Files" })).toBeInTheDocument();
+
+    await userEvent.click(navButton("Editor"));
+
+    expect(heading("Editor")).toBeInTheDocument();
+    expect(fileHeading("Film (2020).mkv")).toBeInTheDocument();
+  });
+
+  it("writes the Editor's hash when a file is opened", async () => {
+    await addTwo();
+    expect(window.location.hash).toBe("");
+
+    await userEvent.dblClick(within(row(FILM)).getByTitle(FILM));
+
+    expect(window.location.hash).toBe("#/editor");
+    expect(await screen.findByRole("heading", { level: 1, name: "Editor" })).toBeInTheDocument();
+  });
+});
+
+describe("App cover", () => {
+  it("shows the cover found beside an added file in its row and in the inspector", async () => {
+    const video = "/videos/Holiday.mov";
+    const cover = "asset://localhost/%2Fvideos%2Fcover.jpg";
+    const small = "asset://localhost/%2Fcache%2Fthumbs%2F0123456789abcdef%2Fcover.jpg";
+    backend.open = () => Promise.resolve([video]);
+    backend.findCover = (path) => Promise.resolve(path === video ? "/videos/cover.jpg" : null);
+    render(<App />);
+    const main = within(screen.getByRole("main"));
+
+    await userEvent.click(main.getByRole("button", { name: "Add files" }));
+    await waitFor(() => expect(libraryRows()).toEqual([video]));
+
+    const name = within(screen.getByRole("grid", { name: "Files" })).getByTitle(video);
+    await waitFor(() =>
+      expect(name.querySelector(".library-poster")).toHaveAttribute("src", small),
+    );
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([command]) => command === "find_cover"),
+    ).toEqual([["find_cover", { path: video }]]);
+
+    await userEvent.click(name);
+
+    const inspector = screen.getByRole("region", { name: "Inspector" });
+    expect(inspector.querySelector(".inspector-cover")).toHaveAttribute("src", cover);
+    expect(within(inspector).getByText("Cover").nextElementSibling).toHaveTextContent(
+      /cover\.jpg.*beside the file/,
+    );
+  });
+});
+
+describe("App routing through showView", () => {
+  it("writes the view's hash and follows it through hashchange", async () => {
+    render(<App />);
+
+    act(() => showView("queue"));
+
+    expect(window.location.hash).toBe("#/queue");
+    expect(await screen.findByRole("heading", { level: 1, name: "Queue" })).toBeInTheDocument();
+    expect(navButton("Queue")).toHaveAttribute("aria-current", "page");
+    expect(navButton("Library")).not.toHaveAttribute("aria-current");
   });
 });

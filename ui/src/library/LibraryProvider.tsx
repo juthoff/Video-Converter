@@ -1,0 +1,360 @@
+/**
+ * The files the user imported, and the reading of them. The list lives here, above the views,
+ * so that it is still there when the user comes back to the Library.
+ */
+import {
+  createContext,
+  type ReactNode,
+  use,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  assetUrl,
+  findCover,
+  type BackendError,
+  cancelThumbnails,
+  expandPaths,
+  hasBackend,
+  type ImportLimits,
+  type MediaInfo,
+  onThumbnails,
+  probeFile,
+  requestThumbnails,
+  smallCover,
+  type Thumbnails,
+  toBackendError,
+} from "../backend";
+import { useReportError } from "../errors";
+import { fileName, folderOf, mainVideo } from "../format";
+
+/**
+ * How many files are read at the same time. Each one is an ffprobe process: four keep a fast
+ * disk busy without starving the window of the machine's attention, however many files were
+ * dropped.
+ */
+export const PROBE_CONCURRENCY = 4;
+
+/** One imported file. */
+export interface LibraryEntry {
+  /** The full path, which also identifies the entry. */
+  path: string;
+  /** The file name, for display. */
+  name: string;
+  status: "probing" | "ready" | "failed";
+  /** What the file holds, once it is read. */
+  media: MediaInfo | null;
+  /** Why the file could not be read, when `status` is "failed". */
+  error: BackendError | null;
+  /** The file's poster and frame strip, once they are made. Audio files never get any. */
+  thumbnails: Thumbnails | null;
+  /**
+   * The cover picture that lies beside the file (`cover.jpg`), if there is one: a URL an
+   * `<img>` can load, the picture's file name, and the URL of a small copy once that is made.
+   * A cover inside the file is a stream of `media` instead.
+   */
+  cover: { url: string; name: string; smallUrl?: string } | null;
+}
+
+/** The paths of a folder's cover and of its small copy, once they are known. */
+interface FolderCover {
+  full: Promise<string | null>;
+  /** Never rejects. */
+  small: Promise<string | null>;
+}
+
+export interface Library {
+  entries: LibraryEntry[];
+  /**
+   * What the imports since the last `clear()` left out or skipped, with the limits that say
+   * why. Nothing while every import took in all it found.
+   */
+  limits: ImportLimits | null;
+  /** The path of the entry the inspector shows, if one is selected. */
+  selected: string | null;
+  /** Selects the entry with this path, or nothing. A path that is not listed changes nothing. */
+  select(path: string | null): void;
+  /** The path of the entry the Editor shows, if one was opened. */
+  opened: string | null;
+  /** Opens the entry with this path in the Editor and selects it. Not listed: nothing changes. */
+  open(path: string): void;
+  /** Adds files, and the video files in folders. Resolves when they are listed, not when read. */
+  add(paths: string[]): Promise<void>;
+  remove(path: string): void;
+  clear(): void;
+}
+
+const LibraryContext = createContext<Library | null>(null);
+
+/** The imported files. Only inside a `LibraryProvider`. */
+export function useLibrary(): Library {
+  const library = use(LibraryContext);
+  if (library === null) {
+    throw new Error("The library can only be used inside a LibraryProvider.");
+  }
+  return library;
+}
+
+/** Holds the library. Wrap the app in it once, inside the `ErrorProvider`. */
+export function LibraryProvider({ children }: { children: ReactNode }) {
+  const reportError = useReportError();
+  const [entries, setEntries] = useState<LibraryEntry[]>([]);
+  const [limits, setLimits] = useState<ImportLimits | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [opened, setOpened] = useState<string | null>(null);
+
+  // The reading queue is kept outside React's state: it changes many times between two
+  // renders, and every decision ("is this path listed?", "is a place free?") needs its value
+  // now, not the one of the last render.
+  //
+  // `listed` maps each listed path to a number that is new for every time the path is added.
+  // An answer is only used when its number is still the path's: a file removed, or removed
+  // and added again, while it was being read must not get the old answer.
+  const listed = useRef(new Map<string, number>());
+  const waiting = useRef<string[]>([]);
+  const running = useRef(0);
+  const nextTicket = useRef(0);
+
+  // The paths whose thumbnails were asked for and have neither arrived nor failed: the ones
+  // there is still something to cancel for.
+  const awaited = useRef(new Set<string>());
+
+  // The covers asked for, by folder: all files of one share the answers. Forgotten when a file
+  // is removed, so that one added again sees what lies there by then.
+  const covers = useRef(new Map<string, FolderCover>());
+
+  // What became known of entries since the last animation frame, and the frame that will show it.
+  const changes = useRef(new Map<string, Partial<LibraryEntry>>());
+  const frame = useRef<number | null>(null);
+
+  /**
+   * Replaces part of the entry with this path. The other entries keep their identity.
+   *
+   * At the next animation frame, with all that arrived by then: an import of thousands of files
+   * gets many answers between two frames, and each change copies the whole list. A hidden window
+   * has no frames: the files are read all the same, and shown when it is visible again.
+   */
+  const change = useCallback((path: string, part: Partial<LibraryEntry>) => {
+    changes.current.set(path, { ...changes.current.get(path), ...part });
+    frame.current ??= requestAnimationFrame(() => {
+      frame.current = null;
+      const changed = changes.current;
+      changes.current = new Map();
+      setEntries((current) =>
+        current.map((entry) => {
+          const parts = changed.get(entry.path);
+          return parts === undefined ? entry : { ...entry, ...parts };
+        }),
+      );
+    });
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (frame.current !== null) cancelAnimationFrame(frame.current);
+      frame.current = null;
+    },
+    [],
+  );
+
+  /** The cover of the folder `path` lies in, asked for now if it was not before. */
+  const coverBeside = useCallback((path: string): FolderCover => {
+    const folder = folderOf(path);
+    const known = covers.current.get(folder);
+    if (known !== undefined) return known;
+    const full = findCover(path);
+    const asked: FolderCover = {
+      full,
+      // Without a small copy the row shows what it shows for a file without a cover. A failed
+      // lookup of the cover itself is reported where `full` is awaited.
+      small: full.then((found) => (found === null ? null : smallCover(path))).catch(() => null),
+    };
+    covers.current.set(folder, asked);
+    full.catch(() => {
+      if (covers.current.get(folder) === asked) covers.current.delete(folder);
+    });
+    return asked;
+  }, []);
+
+  const finish = useCallback(
+    (path: string, ticket: number, result: Pick<LibraryEntry, "status" | "media" | "error">) => {
+      if (listed.current.get(path) !== ticket) return;
+      change(path, result);
+      if (result.media === null) return;
+      // Every file that was read may have a cover beside it, music included.
+      const { full, small } = coverBeside(path);
+      full.then(async (found) => {
+        // As for the probe: an answer for a file removed meanwhile, or for an earlier listing
+        // of it, has nowhere to go.
+        if (found === null || listed.current.get(path) !== ticket) return;
+        const cover = { url: assetUrl(found), name: fileName(found) };
+        change(path, { cover });
+        const copy = await small;
+        if (copy === null || listed.current.get(path) !== ticket) return;
+        change(path, { cover: { ...cover, smallUrl: assetUrl(copy) } });
+      }, (error: unknown) => {
+        // A file removed meanwhile is no reason for a message.
+        if (listed.current.get(path) === ticket) reportError(error);
+      });
+      // Frames only for what has a picture: not for audio files, and cover art is none.
+      if (mainVideo(result.media) === undefined) return;
+      awaited.current.add(path);
+      requestThumbnails(path, result.media.duration).catch((error: unknown) => {
+        awaited.current.delete(path);
+        reportError(error);
+      });
+    },
+    [change, coverBeside, reportError],
+  );
+
+  useEffect(() => {
+    if (!hasBackend()) return;
+    let unmounted = false;
+    let unlisten: (() => void) | undefined;
+    onThumbnails((event) => {
+      if (unmounted) return;
+      awaited.current.delete(event.path);
+      // A file without thumbnails keeps its placeholder; that needs no message. And an answer
+      // for a file that was removed meanwhile has nowhere to go.
+      if (event.type === "ready" && listed.current.has(event.path)) {
+        change(event.path, { thumbnails: event.thumbnails });
+      }
+    }).then(
+      (stop) => {
+        // See `DropZone`: a subscription that resolves after unmount must still be ended.
+        if (unmounted) stop();
+        else unlisten = stop;
+      },
+      (error: unknown) => {
+        if (!unmounted) reportError(error);
+      },
+    );
+    return () => {
+      unmounted = true;
+      unlisten?.();
+    };
+  }, [change, reportError]);
+
+  /** Stops the work on thumbnails nobody is waiting for any more. */
+  const cancelAwaited = useCallback((path: string) => {
+    // The backend sends no event for cancelled work, so the path is forgotten here.
+    if (!awaited.current.delete(path)) return;
+    // Nothing depends on the cancel: at worst the pictures are made and never shown.
+    cancelThumbnails(path).catch(() => undefined);
+  }, []);
+
+  /** Starts reading waiting files until `PROBE_CONCURRENCY` are being read. */
+  const readNext = useCallback(() => {
+    while (running.current < PROBE_CONCURRENCY) {
+      const path = waiting.current.shift();
+      if (path === undefined) return;
+      const ticket = listed.current.get(path);
+      // Removed while it waited.
+      if (ticket === undefined) continue;
+      running.current += 1;
+      probeFile(path)
+        .then(
+          (media) => finish(path, ticket, { status: "ready", media, error: null }),
+          // A file that cannot be read is an expected outcome and is shown in its row.
+          (error: unknown) =>
+            finish(path, ticket, { status: "failed", media: null, error: toBackendError(error) }),
+        )
+        .finally(() => {
+          running.current -= 1;
+          readNext();
+        });
+    }
+  }, [finish]);
+
+  const add = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      let expanded;
+      try {
+        expanded = await expandPaths(paths);
+      } catch (error) {
+        reportError(error);
+        return;
+      }
+      const added: LibraryEntry[] = [];
+      for (const path of expanded.files) {
+        if (listed.current.has(path)) continue;
+        listed.current.set(path, nextTicket.current++);
+        waiting.current.push(path);
+        added.push({
+          path,
+          name: fileName(path),
+          status: "probing",
+          media: null,
+          error: null,
+          thumbnails: null,
+          cover: null,
+        });
+      }
+      if (added.length > 0) setEntries((current) => [...current, ...added]);
+      const { leftOut, skippedDeep, maxFiles, maxDepth } = expanded;
+      // An import that took in all it found says nothing new: what an earlier one left out
+      // is still missing from the list.
+      if (leftOut !== null || skippedDeep) {
+        setLimits((earlier) => ({
+          // As within one search (`Search::keep` in `src-tauri/src/import.rs`), an incomplete
+          // search ("entries") outranks a full list.
+          leftOut:
+            earlier?.leftOut === "entries" ? "entries" : (leftOut ?? earlier?.leftOut ?? null),
+          skippedDeep: skippedDeep || (earlier?.skippedDeep ?? false),
+          maxFiles,
+          maxDepth,
+        }));
+      }
+      readNext();
+    },
+    [readNext, reportError],
+  );
+
+  const remove = useCallback((path: string) => {
+    listed.current.delete(path);
+    covers.current.delete(folderOf(path));
+    // Added again before the frame, the path would get the old answer.
+    changes.current.delete(path);
+    // Also from the queue: added again before its turn, the path would be read twice.
+    waiting.current = waiting.current.filter((queued) => queued !== path);
+    cancelAwaited(path);
+    setEntries((current) => current.filter((entry) => entry.path !== path));
+    setSelected((current) => (current === path ? null : current));
+    setOpened((current) => (current === path ? null : current));
+  }, [cancelAwaited]);
+
+  const open = useCallback((path: string) => {
+    if (!listed.current.has(path)) return;
+    // The opened file is also the selected one: back in the Library, it is where one was.
+    setSelected(path);
+    setOpened(path);
+  }, []);
+
+  const select = useCallback((path: string | null) => {
+    // A path that is not listed (any more) leaves the selection as it is.
+    if (path === null || listed.current.has(path)) setSelected(path);
+  }, []);
+
+  const clear = useCallback(() => {
+    listed.current.clear();
+    covers.current.clear();
+    changes.current.clear();
+    waiting.current = [];
+    for (const path of [...awaited.current]) cancelAwaited(path);
+    // `running` stays as it is: the reads under way still end and count themselves down.
+    setEntries([]);
+    setLimits(null);
+    setSelected(null);
+    setOpened(null);
+  }, [cancelAwaited]);
+
+  const library = useMemo(
+    () => ({ entries, limits, selected, opened, add, remove, clear, select, open }),
+    [entries, limits, selected, opened, add, remove, clear, select, open],
+  );
+  return <LibraryContext value={library}>{children}</LibraryContext>;
+}

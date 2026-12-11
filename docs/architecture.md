@@ -51,6 +51,18 @@ Creates the window and exposes commands and events to the UI. It contains no dom
 command reads its arguments, calls `vc-core` or `vc-ffmpeg`, and returns the result. It also owns
 the job queue, because jobs outlive any single command.
 
+It also keeps the webview from sending data out, in case it is ever taken over (the paths it may
+name are limited too, see [Importing files](#importing-files)):
+
+- The content security policy in `tauri.conf.json` lets a page load and connect to nothing but the
+  app itself. It also forbids what `default-src` does not cover: sending a form (`form-action`),
+  another base URL (`base-uri`) and being framed (`frame-ancestors`).
+- The policy does not say where the window may go, and an address can carry data too. The shell
+  therefore opens the window itself (`"create": false` in `tauri.conf.json`), refuses every
+  address that is not the app's own (`src-tauri/src/guard.rs`) and opens no further window. It
+  refuses downloads as well.
+- Not done yet: WebRTC and the like, which neither of the two covers (#118).
+
 ### `ui`: the interface
 
 A React single-page app with four views: Library, Editor, Export and Queue (see
@@ -97,6 +109,10 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
 7. **Nothing large crosses the bridge.** Video frames never pass through Tauri's command channel.
    The UI gets file URLs (asset protocol) for previews and thumbnails, and small JSON for
    everything else.
+
+8. **A long list costs no more than a short one.** Of the Library's rows only those on screen and
+   a few around them are in the document (`ui/src/library/rowWindow.ts`), and what becomes known
+   of the files is shown once per animation frame, however many answers came in since the last.
 
 ## The Media Player profile
 
@@ -162,6 +178,164 @@ The file is always handed to FFmpeg as `-i file:<absolute path>`, so that no fil
 read as an option or as a network address. A file ffprobe cannot read gives `media_unreadable`,
 with ffprobe's own words as the detail; a file that is not there gives `io`.
 
+## Importing files
+
+The user drops files or folders on the window or picks them with the system dialog, which the
+shell opens (`tauri-plugin-dialog`, called from Rust; the webview has no permission for it).
+Either way the UI holds a list of paths, and these commands turn it into the library:
+
+| Command | Does |
+|---|---|
+| `pick_files`, `pick_folders` | show the dialog and return what was picked |
+| `expand_paths` | turns files and folders into the files to read (`src-tauri/src/import.rs`) |
+| `probe_file` | reads one file as described under [Reading a file](#reading-a-file) |
+
+`expand_paths` keeps a file that was given by itself whatever its name, so that reading it can
+say why it is no video. A folder is searched for the extensions in
+`vc_core::media::VIDEO_EXTENSIONS`, and the search is bounded so that a dropped home folder or
+disk cannot run away:
+
+| Rule | Value |
+|---|---|
+| folder levels searched below a given folder | 16 |
+| files returned by one call | 10,000 |
+| directory entries looked at by one call | 200,000 |
+| hidden entries (name starts with `.`) | skipped |
+| links to folders | not followed, since one could lead back up the tree; a link the user names is searched |
+| `.ts` files found in a folder | kept only if they start as an MPEG transport stream does (sync byte `0x47` at 0 and, if the file is that long, at 188), since TypeScript files have the same extension; one the user names is always kept |
+| the same file under two paths | listed once, under the path met first (within one folder, the one that sorts first): files are compared by what they are on disk (links followed, `.` removed, case as stored) |
+| names that are not valid text | skipped, since they cannot be sent to the UI or to FFmpeg |
+
+When more files are found than one call returns, the first in the order of the list are kept.
+At the entry limit the search stops and keeps what it found by then.
+The answer says which limit cut it short (`leftOut`), whether folders below the depth limit were
+passed over (`skippedDeep`), and what the limits are, so that the UI can say what is missing
+without a copy of the numbers.
+
+**Only what the user chose.** The webview sends paths as text, and one that was taken over could
+send any. The shell therefore keeps what the user dropped or picked (`ChosenPaths` in
+`src-tauri/src/chosen.rs`), fed only by the window's own drop event and the dialogs opened from
+Rust. Every command that uses a file (`expand_paths`, `probe_file`, `request_thumbnails`,
+`open_preview`, `find_cover`, `small_cover`) refuses a path that is neither one of those nor inside a chosen
+folder, and any path with `..` in it. Network paths the user chose are accepted, since films on a
+NAS are a normal source; Windows device paths (`\\.\`) never are. A choice counts until the app
+ends.
+
+The UI reads at most four files at a time (`PROBE_CONCURRENCY` in
+`ui/src/library/LibraryProvider.tsx`). Each read is one ffprobe process on a blocking thread, so
+a hundred dropped files neither flood the machine nor block a command. The shell finds FFmpeg
+once and keeps it (`ToolchainCache`); `ffmpeg_status` always searches again and replaces what
+is kept, and saving the settings makes the next use search again. A search that fails is kept
+too, for five seconds (`FAILURE_MEMORY`): an import of many files without FFmpeg searches, and
+logs its warning, once and not once per file.
+
+A file that cannot be read is not an error of the app. It stays in the list with the reason.
+
+## Thumbnails
+
+Each video in the Library gets a poster frame, and a strip of 20 frames spread over its length
+for the timeline. Where the frames are taken is arithmetic in `vc_core::preview`; the pictures
+are made by `vc_ffmpeg::thumbnail`.
+
+Every picture is one short FFmpeg run: `-ss` before `-i` jumps to the keyframe before the time,
+`-skip_frame nokey` decodes keyframes only, and one frame is written as a small JPEG (poster
+180 pixels high, strip frames 90). The picture is the first keyframe from the time on; where
+there is none, FFmpeg fails. A strip frame that fails is left out of the strip, and a poster
+that fails is tried again at the start of the file, which a clip with a single keyframe needs.
+The cost of a strip therefore does not grow with the length of the file: 21 runs, whether the
+film runs for two minutes or two hours.
+
+| Rule | How |
+|---|---|
+| never slows an export or the window | one worker thread for all thumbnails (`KeyedWorker` in the shell), one FFmpeg at a time, at low priority (`nice` on macOS and Linux, by its full path and left out where there is none; a priority class on Windows), one decoder thread |
+| can be cancelled | `cancel_thumbnails` drops a waiting file and stops the FFmpeg of the one in work; removing a file from the Library does that, and so does the exit of the app, which waits up to two seconds for it |
+| a flood stays cheap | at most 10,000 files wait, as many as one import takes in; a request past that is dropped, and its file keeps the placeholder |
+| made once | the pictures live in `<cache>/thumbs/<key>/`, the key a hash of the file's path, size and modification time; a `complete` file marks a folder as finished and names the file, so that one with the same hash does not get its pictures |
+| never half a picture | the app writes `<name>.part`, which is renamed when it is whole |
+| never written through a planted link | FFmpeg prints the picture (at most 8 MiB) and is given no file to write. The app makes `<name>.part` as a new file, which fails where something is in its place, and the renaming replaces a link. A `thumbs/` or key folder that is a link is refused, and so is a cache entry with links in it. Not covered: another program that swaps a folder for a link between that check and the write |
+
+`request_thumbnails` returns at once. The answer is an event, `thumbnails://ready` with the
+paths of the picture files or `thumbnails://failed` with the error, and the UI loads the files
+through Tauri's asset protocol. The protocol serves only what is in its
+scope: `$APPCACHE/thumbs/*/*.jpg`, `$APPCACHE/proxies/*.mp4`, the single covers and videos the
+shell adds, and whatever the user drops on the window, which Tauri adds by itself, a folder with all it holds
+(#119).
+
+One picture gets 30 seconds. A poster that takes longer fails the file with `ffmpeg_failed`; a
+strip frame that takes longer ends the strip there, so that one odd file cannot hold up the
+thumbnails of all the others.
+
+Nothing removes old thumbnails yet, and the `cacheLimitMb` setting is not enforced (#41).
+
+## Cover files
+
+A cover can be inside the file, as a stream the probe marks as cover art, or beside it as a
+file of its own. For the second kind the UI asks `find_cover(path)` when a file was read, once
+for all files of a folder.
+
+- A cover file is named `cover` with the ending `jpg`, `jpeg`, `png` or `webp`, in the usual
+  spellings (`cover.jpg`, `Cover.jpg`, `COVER.JPG`, …; `vc_core::media::cover_file_names`).
+  With several, JPEG wins over PNG and PNG over WebP. It counts for every file in its folder.
+- The names are tried one by one. The folder is not listed: it may hold thousands of files.
+- The inspector shows the picture as it is, under "File": the shell adds that one file to the
+  asset protocol's scope.
+- The Library row shows a small copy in place of the frame from the video, since a cover may
+  have megabytes. `small_cover(path)` makes it on the thumbnail worker, in the folder that the
+  cover's own key names (`<cache>/thumbs/<key>/cover.jpg`), at most 128 pixels wide and high.
+  Until it is made, and where the file named like a cover is no picture, the row shows the
+  frame. Removing a file from the Library does not stop the copy of its cover, which is the
+  work of a moment.
+- Any file may be named like a cover. FFmpeg gets only one that starts like a JPEG, PNG or WebP
+  picture, is told which of them it is, and may open files only: a playlist by that name cannot
+  make it load something else.
+
+## Preview
+
+The Editor plays the file that was opened from the Library. Why it works this way is
+[ADR 0009](decisions/0009-preview-playback.md).
+
+| Step | Where | What happens |
+|---|---|---|
+| Open | `open_preview(path)` in the shell | The file is read again with ffprobe, and `vc_core::preview::playback` decides: play it as it is, or through a proxy |
+| Direct | shell | That one file is added to the asset protocol's scope; the answer is `{ kind: "direct", path }` |
+| Proxy in the cache | shell | The answer is `{ kind: "proxy", path, reason }` with the proxy file |
+| Proxy to make | proxy worker | The answer has no path, and a `ticket`. `vc_ffmpeg::proxy::build` runs FFmpeg at low priority; the UI gets `proxy://progress`, then `proxy://ready` or `proxy://failed` |
+| Cancel | `cancel_preview(path, ticket)` | FFmpeg is stopped and the unfinished file removed, unless the file was opened again since: that opening has a newer ticket and waits for the same proxy. No event follows |
+
+- A file is played directly only when it is in the MP4 family with 8-bit 4:2:0 H.264 and AAC
+  or MP3. The reason for a proxy (video codec, pixel format, audio codec or container) goes to
+  the UI, which says it in a sentence.
+- A proxy is `<app cache>/proxies/<key>.mp4`, with the key the thumbnails use. It is written as
+  `<key>.mp4.part` and renamed when whole, so a file with the final name can always be played.
+  `<key>.mp4.source`, written last, names the file it was made from: one with the same key does
+  not get that proxy, and a proxy without it is made again.
+- Links planted in the cache are dealt with as for the thumbnails: a link in the place of the
+  proxy's files is replaced, and a `proxies/` folder that is a link is refused. FFmpeg opens the
+  part file itself, so a program that swaps that file for a link in the moment between is not
+  covered either.
+- Where the sound of the source stops for a while, the proxy has silence, so that no player has
+  to keep the sound after it in sync by itself. FFmpeg may ask for 256 MiB at once for that, which
+  is about ten minutes of silence; after a longer gap the sound comes too early.
+- A proxy has normal colours (BT.709). HDR video (PQ or HLG) is tone-mapped if FFmpeg has the
+  filters `zscale` and `tonemap`, which is looked up with its version; Homebrew's has no `zscale`.
+  Without them, HDR gets the right colours but stays flat and dim, and BT.2020 video that is not
+  HDR needs no more than that. Such video is taken to have the usual BT.2020 matrix, whatever the
+  file says about it; the rare other ones get wrong colours.
+- A file may hold far more than it says. A proxy may take 4 MiB for every second of the file's
+  length, at least 64 MiB and at most 4 GiB (`vc_core::preview::proxy_max_bytes`), and may be a
+  tenth and five seconds longer than the file says, up to a day (`proxy_max_duration`). One that
+  goes past either ends as `ffmpeg_failed` and leaves nothing behind. Its picture takes 4 Mbit/s
+  at most, since FFmpeg keeps it in memory until the first sound comes.
+- The proxy keeps every frame of the source, in order and with the same distances in time,
+  counted from zero, also where the sound starts before the picture: both are then moved by the
+  same time, and the sound before the first picture is left out. The player shows the start time
+  of the frame on screen and steps by seeking to the middle of a frame
+  (`ui/src/player/timecode.ts`).
+- The proxy worker is a second `KeyedWorker`, apart from the one for thumbnails: a proxy takes
+  minutes for a film and must not keep the Library's pictures waiting. Both will move into the
+  job queue of M3.
+- Not done yet: the cache is never emptied (#41).
+
 ## Errors and logging
 
 Each crate has one error type: `vc_core::error::CoreError`, `vc_ffmpeg::error::FfmpegError` and,
@@ -191,6 +365,7 @@ ever appears in `detail`.
 | `internal` | a bug or an unexpected state; nothing the user can fix |
 | `ffmpeg_not_found`, `ffmpeg_unusable`, `ffmpeg_too_old`, `ffmpeg_missing_encoder` | see [The FFmpeg the app uses](#the-ffmpeg-the-app-uses) |
 | `media_unreadable` | the file is not media the app can read; see [Reading a file](#reading-a-file) |
+| `ffmpeg_failed` | FFmpeg started on a piece of work and ended with an error; the detail holds the end of what it printed |
 
 The app logs through `tracing`. The shell writes the events as JSON lines to
 `video-converter.<date>.log` in the OS log directory, starts a new file each day and keeps the

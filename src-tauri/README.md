@@ -3,7 +3,18 @@
 The Tauri shell: it creates the window and connects the UI to the Rust crates.
 
 - `src/lib.rs`: the commands the UI can call, and `run()`.
+- `src/chosen.rs`: the paths the user dropped or picked, which are the only ones commands take.
+- `src/cover.rs`: finds the cover picture that lies beside a video as `cover.jpg` and the like.
 - `src/error.rs`: `CommandError`, the `{kind, message, detail}` object a failing command returns.
+- `src/guard.rs`: says which addresses the window may go to, which are the app's own only.
+- `src/import.rs`: turns dropped or picked files and folders into the list of files to read.
+- `src/keyed_worker.rs`: one background thread that works through a queue, each piece
+  cancellable by its key. Preview work runs on it.
+- `src/preview.rs`: what the player is given for a file (the file or its proxy), where proxies
+  are cached and what the UI is told while one is made.
+- `src/proxy_queue.rs`: the proxies to make, each cancellable by the newest opening of its file.
+- `src/thumbnails.rs`: where a file's thumbnails are cached and what the UI is told about them.
+- `src/toolchain.rs`: remembers the FFmpeg that was found, so that it is searched for once.
 - `src/logging.rs`: the app log in the OS log directory.
 - `src/settings_store.rs`: loads and saves `settings.json` in the OS config directory.
 - `src/main.rs`: the binary entry point.

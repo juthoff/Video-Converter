@@ -5,10 +5,12 @@
 
 use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::job::stop;
 
 /// What a finished program left behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,12 +108,6 @@ const OUTPUT_GRACE: Duration = Duration::from_millis(500);
 /// The most output that is kept from one pipe. FFmpeg's longest answer (`-h full`) is well
 /// under a megabyte; whatever prints more is not FFmpeg.
 const MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Ends a process that is no longer wanted and collects it, so that it does not linger.
-fn stop(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
 
 /// Reads `pipe` to its end on a thread of its own and hands over the text when done.
 fn read_in_background<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<String> {

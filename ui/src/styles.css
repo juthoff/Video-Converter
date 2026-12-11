@@ -198,3 +198,285 @@ button {
   max-width: 60ch;
   color: var(--muted);
 }
+
+/* Text for screen readers only, such as the Library's summary of the list. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.toolbar {
+  display: flex;
+  gap: 8px;
+  margin: 12px 0 16px;
+}
+
+.toolbar button,
+.library-table button {
+  padding: 4px 12px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+/* Switched off with `aria-disabled`, not `disabled`: see FfmpegNotice.tsx. */
+.toolbar button[aria-disabled="true"] {
+  color: var(--muted);
+  cursor: default;
+}
+
+.library-note {
+  color: var(--muted);
+}
+
+.library-table {
+  width: 100%;
+  /* Only some of the rows are in the document: columns as wide as these need would jump about
+     as the list scrolls. */
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+
+.library-table thead th:nth-child(2) {
+  width: 90px;
+}
+
+.library-table thead th:nth-child(3) {
+  width: 35%;
+}
+
+.library-table thead th:nth-child(4) {
+  width: 90px;
+}
+
+.library-table th,
+.library-table td {
+  padding: 8px 12px 8px 0;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+
+.library-table thead th {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+/* Every row is `ROW_HEIGHT` (Library.tsx) high, whatever it holds, so nothing wraps. */
+.library-table tbody tr {
+  height: var(--row-height);
+}
+
+.library-table tbody th,
+.library-table tbody td {
+  overflow: hidden;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+/* Not so the cell with the button, whose focus ring would be cut off. */
+.library-table tbody td:last-child {
+  overflow: visible;
+}
+
+.library-table .library-gap td {
+  padding: 0;
+  border: 0;
+}
+
+/* The poster, or the box that keeps its place. 16:9 at the height of two lines of text. */
+.library-poster {
+  display: inline-block;
+  width: 64px;
+  height: 36px;
+  margin-right: 12px;
+  vertical-align: middle;
+  object-fit: cover;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.inspector-cover {
+  display: block;
+  max-width: 100%;
+  max-height: 240px;
+  margin-top: 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.inspector-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+/* Half of `STRIP_HEIGHT` in `vc_core::preview`: the frames stay sharp at double density. */
+.inspector-strip img {
+  height: 45px;
+}
+
+.player {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 960px;
+}
+
+/* Black behind the picture in both themes, as in every player: the film sets the colours. */
+.player video {
+  width: 100%;
+  max-height: 60vh;
+  background: #000;
+  border-radius: 4px;
+}
+
+.player-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.player-controls input[type="range"] {
+  flex: 1;
+  min-width: 160px;
+}
+
+/* Digits of one width, so the timecode does not jitter while the film plays. */
+.player-controls output {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.proxy-progress {
+  max-width: 640px;
+}
+
+.proxy-progress-bar {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.proxy-progress-bar progress {
+  flex: 1;
+}
+
+.library-table td:last-child {
+  padding-right: 0;
+  text-align: right;
+}
+
+.library-table tbody tr {
+  cursor: default;
+}
+
+.library-table tbody tr[aria-selected="true"] {
+  background: var(--panel);
+  /* A mark beside the tint: the panel colour alone is close to the page's. */
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* The list and, beside it, the inspector. In a narrow window the inspector goes below. */
+.library-split {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 24px;
+  align-items: start;
+}
+
+.library-list {
+  /* This base, the inspector's and the gap set where it wraps: below 420 + 24 + 280 px of room. */
+  flex: 2 1 420px;
+  min-width: 0;
+}
+
+.inspector {
+  flex: 1 1 280px;
+  min-width: 0;
+  padding: 16px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  /* Names, paths and tags come from the file and can be one long word. */
+  overflow-wrap: anywhere;
+}
+
+.inspector h2 {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.inspector h3 {
+  margin: 16px 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.inspector-path {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.inspector-properties {
+  margin: 0;
+}
+
+.inspector-properties div {
+  display: grid;
+  grid-template-columns: 9em 1fr;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.inspector-properties dt {
+  color: var(--muted);
+}
+
+.inspector-properties dd {
+  margin: 0;
+}
+
+.inspector-more {
+  margin: 4px 0 0;
+  color: var(--muted);
+}
+
+.inspector-chapters {
+  margin: 0;
+  padding-left: 2em;
+}
+
+/* The live region around the overlay. Out of the flow, so that it is no cell of `.app`'s grid. */
+.drop-zone {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* Shown over the whole window while files are dragged across it. It takes no clicks, as it
+   inherits `pointer-events: none` from `.drop-zone`: the drop itself is reported by the window,
+   not by this element. */
+.drop-overlay {
+  position: fixed;
+  inset: 8px;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  border: 2px dashed var(--accent);
+  border-radius: 10px;
+}

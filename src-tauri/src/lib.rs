@@ -5,22 +5,48 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::Manager;
+use tauri::webview::NewWindowResponse;
+use tauri::{DragDropEvent, Emitter, Manager, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, FilePath};
 use tracing_appender::non_blocking::WorkerGuard;
+use vc_core::error::ErrorKind;
+use vc_core::media::{MediaInfo, VIDEO_EXTENSIONS};
 use vc_core::settings::Settings;
 use vc_ffmpeg::error::FfmpegError;
+use vc_ffmpeg::job::CancelToken;
 use vc_ffmpeg::locate::{locate, SearchEnv, Tool, Toolchain};
-use vc_ffmpeg::run::SystemRunner;
+use vc_ffmpeg::probe::{probe, PROBE_TIMEOUT};
+use vc_ffmpeg::run::{Runner, SystemRunner};
+use vc_ffmpeg::thumbnail::Thumbnails;
 
+use crate::chosen::ChosenPaths;
 use crate::error::CommandError;
+use crate::guard::is_app_url;
+use crate::import::Expanded;
+use crate::keyed_worker::KeyedWorker;
+use crate::preview::{PreviewKind, PreviewSource, ProxyFailed, ProxyProgress, ProxyReady};
+use crate::proxy_queue::ProxyQueue;
 use crate::settings_store::SettingsStore;
+use crate::thumbnails::{ThumbnailsFailed, ThumbnailsReady};
+use crate::toolchain::ToolchainCache;
 
+pub mod chosen;
+pub mod cover;
 pub mod error;
+pub mod guard;
+pub mod import;
+pub mod keyed_worker;
 pub mod logging;
+pub mod preview;
+pub mod proxy_queue;
 pub mod settings_store;
+pub mod thumbnails;
+pub mod toolchain;
 
 /// What the UI shows about the running app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -122,22 +148,457 @@ fn find_ffmpeg(settings: &Settings) -> Result<Toolchain, FfmpegError> {
     found
 }
 
-/// Reports which FFmpeg the app uses, or why it cannot use one.
-///
-/// The check starts the programs, so it runs on a blocking thread and not on the one that
-/// serves commands.
-#[tauri::command]
-async fn ffmpeg_status(
-    store: tauri::State<'_, SettingsStore>,
-) -> Result<FfmpegStatus, CommandError> {
-    let settings = store.get();
-    let found = tauri::async_runtime::spawn_blocking(move || find_ffmpeg(&settings))
+/// Runs `work` on a blocking thread and not on the one that serves commands. `what` names the
+/// work for the message shown if it panics.
+async fn blocking<T: Send + 'static>(
+    what: &'static str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, CommandError> {
+    tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|error| {
-            CommandError::internal("The FFmpeg check stopped unexpectedly.")
+            CommandError::internal(format!("{what} stopped unexpectedly."))
                 .with_detail(error.to_string())
-        })?;
+        })
+}
+
+/// Reports which FFmpeg the app uses, or why it cannot use one.
+///
+/// This is the fresh check: it always searches again, and what it finds is what the app then
+/// uses. The check starts the programs, so it runs on a blocking thread.
+#[tauri::command]
+async fn ffmpeg_status(app: tauri::AppHandle) -> Result<FfmpegStatus, CommandError> {
+    let found = blocking("The FFmpeg check", move || {
+        check_with(&app.state::<ToolchainCache>(), || {
+            find_ffmpeg(&app.state::<SettingsStore>().get())
+        })
+    })
+    .await?;
     Ok(found?.into())
+}
+
+/// Searches for FFmpeg afresh with `locate` and remembers what it finds in `cache`.
+fn check_with(
+    cache: &ToolchainCache,
+    locate: impl FnOnce() -> Result<Toolchain, FfmpegError>,
+) -> Result<Toolchain, FfmpegError> {
+    // INVARIANT: forget, then search through the cache, so that the settings are read
+    // under its lock as in `probe_file`. A check that ran past a settings change would
+    // otherwise put the FFmpeg of the old folder back. A file probed between the two
+    // steps may do the search instead; it read the same settings.
+    cache.clear();
+    cache.get_or_locate(locate)
+}
+
+/// Lets the user choose files with the system dialog. Nothing is chosen when they cancel.
+#[tauri::command]
+async fn pick_files(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Vec<String>, CommandError> {
+    blocking("The file dialog", move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Add files")
+            .add_filter("Video", &VIDEO_EXTENSIONS)
+            .add_filter("All files", &["*"])
+            .blocking_pick_files();
+        remember_picked(&app, picked)
+    })
+    .await
+}
+
+/// Lets the user choose folders with the system dialog. Nothing is chosen when they cancel.
+#[tauri::command]
+async fn pick_folders(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Vec<String>, CommandError> {
+    blocking("The folder dialog", move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Add folder")
+            .blocking_pick_folders();
+        remember_picked(&app, picked)
+    })
+    .await
+}
+
+/// Lets the commands use what the user picked, and returns it as the text the UI gets.
+fn remember_picked(app: &tauri::AppHandle, picked: Option<Vec<FilePath>>) -> Vec<String> {
+    let paths: Vec<PathBuf> = picked
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|path| path.into_path().ok())
+        .collect();
+    app.state::<ChosenPaths>().add(paths.iter().cloned());
+    // A name that is no text cannot be sent to the UI, nor handed to FFmpeg.
+    let texts = paths.iter().filter_map(|path| path.to_str());
+    texts.map(str::to_owned).collect()
+}
+
+/// Turns the files and folders the user dropped or picked into the list of files to read.
+/// A large folder takes a while to search, so this runs on a blocking thread.
+#[tauri::command]
+async fn expand_paths(
+    chosen: tauri::State<'_, ChosenPaths>,
+    paths: Vec<String>,
+) -> Result<Expanded, CommandError> {
+    paths.iter().try_for_each(|path| chosen.check(path))?;
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    blocking("The search for files", move || import::expand_paths(&paths)).await?
+}
+
+/// Probes `path` with the cached toolchain, locating FFmpeg first if needed.
+fn probe_with(
+    cache: &ToolchainCache,
+    locate: impl FnOnce() -> Result<Toolchain, FfmpegError>,
+    runner: &dyn Runner,
+    path: &Path,
+) -> Result<MediaInfo, CommandError> {
+    let toolchain = cache.get_or_locate(locate)?;
+    Ok(probe(&toolchain.ffprobe.path, runner, path)?)
+}
+
+/// Reads what the file at `path` holds: its container, streams, tags and chapters.
+///
+/// One call runs ffprobe once, on a blocking thread. The UI limits how many it has in flight.
+#[tauri::command]
+async fn probe_file(app: tauri::AppHandle, path: String) -> Result<MediaInfo, CommandError> {
+    app.state::<ChosenPaths>().check(&path)?;
+    blocking("Reading the file", move || {
+        let runner = SystemRunner {
+            timeout: PROBE_TIMEOUT,
+        };
+        probe_with(
+            &app.state::<ToolchainCache>(),
+            // INVARIANT: the settings are read while the cache is locked, and
+            // `update_settings` forgets the toolchain only after it stored new ones. Read
+            // earlier, a probe could put the FFmpeg of the old folder back into the cache.
+            || find_ffmpeg(&app.state::<SettingsStore>().get()),
+            &runner,
+            Path::new(&path),
+        )
+        .inspect_err(warn_kind("A file could not be read"))
+    })
+    .await?
+}
+
+/// Logs a failure as `what` with the kind of the error, and nothing else of it.
+///
+/// Not the path: it usually holds the account name, and logs get attached to bug reports. The
+/// message and the detail name the file too, so they stay out as well.
+fn warn_kind(what: &'static str) -> impl Fn(&CommandError) {
+    move |error| tracing::warn!(kind = error.kind.as_str(), "{what}")
+}
+
+/// The worker that makes thumbnails and the small copies of covers, one file at a time.
+struct ThumbnailWorker(KeyedWorker<SmallPicture>);
+
+/// What the thumbnail worker is asked for.
+enum SmallPicture {
+    /// The thumbnails of the file that is the piece's key.
+    Thumbnails { duration: Option<f64> },
+    /// The small copy of `cover`. The path of the copy goes to `reply`, or nothing when there
+    /// is none.
+    Cover {
+        cover: PathBuf,
+        reply: tauri::async_runtime::Sender<Option<PathBuf>>,
+    },
+}
+
+/// Starts the thumbnail worker. It answers through events, since the work outlives the
+/// command that asked for it.
+fn start_thumbnail_worker(app: &tauri::App) {
+    let handle = app.handle().clone();
+    let worker = KeyedWorker::start("thumbnails", move |path, wanted, cancel| {
+        let duration = match wanted {
+            SmallPicture::Thumbnails { duration } => duration,
+            SmallPicture::Cover { cover, reply } => {
+                let made = make_small_cover(&handle, &cover, cancel)
+                    .inspect_err(warn_kind("A small cover could not be made"));
+                // Room for the one answer, so it fails only when nobody waits for it any more.
+                let _ = reply.try_send(made.unwrap_or_default());
+                return;
+            }
+        };
+        let made = make_thumbnails(&handle, Path::new(path), duration, cancel);
+        let sent = match made {
+            // Cancelled: the UI no longer has the file and wants no answer.
+            Ok(None) => Ok(()),
+            Ok(Some(found)) => handle.emit(
+                thumbnails::READY_EVENT,
+                ThumbnailsReady {
+                    path: path.to_owned(),
+                    poster: found.poster.to_string_lossy().into_owned(),
+                    strip: found
+                        .strip
+                        .iter()
+                        .map(|frame| frame.to_string_lossy().into_owned())
+                        .collect(),
+                },
+            ),
+            Err(error) => {
+                warn_kind("Thumbnails could not be made")(&error);
+                handle.emit(
+                    thumbnails::FAILED_EVENT,
+                    ThumbnailsFailed {
+                        path: path.to_owned(),
+                        error,
+                    },
+                )
+            }
+        };
+        if let Err(error) = sent {
+            tracing::warn!("The UI could not be told about thumbnails: {error}");
+        }
+    });
+    app.manage(ThumbnailWorker(worker));
+}
+
+/// Makes or finds the thumbnails of `source` in the app's cache directory.
+fn make_thumbnails(
+    app: &tauri::AppHandle,
+    source: &Path,
+    duration: Option<f64>,
+    cancel: &CancelToken,
+) -> Result<Option<Thumbnails>, CommandError> {
+    let toolchain = toolchain(app)?;
+    thumbnails::make(
+        &cache_dir(app)?,
+        &toolchain.ffmpeg.path,
+        source,
+        duration,
+        cancel,
+    )
+}
+
+/// Makes or finds the small copy of `cover` in the app's cache directory, beside the
+/// thumbnails: in a folder of its own, named as those are.
+fn make_small_cover(
+    app: &tauri::AppHandle,
+    cover: &Path,
+    cancel: &CancelToken,
+) -> Result<Option<PathBuf>, CommandError> {
+    let toolchain = toolchain(app)?;
+    let dir = thumbnails::thumbs_dir(&cache_dir(app)?, cover)?;
+    Ok(vc_ffmpeg::cover::small_cover(
+        &toolchain.ffmpeg.path,
+        cover,
+        &dir,
+        cancel,
+    )?)
+}
+
+/// The app's cache directory, where thumbnails and proxies live.
+fn cache_dir(app: &tauri::AppHandle) -> Result<PathBuf, CommandError> {
+    app.path().app_cache_dir().map_err(|error| {
+        CommandError::new(ErrorKind::Io, "The app has no cache folder for previews.")
+            .with_detail(error.to_string())
+    })
+}
+
+/// The FFmpeg the app uses, located now if it was not before.
+fn toolchain(app: &tauri::AppHandle) -> Result<Toolchain, CommandError> {
+    Ok(app
+        .state::<ToolchainCache>()
+        // INVARIANT: the settings are read under the cache lock; see `probe_file`.
+        .get_or_locate(|| find_ffmpeg(&app.state::<SettingsStore>().get()))?)
+}
+
+/// The worker that makes preview proxies, one file at a time. Its payload is what the file
+/// holds. It is apart from the thumbnail worker, so that a proxy, which takes minutes for a
+/// film, does not keep the Library's pictures waiting.
+struct ProxyWorker(ProxyQueue<MediaInfo>);
+
+/// Starts the proxy worker. Like the thumbnail worker it answers through events.
+fn start_proxy_worker(app: &tauri::App) {
+    let handle = app.handle().clone();
+    let worker = KeyedWorker::start("proxies", move |path, media, cancel| {
+        let told = |sent: tauri::Result<()>| {
+            if let Err(error) = sent {
+                tracing::warn!("The UI could not be told about a preview: {error}");
+            }
+        };
+        let mut on_progress = |fraction: f64| {
+            told(handle.emit(
+                preview::PROGRESS_EVENT,
+                ProxyProgress {
+                    path: path.to_owned(),
+                    fraction,
+                },
+            ));
+        };
+        match build_proxy(&handle, Path::new(path), &media, cancel, &mut on_progress) {
+            // Cancelled: the UI no longer shows the file and wants no answer.
+            Ok(None) => {}
+            Ok(Some(file)) => told(handle.emit(
+                preview::READY_EVENT,
+                ProxyReady {
+                    path: path.to_owned(),
+                    file: file.to_string_lossy().into_owned(),
+                },
+            )),
+            Err(error) => {
+                warn_kind("A preview could not be made")(&error);
+                told(handle.emit(
+                    preview::FAILED_EVENT,
+                    ProxyFailed {
+                        path: path.to_owned(),
+                        error,
+                    },
+                ));
+            }
+        }
+    });
+    app.manage(ProxyWorker(ProxyQueue::new(worker)));
+}
+
+/// Makes the proxy of `source` in the app's cache directory.
+fn build_proxy(
+    app: &tauri::AppHandle,
+    source: &Path,
+    media: &MediaInfo,
+    cancel: &CancelToken,
+    on_progress: &mut dyn FnMut(f64),
+) -> Result<Option<PathBuf>, CommandError> {
+    let out = preview::proxy_file(&cache_dir(app)?, source)?;
+    let stamp = thumbnails::stamp_of(source)?;
+    let toolchain = toolchain(app)?;
+    Ok(vc_ffmpeg::proxy::build(
+        (&toolchain).into(),
+        source,
+        media,
+        &out,
+        &stamp,
+        cancel,
+        on_progress,
+    )?)
+}
+
+/// Says what the player shall play for the file at `path`: the file itself, its proxy from
+/// the cache, or nothing yet while a proxy is made in the background. In the last case
+/// `proxy://progress` events follow, and then `proxy://ready` or `proxy://failed`.
+///
+/// The file is read again here and not taken from the UI, so that the decision and the proxy
+/// rest on what is on disk now.
+#[tauri::command]
+async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSource, CommandError> {
+    app.state::<ChosenPaths>().check(&path)?;
+    blocking("Opening the preview", move || {
+        let source = Path::new(&path);
+        let runner = SystemRunner {
+            timeout: PROBE_TIMEOUT,
+        };
+        let media = probe(&toolchain(&app)?.ffprobe.path, &runner, source)?;
+        let mut found = preview::source_for(&cache_dir(&app)?, source, &media)?;
+        match (found.kind, &found.path) {
+            // Apart from what was dropped, the webview may load files of the cache only. A file
+            // that is played as it is is let in here, this one file, until the app ends.
+            (PreviewKind::Direct, _) => {
+                app.asset_protocol_scope()
+                    .allow_file(source)
+                    .map_err(|error| {
+                        CommandError::internal("The file could not be opened for the preview.")
+                            .with_detail(error.to_string())
+                    })?;
+            }
+            (PreviewKind::Proxy, None) => {
+                let ticket = app.state::<ProxyWorker>().0.request(path.clone(), media);
+                found.ticket = Some(ticket);
+            }
+            (PreviewKind::Proxy, Some(_)) => {}
+        }
+        Ok(found)
+    })
+    .await?
+    .inspect_err(warn_kind("A preview could not be opened"))
+}
+
+/// Looks for a cover picture beside the file at `path` (`cover.jpg` and the like) and returns
+/// its path, or nothing when the folder has none. The picture is let into the asset
+/// protocol's scope, that one file, so that the webview can show it.
+#[tauri::command]
+async fn find_cover(app: tauri::AppHandle, path: String) -> Result<Option<String>, CommandError> {
+    app.state::<ChosenPaths>().check(&path)?;
+    blocking("The search for a cover", move || {
+        let Some(found) = cover::find_cover(Path::new(&path)) else {
+            return Ok(None);
+        };
+        app.asset_protocol_scope()
+            .allow_file(&found)
+            .map_err(|error| {
+                CommandError::internal("The cover could not be opened.")
+                    .with_detail(error.to_string())
+            })?;
+        Ok(Some(found.to_string_lossy().into_owned()))
+    })
+    .await?
+}
+
+/// Makes a small copy of the cover picture beside the file at `path`, for the Library's rows,
+/// and returns its path: nothing when there is no cover, or it is no picture FFmpeg can read.
+///
+/// The answer comes when the thumbnail worker gets to it, which may take a while.
+#[tauri::command]
+async fn small_cover(app: tauri::AppHandle, path: String) -> Result<Option<String>, CommandError> {
+    /// Tells the pieces of the worker apart: each has an answer of its own to give.
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    app.state::<ChosenPaths>().check(&path)?;
+    let cover = blocking("The search for a cover", move || {
+        cover::find_cover(Path::new(&path))
+    });
+    let Some(cover) = cover.await? else {
+        return Ok(None);
+    };
+    let (reply, mut answer) = tauri::async_runtime::channel(1);
+    // No path, so it is no file's thumbnails.
+    let key = format!("cover {}", ASKED.fetch_add(1, Ordering::Relaxed));
+    app.state::<ThumbnailWorker>()
+        .0
+        .submit(key, SmallPicture::Cover { cover, reply });
+    // Nothing comes when the worker refuses the piece, or drops it as the app exits.
+    let copy = answer.recv().await.flatten();
+    Ok(copy.map(|copy| copy.to_string_lossy().into_owned()))
+}
+
+/// Says that the opening of `path` that got `ticket` no longer wants the proxy. Unless the file
+/// was opened again since, work on it stops and nothing is left in the cache.
+#[tauri::command]
+fn cancel_preview(worker: tauri::State<'_, ProxyWorker>, path: String, ticket: u64) {
+    worker.0.cancel(&path, ticket);
+}
+
+/// Asks for the poster and the thumbnail strip of the file at `path`. `duration` is its
+/// length in seconds, as the probe reported it.
+///
+/// Returns at once. The pictures are made in the background, one file at a time and at low
+/// priority, and the answer comes as a `thumbnails://ready` or `thumbnails://failed` event.
+/// Asking again for a file that is waiting or in work changes nothing. No event follows a
+/// request that finds the queue full; its file keeps the placeholder.
+// A plain command, unlike `get_settings`: queueing takes a short lock and never waits for the
+// work, so the main thread is not held up. The same goes for `cancel_thumbnails`.
+#[tauri::command]
+fn request_thumbnails(
+    chosen: tauri::State<'_, ChosenPaths>,
+    worker: tauri::State<'_, ThumbnailWorker>,
+    path: String,
+    duration: Option<f64>,
+) -> Result<(), CommandError> {
+    chosen.check(&path)?;
+    worker.0.submit(path, SmallPicture::Thumbnails { duration });
+    Ok(())
+}
+
+/// Says that the thumbnails of the file at `path` are no longer wanted. Work on them stops;
+/// no event follows.
+#[tauri::command]
+fn cancel_thumbnails(worker: tauri::State<'_, ThumbnailWorker>, path: String) {
+    worker.0.cancel(&path);
 }
 
 /// Returns the user's settings.
@@ -153,6 +614,7 @@ fn get_settings(store: tauri::State<'_, SettingsStore>) -> Settings {
 #[tauri::command(async)]
 fn update_settings(
     store: tauri::State<'_, SettingsStore>,
+    cache: tauri::State<'_, ToolchainCache>,
     settings: Settings,
 ) -> Result<Settings, CommandError> {
     let stored = store.update(settings).inspect_err(|error| {
@@ -163,6 +625,9 @@ fn update_settings(
             error.message
         );
     })?;
+    // The FFmpeg folder may be what changed; the next use searches again either way.
+    // INVARIANT: only after the new settings are stored, never before; see `probe_file`.
+    cache.clear();
     // Folder paths usually hold the account name, and logs get attached to bug reports.
     tracing::info!(
         ffmpeg_dir_set = stored.ffmpeg_dir.is_some(),
@@ -220,6 +685,61 @@ fn start_logging(app: &tauri::App) {
     }
 }
 
+/// Ends the work of both workers, so that their FFmpeg does not outlive the app and no
+/// unfinished file stays in the cache. A piece that does not stop is not waited for: the app
+/// must exit.
+fn stop_background_work(app: &tauri::AppHandle) {
+    /// For both together.
+    const LIMIT: Duration = Duration::from_secs(2);
+    // Not there when the app exits because it could not start.
+    let thumbnails = app.try_state::<ThumbnailWorker>();
+    let proxies = app.try_state::<ProxyWorker>();
+    let until = Instant::now() + LIMIT;
+    // INVARIANT: told before the first wait, so that both stop at the same time.
+    if let Some(proxies) = &proxies {
+        proxies.0.close();
+    }
+    let left = || until.saturating_duration_since(Instant::now());
+    let ended = thumbnails.is_none_or(|worker| worker.0.shutdown(left()))
+        & proxies.is_none_or(|worker| worker.0.shutdown(left()));
+    if !ended {
+        tracing::warn!("Background work did not stop before the app exited");
+    }
+}
+
+/// Opens the main window as `tauri.conf.json` describes it.
+///
+/// It is opened here and not by Tauri (`"create": false`), because only here can it be kept from
+/// leaving the app's own pages and from opening further windows; see [`guard`].
+fn open_window(app: &tauri::App) -> tauri::Result<()> {
+    let config = app.config();
+    // A release carries the address from tauri.conf.json too, but there it is not the app's.
+    let dev_url = config.build.dev_url.clone().filter(|_| tauri::is_dev());
+    let window = config
+        .app
+        .windows
+        .first()
+        .expect("tauri.conf.json describes a window");
+    let mut builder = WebviewWindowBuilder::from_config(app, window)?
+        .on_navigation(move |url| {
+            let stays = is_app_url(url, dev_url.as_ref(), cfg!(windows));
+            if !stays {
+                // Not the address: what it carries may be what was to be sent out.
+                tracing::warn!("The window was kept from leaving the app");
+            }
+            stays
+        })
+        .on_new_window(|_, _| NewWindowResponse::Deny);
+    // WebView2 and WebKitGTK save a download without asking, and it is no navigation: a page
+    // could put an `ffmpeg.exe` of its own on the disk. On macOS wry refuses a download before
+    // its request is sent, but only as long as there is no handler.
+    if !cfg!(target_os = "macos") {
+        builder = builder.on_download(|_, _| false);
+    }
+    builder.build()?;
+    Ok(())
+}
+
 /// Starts the app and blocks until its last window closes.
 ///
 /// # Panics
@@ -227,23 +747,51 @@ fn start_logging(app: &tauri::App) {
 /// Panics when the Tauri runtime cannot start, for example without a display.
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(ToolchainCache::default())
+        .manage(ChosenPaths::default())
+        // The window's own event, which the webview cannot send. Tauri tells the UI of the drop
+        // just before it calls this, but the UI's request for the files comes through the same
+        // event loop, so only after this is done.
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                window.state::<ChosenPaths>().add(paths.iter().cloned());
+            }
+        })
         .setup(|app| {
             // Logging first, so that what the settings have to report is recorded.
             start_logging(app);
             load_settings(app);
+            start_thumbnail_worker(app);
+            start_proxy_worker(app);
+            // INVARIANT: the window comes last. Its page calls commands, and those need the state
+            // that the steps above manage.
+            open_window(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
             ffmpeg_status,
             get_settings,
-            update_settings
+            update_settings,
+            pick_files,
+            pick_folders,
+            expand_paths,
+            probe_file,
+            request_thumbnails,
+            cancel_thumbnails,
+            open_preview,
+            cancel_preview,
+            find_cover,
+            small_cover
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Video Converter")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 tracing::info!("Video Converter exits");
+                // INVARIANT: before the log is closed, since what is stopped may still log.
+                stop_background_work(app);
                 if let Some(log) = app.try_state::<LogGuard>() {
                     // A poisoned lock still holds the guard; flushing matters more than the panic.
                     drop(log.0.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -262,10 +810,52 @@ mod tests {
     //!    bundled folder and `PATH` pass through: every field of `ffmpeg_search(..)`.
     //! 4. Without an FFmpeg folder in the settings the settings step is skipped: `settings_dir`,
     //!    `bundled_dir`, `path_dirs`.
+    //!
+    //! `probe_with` (no real FFmpeg; `FakeRunner` answers with a committed ffprobe sample)
+    //! 5. A file is read with the ffprobe of the located toolchain: programs run, the returned
+    //!    `MediaInfo`, number of `locate` runs.
+    //! 6. A second file is read without locating FFmpeg again: number of `locate` runs, programs
+    //!    run.
+    //! 7. A failed search for FFmpeg comes back as its error kind and message, and nothing is
+    //!    run: `kind`, `message`, programs run.
+    //! 8. A file ffprobe cannot read comes back as `media_unreadable` with ffprobe's complaint as
+    //!    detail: `kind`, `detail`.
+    //!
+    //! `warn_kind` (what `probe_file` and `open_preview` log when they fail; issue #102),
+    //! through the app's JSON log subscriber writing into memory
+    //! 9. A failure is logged as one WARN line with the error's kind by its wire name and the
+    //!    given message, for the kinds and messages of both commands: number of lines, `level`,
+    //!    `fields.kind`, `fields.message`.
+    //! 10. The log line carries no path: an error whose message and detail name
+    //!     `/Users/alice/Films/secret.mkv` logs a line that contains neither `alice` nor
+    //!     `secret.mkv`, nor the error's message or detail.
+    //!
+    //! `check_with` and `probe_with` over the `ToolchainCache` (a failed search is remembered for
+    //! `toolchain::FAILURE_MEMORY`; issue #79)
+    //! 11. A fresh check searches again, and what it finds is used afterwards: the checked and
+    //!     the used `Toolchain`, number of `locate` runs.
+    //! 12. A fresh check that fails forgets the toolchain found before: the next use gets the
+    //!     check's failure, not the old toolchain, without searching again: error kind, number of
+    //!     `locate` runs.
+    //! 13. Three files read right after a failed search do not search again: number of `locate`
+    //!     runs, `kind` of each of the three errors, programs run.
+    //! 14. A fresh check right after a failed search searches again, and what it finds is used
+    //!     afterwards: the checked and the used `Toolchain`, number of `locate` runs.
 
     use super::*;
-    use serde_json::json;
+    use crate::toolchain::ToolchainCache;
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tempfile::TempDir;
+    use vc_core::error::ErrorKind;
     use vc_ffmpeg::locate::Source;
+    use vc_ffmpeg::probe::parse_probe;
+    use vc_ffmpeg::run::{Output, Runner};
+
+    const MP4_H264_AAC: &str = include_str!("../../tests/fixtures/ffprobe/mp4-h264-aac.json");
 
     #[test]
     fn app_info_reports_the_crate_version() {
@@ -286,6 +876,7 @@ mod tests {
                 path: PathBuf::from("/usr/bin/ffprobe"),
                 version: "9.1".to_string(),
             },
+            tone_mapping: false,
         };
 
         let status = FfmpegStatus::from(toolchain);
@@ -342,5 +933,308 @@ mod tests {
                 path_dirs: SearchEnv::path_dirs_from(None, true),
             }
         );
+    }
+
+    /// Answers every run the same way and records which programs were run.
+    struct FakeRunner {
+        /// `Ok(stdout)` exits 0 printing it; `Err(stderr)` exits 1 printing that.
+        reply: Result<&'static str, &'static str>,
+        programs: Mutex<Vec<PathBuf>>,
+    }
+
+    impl FakeRunner {
+        fn new(reply: Result<&'static str, &'static str>) -> Self {
+            Self {
+                reply,
+                programs: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn programs_run(&self) -> Vec<PathBuf> {
+            self.programs.lock().unwrap().clone()
+        }
+    }
+
+    impl Runner for FakeRunner {
+        fn run(&self, program: &Path, _args: &[&str]) -> io::Result<Output> {
+            self.programs.lock().unwrap().push(program.to_owned());
+            Ok(match self.reply {
+                Ok(stdout) => Output {
+                    success: true,
+                    stdout: stdout.to_owned(),
+                    stderr: String::new(),
+                },
+                Err(stderr) => Output {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: stderr.to_owned(),
+                },
+            })
+        }
+    }
+
+    /// The toolchain `locate` finds: an ffprobe that is not the one on `PATH`, so that running
+    /// it proves the located one was used.
+    fn located() -> Toolchain {
+        let dir = std::env::temp_dir().join("located-ffmpeg");
+        Toolchain {
+            source: Source::Settings,
+            ffmpeg: Tool {
+                path: dir.join("ffmpeg"),
+                version: "9.1".to_string(),
+            },
+            ffprobe: Tool {
+                path: dir.join("ffprobe"),
+                version: "9.1".to_string(),
+            },
+            tone_mapping: false,
+        }
+    }
+
+    /// A folder holding a file `name` that is not really a video; ffprobe is faked.
+    fn source_file(name: &str) -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        fs::write(&path, b"not really a video").unwrap();
+        (dir, path)
+    }
+
+    fn counting(runs: &AtomicUsize) -> impl FnOnce() -> Result<Toolchain, FfmpegError> + '_ {
+        move || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(located())
+        }
+    }
+
+    /// A `locate` that counts its runs and finds no FFmpeg.
+    fn counting_not_found(
+        runs: &AtomicUsize,
+    ) -> impl FnOnce() -> Result<Toolchain, FfmpegError> + '_ {
+        move || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Err(FfmpegError::NotFound {
+                settings_dir: None,
+                searched: vec![PathBuf::from("/usr/bin")],
+            })
+        }
+    }
+
+    #[test]
+    fn a_fresh_check_searches_again_and_what_it_finds_is_used_afterwards() {
+        let cache = ToolchainCache::default();
+        let runs = AtomicUsize::new(0);
+        cache.get_or_locate(counting(&runs)).unwrap();
+
+        let checked = check_with(&cache, counting(&runs)).unwrap();
+        let used = cache.get_or_locate(counting(&runs)).unwrap();
+
+        assert_eq!(checked, located());
+        assert_eq!(used, located());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_fresh_check_that_fails_forgets_the_toolchain_found_before() {
+        let cache = ToolchainCache::default();
+        let runs = AtomicUsize::new(0);
+        cache.get_or_locate(counting(&runs)).unwrap();
+
+        let error = check_with(&cache, counting_not_found(&runs)).expect_err("nothing found");
+        // Right after the check: its failure is remembered, the toolchain before it is gone.
+        let next = cache.get_or_locate(counting(&runs));
+
+        assert_eq!(error.kind(), ErrorKind::FfmpegNotFound);
+        assert_eq!(
+            next.map_err(|error| error.kind()),
+            Err(ErrorKind::FfmpegNotFound)
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "searched after the check");
+    }
+
+    #[test]
+    fn three_files_read_right_after_a_failed_search_do_not_search_again() {
+        let files = [
+            source_file("first.mp4"),
+            source_file("second.mp4"),
+            source_file("third.mp4"),
+        ];
+        let cache = ToolchainCache::default();
+        let runner = FakeRunner::new(Ok(MP4_H264_AAC));
+        let runs = AtomicUsize::new(0);
+
+        let kinds: Vec<ErrorKind> = files
+            .iter()
+            .map(|(_dir, path)| {
+                probe_with(&cache, counting_not_found(&runs), &runner, path)
+                    .expect_err("no FFmpeg")
+                    .kind
+            })
+            .collect();
+
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "searched again");
+        assert_eq!(kinds, [ErrorKind::FfmpegNotFound; 3]);
+        assert_eq!(runner.programs_run(), Vec::<PathBuf>::new(), "programs run");
+    }
+
+    #[test]
+    fn a_fresh_check_right_after_a_failed_search_searches_again() {
+        let cache = ToolchainCache::default();
+        let runs = AtomicUsize::new(0);
+        cache
+            .get_or_locate(counting_not_found(&runs))
+            .expect_err("nothing found");
+
+        let checked = check_with(&cache, counting(&runs)).unwrap();
+        let used = cache.get_or_locate(counting(&runs)).unwrap();
+
+        assert_eq!(checked, located());
+        assert_eq!(used, located());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_file_is_read_with_the_ffprobe_of_the_located_toolchain() {
+        let (_dir, path) = source_file("film.mp4");
+        let cache = ToolchainCache::default();
+        let runner = FakeRunner::new(Ok(MP4_H264_AAC));
+        let runs = AtomicUsize::new(0);
+
+        let info = probe_with(&cache, counting(&runs), &runner, &path)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+
+        assert_eq!(runner.programs_run(), [located().ffprobe.path]);
+        assert_eq!(info, parse_probe(&path, MP4_H264_AAC).unwrap());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_second_file_is_read_without_locating_ffmpeg_again() {
+        let (_dir, first) = source_file("first.mp4");
+        let (_other, second) = source_file("second.mp4");
+        let cache = ToolchainCache::default();
+        let runner = FakeRunner::new(Ok(MP4_H264_AAC));
+        let runs = AtomicUsize::new(0);
+        probe_with(&cache, counting(&runs), &runner, &first).unwrap();
+
+        probe_with(&cache, counting(&runs), &runner, &second).unwrap();
+
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "located again");
+        assert_eq!(
+            runner.programs_run(),
+            [located().ffprobe.path, located().ffprobe.path]
+        );
+    }
+
+    #[test]
+    fn a_failed_search_for_ffmpeg_comes_back_as_its_kind_and_nothing_is_run() {
+        let (_dir, path) = source_file("film.mp4");
+        let cache = ToolchainCache::default();
+        let runner = FakeRunner::new(Ok(MP4_H264_AAC));
+        let searched = FfmpegError::NotFound {
+            settings_dir: None,
+            searched: vec![PathBuf::from("/usr/bin")],
+        };
+        let message = searched.to_string();
+
+        let error = probe_with(&cache, || Err(searched), &runner, &path).expect_err("no FFmpeg");
+
+        assert_eq!(error.kind, ErrorKind::FfmpegNotFound);
+        assert_eq!(error.message, message);
+        assert_eq!(runner.programs_run(), Vec::<PathBuf>::new(), "programs run");
+    }
+
+    #[test]
+    fn a_file_ffprobe_cannot_read_is_media_unreadable_with_its_complaint_as_detail() {
+        let (_dir, path) = source_file("film.mp4");
+        let cache = ToolchainCache::default();
+        let runner = FakeRunner::new(Err("moov atom not found\n"));
+
+        let error = probe_with(&cache, || Ok(located()), &runner, &path).expect_err("unreadable");
+
+        assert_eq!(error.kind, ErrorKind::MediaUnreadable);
+        assert_eq!(error.detail.as_deref(), Some("moov atom not found"));
+    }
+
+    // ----- warn_kind -----
+
+    /// What a subscriber wrote, shared with the test.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The lines that `log` writes through the app's log subscriber.
+    fn logged(log: impl FnOnce()) -> Vec<String> {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        tracing::subscriber::with_default(logging::subscriber(move || writer.clone()), log);
+        let bytes = captured.0.lock().unwrap().clone();
+        String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const SECRET_PATH: &str = "/Users/alice/Films/secret.mkv";
+
+    /// An error that names the user's file in its message and its detail, as ffprobe's do.
+    fn error_naming_the_file(kind: ErrorKind) -> CommandError {
+        CommandError::new(kind, format!("\"{SECRET_PATH}\" could not be read."))
+            .with_detail(format!("{SECRET_PATH}: moov atom not found"))
+    }
+
+    #[test]
+    fn a_failure_is_logged_as_one_warn_line_with_its_kind_and_the_given_message() {
+        let cases = [
+            (
+                ErrorKind::MediaUnreadable,
+                "media_unreadable",
+                "A preview could not be opened",
+            ),
+            (
+                ErrorKind::FfmpegNotFound,
+                "ffmpeg_not_found",
+                "A file could not be read",
+            ),
+        ];
+        for (kind, wire_name, message) in cases {
+            let error = error_naming_the_file(kind);
+
+            let lines = logged(|| warn_kind(message)(&error));
+
+            assert_eq!(lines.len(), 1, "{message}: {lines:?}");
+            let line: Value = serde_json::from_str(&lines[0]).unwrap();
+            assert_eq!(line["level"], json!("WARN"), "{line}");
+            assert_eq!(line["fields"]["kind"], json!(wire_name), "{line}");
+            assert_eq!(line["fields"]["message"], json!(message), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_log_line_of_a_failure_carries_no_path() {
+        let error = error_naming_the_file(ErrorKind::MediaUnreadable);
+
+        let lines = logged(|| warn_kind("A preview could not be opened")(&error));
+
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        for leak in [
+            "alice",
+            "secret.mkv",
+            "moov atom not found",
+            "could not be read.",
+        ] {
+            assert!(!line.contains(leak), "{leak:?} in {line}");
+        }
     }
 }

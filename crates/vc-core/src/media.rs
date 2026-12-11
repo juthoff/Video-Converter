@@ -4,7 +4,57 @@
 //! `ui/src/backend.ts` mirrors it. Names follow ffprobe (`yuv420p`, `5.1(side)`, `hvc1`) so that
 //! a value can be looked up; turning them into plain language is the UI's job.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
+
+/// The file extensions a folder is searched for when it is imported, lower case and without
+/// the dot. A file the user picks by itself is read whatever its name; this list only keeps a
+/// folder's pictures, subtitles and notes out of the library. It is also the file dialog's
+/// filter.
+pub const VIDEO_EXTENSIONS: [&str; 17] = [
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "mts",
+    "vob", "3gp", "ogv", "mxf",
+];
+
+/// Whether `path` is named like a video file, by [`VIDEO_EXTENSIONS`] in any letter case.
+pub fn has_video_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            VIDEO_EXTENSIONS
+                .iter()
+                .any(|video| extension.eq_ignore_ascii_case(video))
+        })
+}
+
+/// The endings of a picture that can be a cover file, lower case and without the dot, in the
+/// order they are preferred when a folder has several.
+pub const COVER_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
+
+/// The file names that make a picture beside a video its cover: `cover` with one of
+/// [`COVER_EXTENSIONS`], in the order they are looked for.
+///
+/// A fixed list of the usual spellings (`cover.jpg`, `Cover.jpg`, `COVER.JPG`, …) and not a
+/// search through the folder: a folder may hold ten thousand files, and the question is asked
+/// once for every video in it. On Windows and macOS the file system ignores the case anyway.
+pub fn cover_file_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for extension in COVER_EXTENSIONS {
+        let upper = extension.to_uppercase();
+        for stem in ["cover", "Cover", "COVER"] {
+            // The lower-case ending first, except for the all-capitals name.
+            let (first, second) = if stem == "COVER" {
+                (upper.as_str(), extension)
+            } else {
+                (extension, upper.as_str())
+            };
+            names.push(format!("{stem}.{first}"));
+            names.push(format!("{stem}.{second}"));
+        }
+    }
+    names
+}
 
 /// Everything the app knows about one media file. Mirrored in `ui/src/backend.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -15,6 +65,10 @@ pub struct MediaInfo {
     pub container: String,
     /// ffprobe's long name for the container, for example `QuickTime / MOV`.
     pub container_name: Option<String>,
+    /// Where the file's timeline starts, in seconds: the zero that FFmpeg counts from. Not sent
+    /// to the UI.
+    #[serde(skip)]
+    pub start_time: Option<f64>,
     /// In seconds.
     pub duration: Option<f64>,
     /// In bytes.
@@ -67,6 +121,9 @@ pub struct Stream {
     pub language: Option<String>,
     /// From the `title` tag.
     pub title: Option<String>,
+    /// Where on the file's timeline the stream starts, in seconds. Not sent to the UI.
+    #[serde(skip)]
+    pub start_time: Option<f64>,
     /// In seconds.
     pub duration: Option<f64>,
     /// In bits per second.
@@ -106,8 +163,32 @@ pub struct VideoProps {
     pub frame_rate: Option<Rational>,
     /// Bits per colour component.
     pub bit_depth: Option<u8>,
+    /// ffprobe's name for how brightness is encoded, for example `bt709`, or `smpte2084` (PQ)
+    /// and `arib-std-b67` (HLG) for HDR. Not sent to the UI.
+    #[serde(skip)]
+    pub color_transfer: Option<String>,
+    /// ffprobe's name for the range of colours, for example `bt709` or the wider `bt2020`. Not
+    /// sent to the UI.
+    #[serde(skip)]
+    pub color_primaries: Option<String>,
     /// The stream is a cover picture, not video to play.
     pub cover_art: bool,
+}
+
+impl VideoProps {
+    /// HDR video: brighter than a normal picture can be, and flat and grey if shown as one.
+    pub fn is_hdr(&self) -> bool {
+        matches!(
+            self.color_transfer.as_deref(),
+            Some("smpte2084" | "arib-std-b67")
+        )
+    }
+
+    /// Whether the colours are those of BT.2020, as in HDR and some UHD video: more than a normal
+    /// picture has, and pale if shown as one.
+    pub fn has_wide_gamut(&self) -> bool {
+        self.color_primaries.as_deref() == Some("bt2020")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,9 +334,18 @@ mod tests {
     //! 10. The bit depth is read from the pixel format name (planar, semi-planar, with alpha,
     //!     grey, little and big endian), and unknown, float, empty or multi-byte names have none
     //!     without panicking: `bit_depth_of_pixel_format()`.
+    //! 11. A folder is searched for exactly the 17 video extensions, lower case, without the dot,
+    //!     each once: `VIDEO_EXTENSIONS`.
+    //! 12. Every listed extension counts as video in any letter case, also behind folders and a
+    //!     name with spaces or non-ASCII letters: `has_video_extension()`.
+    //! 13. Other extensions, no extension, an extension only as part of a longer one (`mp4.part`,
+    //!     `.mp4x`), a trailing dot and a dotted folder name do not count: `has_video_extension()`.
+    //! 14. A name whose extension is not text does not count and does not panic (Unix only):
+    //!     `has_video_extension()`.
 
     use super::*;
     use serde_json::json;
+    use std::path::Path;
 
     fn tag(key: &str, value: &str) -> Tag {
         Tag {
@@ -275,6 +365,7 @@ mod tests {
             language: None,
             title: None,
             duration: None,
+            start_time: None,
             bit_rate: None,
             dispositions: Vec::new(),
             tags: Vec::new(),
@@ -293,6 +384,8 @@ mod tests {
                 pixel_format: Some("yuv420p".to_owned()),
                 frame_rate: Some(Rational { num: 25, den: 1 }),
                 bit_depth: Some(8),
+                color_transfer: None,
+                color_primaries: None,
                 cover_art: false,
             }),
             ..bare(index, StreamKind::Video)
@@ -311,6 +404,8 @@ mod tests {
                 pixel_format: Some("yuvj420p".to_owned()),
                 frame_rate: None,
                 bit_depth: Some(8),
+                color_transfer: None,
+                color_primaries: None,
                 cover_art: true,
             }),
             ..bare(index, StreamKind::Video)
@@ -341,6 +436,7 @@ mod tests {
             container_name: None,
             duration: None,
             size: None,
+            start_time: None,
             bit_rate: None,
             streams,
             tags: Vec::new(),
@@ -364,6 +460,7 @@ mod tests {
             container_name: Some("QuickTime / MOV".to_owned()),
             duration: Some(2.5),
             size: Some(169_753),
+            start_time: None,
             bit_rate: Some(679_012),
             streams: vec![
                 Stream {
@@ -375,6 +472,7 @@ mod tests {
                     language: Some("eng".to_owned()),
                     title: Some("Main".to_owned()),
                     duration: Some(2.5),
+                    start_time: None,
                     bit_rate: Some(599_040),
                     dispositions: vec!["default".to_owned()],
                     tags: vec![tag("language", "eng"), tag("title", "Main")],
@@ -388,6 +486,8 @@ mod tests {
                             den: 1001,
                         }),
                         bit_depth: Some(10),
+                        color_transfer: None,
+                        color_primaries: None,
                         cover_art: false,
                     }),
                     audio: None,
@@ -401,6 +501,7 @@ mod tests {
                     language: Some("deu".to_owned()),
                     title: None,
                     duration: Some(2.5),
+                    start_time: None,
                     bit_rate: Some(128_000),
                     dispositions: Vec::new(),
                     tags: vec![tag("language", "deu")],
@@ -624,5 +725,116 @@ mod tests {
                 "{pixel_format:?}"
             );
         }
+    }
+
+    const EXPECTED_VIDEO_EXTENSIONS: [&str; 17] = [
+        "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts",
+        "mts", "vob", "3gp", "ogv", "mxf",
+    ];
+
+    #[test]
+    fn a_folder_is_searched_for_exactly_the_17_video_extensions() {
+        assert_eq!(VIDEO_EXTENSIONS, EXPECTED_VIDEO_EXTENSIONS);
+        for extension in VIDEO_EXTENSIONS {
+            assert_eq!(extension, extension.to_lowercase(), "lower case");
+            assert!(!extension.contains('.'), "{extension:?} has a dot");
+        }
+        let mut unique = VIDEO_EXTENSIONS.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), VIDEO_EXTENSIONS.len(), "listed twice");
+    }
+
+    #[test]
+    fn a_cover_file_is_named_cover_with_one_of_four_picture_endings() {
+        assert_eq!(COVER_EXTENSIONS, ["jpg", "jpeg", "png", "webp"]);
+        let names = cover_file_names();
+        // The spelling most libraries use comes first; every ending has its spellings.
+        assert_eq!(names[0], "cover.jpg");
+        for expected in [
+            "cover.jpg",
+            "Cover.jpg",
+            "COVER.JPG",
+            "cover.JPG",
+            "cover.jpeg",
+            "cover.png",
+            "Cover.PNG",
+            "cover.webp",
+            "COVER.WEBP",
+        ] {
+            assert!(names.iter().any(|name| name == expected), "{expected}");
+        }
+        assert_eq!(names.len(), 24, "three stems, two cases, four endings");
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "listed twice");
+    }
+
+    #[test]
+    fn cover_file_names_prefer_jpg_and_never_name_a_folder_or_another_file() {
+        let names = cover_file_names();
+        let at = |name: &str| names.iter().position(|listed| listed == name).unwrap();
+        assert!(at("cover.jpg") < at("cover.jpeg"));
+        assert!(at("COVER.JPG") < at("cover.png"));
+        assert!(at("cover.png") < at("cover.webp"));
+        for name in &names {
+            assert!(!name.contains(['/', '\\']), "{name:?} leaves the folder");
+            assert!(name.to_lowercase().starts_with("cover."), "{name:?}");
+        }
+        for other in [
+            "folder.jpg",
+            "poster.jpg",
+            "cover.gif",
+            "cover",
+            "cover.jpg.part",
+        ] {
+            assert!(!names.iter().any(|name| name == other), "{other}");
+        }
+    }
+
+    #[test]
+    fn every_listed_extension_counts_as_video_in_any_letter_case() {
+        for extension in VIDEO_EXTENSIONS {
+            for name in [
+                format!("film.{extension}"),
+                format!("FILM.{}", extension.to_uppercase()),
+                format!("/Users/me/Movies/Holiday 2024/Ünïcødé clip.{extension}"),
+            ] {
+                assert!(has_video_extension(Path::new(&name)), "{name:?}");
+            }
+        }
+        assert!(has_video_extension(Path::new("Film (2020).Mkv")));
+        assert!(has_video_extension(Path::new("archive.tar.mov")));
+    }
+
+    #[test]
+    fn other_or_missing_extensions_do_not_count_as_video() {
+        for name in [
+            "notes.txt",
+            "cover.jpg",
+            "song.mp3",
+            "subtitles.srt",
+            "Makefile",
+            "/Users/me/Movies/mp4",
+            "film.mp4.part",
+            "film.mp4x",
+            "film.",
+            "",
+            "/Users/me/Movies.mp4/readme",
+        ] {
+            assert!(!has_video_extension(Path::new(name)), "{name:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_extension_that_is_not_text_does_not_count() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"/videos/film.mp\xFF"));
+
+        assert!(!has_video_extension(path));
     }
 }

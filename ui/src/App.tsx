@@ -10,6 +10,8 @@ import {
 } from "./backend";
 import { ErrorBanner, ErrorProvider, useReportError } from "./errors";
 import { FfmpegNotice } from "./FfmpegNotice";
+import { DropZone } from "./library/DropZone";
+import { LibraryProvider } from "./library/LibraryProvider";
 import { useRoute } from "./route";
 import { Sidebar } from "./Sidebar";
 import { Editor } from "./views/Editor";
@@ -141,6 +143,9 @@ function Shell() {
     heading.current?.focus();
   }, [current]);
 
+  // Files can be dropped on any view; they arrive in the Library, so that is what is shown.
+  const showLibrary = useCallback(() => navigate("library"), [navigate]);
+
   const view = VIEWS.find((candidate) => candidate.id === current) ?? VIEWS[0];
   const View = VIEW_COMPONENTS[current];
   const ffmpegProblem =
@@ -161,6 +166,7 @@ function Shell() {
 
   return (
     <div className="app">
+      <DropZone onDropped={showLibrary} />
       <Sidebar current={current} onSelect={navigate}>
         {!backend && <div>Browser preview, no backend</div>}
         {appInfo && (
@@ -194,7 +200,10 @@ function Shell() {
 export function App() {
   return (
     <ErrorProvider>
-      <Shell />
+      {/* Above the views, so that the list outlives a switch between them. */}
+      <LibraryProvider>
+        <Shell />
+      </LibraryProvider>
     </ErrorProvider>
   );
 }

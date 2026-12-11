@@ -131,6 +131,7 @@ struct RawProbe {
 struct RawFormat {
     format_name: Option<Value>,
     format_long_name: Option<Value>,
+    start_time: Option<Value>,
     duration: Option<Value>,
     size: Option<Value>,
     bit_rate: Option<Value>,
@@ -145,6 +146,7 @@ struct RawStream {
     codec_name: Option<Value>,
     profile: Option<Value>,
     codec_tag_string: Option<Value>,
+    start_time: Option<Value>,
     duration: Option<Value>,
     bit_rate: Option<Value>,
     width: Option<Value>,
@@ -153,6 +155,8 @@ struct RawStream {
     avg_frame_rate: Option<Value>,
     r_frame_rate: Option<Value>,
     bits_per_raw_sample: Option<Value>,
+    color_transfer: Option<Value>,
+    color_primaries: Option<Value>,
     channels: Option<Value>,
     channel_layout: Option<Value>,
     sample_rate: Option<Value>,
@@ -189,14 +193,19 @@ fn whole<T: TryFrom<u64>>(value: Option<&Value>) -> Option<T> {
     T::try_from(number).ok()
 }
 
-/// A value as seconds or another finite, non-negative measure.
-fn measure(value: Option<&Value>) -> Option<f64> {
+/// A value as a point in time, in seconds. It may lie before zero.
+fn time(value: Option<&Value>) -> Option<f64> {
     let number = match value? {
         Value::Number(number) => number.as_f64()?,
         Value::String(text) => text.parse().ok()?,
         _ => return None,
     };
-    (number.is_finite() && number >= 0.0).then_some(number)
+    number.is_finite().then_some(number)
+}
+
+/// A value as seconds or another finite, non-negative measure.
+fn measure(value: Option<&Value>) -> Option<f64> {
+    time(value).filter(|number| *number >= 0.0)
 }
 
 /// A frame rate such as `"30000/1001"`. `0/0` is how ffprobe says "unknown".
@@ -281,6 +290,8 @@ fn stream(raw: RawStream, position: usize) -> Stream {
                 .filter(|depth| *depth > 0)
                 .or_else(|| pixel_format.as_deref().and_then(bit_depth_of_pixel_format)),
             pixel_format,
+            color_transfer: text(raw.color_transfer.as_ref()),
+            color_primaries: text(raw.color_primaries.as_ref()),
             cover_art,
         }
     });
@@ -302,6 +313,7 @@ fn stream(raw: RawStream, position: usize) -> Stream {
         codec_tag,
         language: text(raw.tags.get("language")).filter(|language| language != "und"),
         title: tag_text(raw.tags.get("title")),
+        start_time: time(raw.start_time.as_ref()),
         duration: measure(raw.duration.as_ref()),
         bit_rate: whole(raw.bit_rate.as_ref()),
         dispositions,
@@ -333,6 +345,7 @@ pub fn parse_probe(path: &Path, json: &str) -> Result<MediaInfo, FfmpegError> {
     Ok(MediaInfo {
         container: text(value(|f| &f.format_name)).unwrap_or_default(),
         container_name: text(value(|f| &f.format_long_name)),
+        start_time: time(value(|f| &f.start_time)),
         duration: measure(value(|f| &f.duration)),
         size: whole(value(|f| &f.size)),
         bit_rate: whole(value(|f| &f.bit_rate)),
@@ -761,6 +774,10 @@ mod tests {
     //! 43. ffprobe that cannot be started is unusable, naming ffprobe: error variant, `path`.
     //! 44. ffprobe succeeding with output that is not media is unreadable media: error variant,
     //!     `path`.
+    //! 45. The start times of the file and of a stream are read, also before zero, and are absent
+    //!     when ffprobe says none: `start_time`.
+    //! 46. Transfer and primaries of a video are read by ffprobe's names: `color_transfer`,
+    //!     `color_primaries`.
 
     use super::*;
     use crate::error::FfmpegError;
@@ -842,6 +859,7 @@ mod tests {
             container_name: some("QuickTime / MOV"),
             duration: Some(2.0),
             size: Some(169_753),
+            start_time: Some(0.0),
             bit_rate: Some(679_012),
             streams: vec![
                 Stream {
@@ -853,6 +871,7 @@ mod tests {
                     language: None,
                     title: None,
                     duration: Some(2.0),
+                    start_time: Some(0.0),
                     bit_rate: Some(599_040),
                     dispositions: strings(&["default"]),
                     tags: tags(&[
@@ -867,6 +886,8 @@ mod tests {
                         pixel_format: some("yuv420p"),
                         frame_rate: Some(Rational { num: 25, den: 1 }),
                         bit_depth: Some(8),
+                        color_transfer: None,
+                        color_primaries: None,
                         cover_art: false,
                     }),
                     audio: None,
@@ -880,6 +901,7 @@ mod tests {
                     language: None,
                     title: None,
                     duration: Some(2.0),
+                    start_time: Some(0.0),
                     bit_rate: Some(67_766),
                     dispositions: strings(&["default"]),
                     tags: tags(&[("language", "und"), ("handler_name", "SoundHandler")]),
@@ -1005,6 +1027,7 @@ mod tests {
                 language: None,
                 title: some("Main video"),
                 duration: None,
+                start_time: Some(0.0),
                 bit_rate: None,
                 dispositions: Vec::new(),
                 tags: tags(&[
@@ -1019,6 +1042,8 @@ mod tests {
                     pixel_format: some("yuv420p10le"),
                     frame_rate: Some(Rational { num: 25, den: 1 }),
                     bit_depth: Some(10),
+                    color_transfer: None,
+                    color_primaries: None,
                     cover_art: false,
                 }),
                 audio: None,
@@ -1035,6 +1060,7 @@ mod tests {
                 language: some("deu"),
                 title: some("Surround"),
                 duration: None,
+                start_time: Some(0.0),
                 bit_rate: Some(448_000),
                 dispositions: Vec::new(),
                 tags: tags(&[
@@ -1247,6 +1273,7 @@ mod tests {
                 language: None,
                 title: None,
                 duration: None,
+                start_time: None,
                 bit_rate: None,
                 dispositions: strings(&["original", "comment"]),
                 tags: Vec::new(),
@@ -1257,6 +1284,8 @@ mod tests {
                     pixel_format: some("yuv420p10le"),
                     frame_rate: None,
                     bit_depth: Some(10),
+                    color_transfer: None,
+                    color_primaries: None,
                     cover_art: false,
                 }),
                 audio: None,
@@ -1275,6 +1304,7 @@ mod tests {
                 language: None,
                 title: some("Commentary"),
                 duration: None,
+                start_time: None,
                 bit_rate: None,
                 dispositions: Vec::new(),
                 tags: tags(&[("language", "und"), ("title", "Commentary")]),
@@ -1324,6 +1354,40 @@ mod tests {
 
         let depth = stream(&info, 0).video.as_ref().and_then(|v| v.bit_depth);
         assert_eq!(depth, Some(10), "{info:?}");
+    }
+
+    #[test]
+    fn start_times_are_read_also_before_zero_and_stay_empty_when_they_say_nothing() {
+        for (said, expected) in [
+            (r#""12.400000""#, Some(12.4)),
+            (r#""-0.007000""#, Some(-0.007)),
+            ("3", Some(3.0)),
+            (r#""N/A""#, None),
+            (r#""inf""#, None),
+        ] {
+            let field = format!(r#""start_time": {said}"#);
+            let json = single_video(&format!(", {field}"))
+                .replace(r#""format": {"#, &format!(r#""format": {{{field}, "#));
+
+            let info = parsed(&json);
+
+            assert_eq!(stream(&info, 0).start_time, expected, "{said}");
+            assert_eq!(info.start_time, expected, "{said}");
+        }
+        let without = parsed(&single_video(""));
+        assert_eq!(stream(&without, 0).start_time, None);
+        assert_eq!(without.start_time, None);
+    }
+
+    #[test]
+    fn colors_are_read_by_ffprobes_names() {
+        let json = single_video(r#", "color_transfer": "smpte2084", "color_primaries": "bt2020""#);
+
+        let info = parsed(&json);
+
+        let video = stream(&info, 0).video.as_ref().unwrap();
+        assert_eq!(video.color_transfer, some("smpte2084"));
+        assert_eq!(video.color_primaries, some("bt2020"));
     }
 
     fn frame_rate_of(info: &MediaInfo) -> Option<Rational> {

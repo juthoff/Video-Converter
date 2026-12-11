@@ -70,7 +70,14 @@ a tooltip.
 
 ## Library
 
-Where files come in. Drop files or folders onto the window, or use **Add files**.
+Where files come in. Drop files or folders onto the window, whichever view is shown, or use
+**Add files** or **Add folder**. A folder is searched for video files, and the files appear at
+once and fill in as they are read. **Clear** empties the list, and each row has **Remove**;
+neither touches the files themselves.
+
+A file that cannot be read stays in the list with the reason in place of its contents. Select it
+to see in the inspector what FFmpeg said about it. Every row has the same height, so a long name
+or reason is cut off; the whole text shows when the pointer rests on it.
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
@@ -96,6 +103,25 @@ Each row shows a thumbnail, duration, the main codecs and a **compatibility badg
 Selecting a row opens an inspector with every stream, tag and chapter, and the reason behind the
 badge in one sentence. Double-clicking opens the file in the Editor. **Convert all** queues every
 file that needs work with the default profile, for the common case of "just make these play".
+
+The inspector sits beside the list, or below it in a narrow window. A row is selected with a
+click, or with the keyboard: Tab reaches the list, Space selects the row, and Up, Down, Home and
+End move the selection. Enter opens the row's file in the Editor, as a double-click does; a file
+that is still being read or could not be read is only selected. Tab goes on to the buttons of the
+selected row only. To a screen reader the list is a grid, and the status line says which file was
+selected.
+
+The inspector shows the file, each stream, the tags and the chapters. A technical value is
+shown as the file has it, with what it means in plain words next to it, for example
+`ac3 (Dolby Digital)` or `5.1(side) (Surround 5.1)`. So that no
+file can freeze the window, only the first 500 streams, chapters and tags of a list are shown,
+followed by "and 1,200 more"; the tags of all streams share 2,000 rows; and a text is cut after
+2,000 characters. For a file that could not be read it shows
+the reason and what FFmpeg said.
+
+Each row starts with a small picture: a frame from the video, or the cover when a file named
+`cover.jpg` (or `.jpeg`, `.png`, `.webp`) lies in the same folder. The inspector names that
+cover file under "File" and shows it.
 
 ## Editor
 
@@ -129,6 +155,12 @@ Where one file is trimmed, cut and given chapters.
   spaced ones. Chapters move with cuts, and a chapter inside a removed section is dropped.
 - **Keyboard.** Space plays and pauses, **J K L** shuttle, arrow keys step one frame, with Shift
   one second. Undo and redo cover every edit.
+
+What exists so far is the player: play and pause, one frame back and forward, a position
+slider and the timecode `HH:MM:SS.mmm` of the frame on screen. Space, the arrow keys and Shift
+with the arrow keys work when the player has focus; **J K L** come with the timeline. A file the
+webview cannot play gets a smaller copy first: the Editor says why in one sentence ("This
+file's audio (AC-3) cannot be played here directly."), shows the progress and offers Cancel.
 
 Editing never writes to disk. The source file is not changed.
 

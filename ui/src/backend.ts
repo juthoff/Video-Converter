@@ -2,7 +2,9 @@
  * The only module that talks to the Rust backend. Every Tauri command gets one typed function
  * here, so components never call `invoke` with a bare string.
  */
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 /** Mirrors `ErrorKind` in `crates/vc-core/src/error.rs`. */
 export type ErrorKind =
@@ -13,7 +15,8 @@ export type ErrorKind =
   | "ffmpeg_too_old"
   | "ffmpeg_missing_encoder"
   | "ffmpeg_unusable"
-  | "media_unreadable";
+  | "media_unreadable"
+  | "ffmpeg_failed";
 
 /**
  * What every function of this module rejects with. Mirrors `CommandError` in
@@ -57,12 +60,19 @@ export function hasBackend(): boolean {
   return isTauri();
 }
 
-async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+/** Runs `work` and throws whatever goes wrong in it as a `BackendError`. */
+async function asBackend<T>(work: () => Promise<T>): Promise<T> {
   try {
-    return await invoke<T>(command, args);
+    // INVARIANT: the Tauri function is called in here, not by the caller: outside the app it
+    // throws at once instead of rejecting, and only a throw in here becomes a rejection.
+    return await work();
   } catch (error) {
     throw toBackendError(error);
   }
+}
+
+function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  return asBackend(() => invoke<T>(command, args));
 }
 
 /** Mirrors `AppInfo` in `src-tauri/src/lib.rs`. */
@@ -129,4 +139,346 @@ export function getSettings(): Promise<Settings> {
  */
 export function updateSettings(settings: Settings): Promise<Settings> {
   return call<Settings>("update_settings", { settings });
+}
+
+/** One tag of a container or stream. Mirrors `Tag` in `crates/vc-core/src/media.rs`. */
+export interface Tag {
+  key: string;
+  value: string;
+}
+
+/** Mirrors `StreamKind` in `crates/vc-core/src/media.rs`. */
+export type StreamKind = "video" | "audio" | "subtitle" | "data" | "attachment";
+
+/** A fraction, as FFmpeg writes frame rates. Mirrors `Rational` in `crates/vc-core/src/media.rs`. */
+export interface Rational {
+  num: number;
+  den: number;
+}
+
+/** Mirrors `VideoProps` in `crates/vc-core/src/media.rs`. */
+export interface VideoProps {
+  width: number;
+  height: number;
+  /** ffprobe's pixel format name, for example `yuv420p10le`. */
+  pixelFormat: string | null;
+  frameRate: Rational | null;
+  /** Bits per colour component. */
+  bitDepth: number | null;
+  /** The stream is a cover picture, not video to play. */
+  coverArt: boolean;
+}
+
+/** Mirrors `AudioProps` in `crates/vc-core/src/media.rs`. */
+export interface AudioProps {
+  channels: number | null;
+  /** ffprobe's layout name, for example `stereo` or `5.1(side)`. */
+  channelLayout: string | null;
+  /** In hertz. */
+  sampleRate: number | null;
+}
+
+/**
+ * One stream of a file. Mirrors `Stream` in `crates/vc-core/src/media.rs`; named `MediaStream`
+ * here because `Stream` would read as the browser's.
+ */
+export interface MediaStream {
+  index: number;
+  kind: StreamKind;
+  /** ffprobe's codec name, for example `h264`. */
+  codec: string | null;
+  profile: string | null;
+  /** The four-character code the container stores for the codec, for example `hvc1`. */
+  codecTag: string | null;
+  language: string | null;
+  title: string | null;
+  /** In seconds. */
+  duration: number | null;
+  /** In bits per second. */
+  bitRate: number | null;
+  /** The dispositions that are set, by ffprobe's names, for example `default`. */
+  dispositions: string[];
+  tags: Tag[];
+  encrypted: boolean;
+  /** Set for video streams only. */
+  video: VideoProps | null;
+  /** Set for audio streams only. */
+  audio: AudioProps | null;
+}
+
+/** A named section of the timeline, in seconds. Mirrors `Chapter` in `crates/vc-core/src/media.rs`. */
+export interface Chapter {
+  start: number;
+  end: number;
+  title: string | null;
+}
+
+/** Mirrors `Mp4Layout` in `crates/vc-core/src/media.rs`. */
+export interface Mp4Layout {
+  /** The index comes before the media data. */
+  faststart: boolean;
+  fragmented: boolean;
+}
+
+/** Everything the app knows about one media file. Mirrors `MediaInfo` in `crates/vc-core/src/media.rs`. */
+export interface MediaInfo {
+  /** ffprobe's format name, a list such as `mov,mp4,m4a,3gp,3g2,mj2`. */
+  container: string;
+  containerName: string | null;
+  /** In seconds. */
+  duration: number | null;
+  /** In bytes. */
+  size: number | null;
+  /** In bits per second. */
+  bitRate: number | null;
+  streams: MediaStream[];
+  tags: Tag[];
+  chapters: Chapter[];
+  /** For MP4-family files only. */
+  mp4Layout: Mp4Layout | null;
+}
+
+/** Mirrors `Expanded` in `src-tauri/src/import.rs`. */
+export interface ExpandedPaths {
+  files: string[];
+  /**
+   * Why files are missing from `files`, if any are: more were found than one call returns
+   * ("files"; the ones returned are the first), or the search looked at as many directory
+   * entries as it may and stopped ("entries").
+   */
+  leftOut: "files" | "entries" | null;
+  /** A folder below the depth limit was not searched. */
+  skippedDeep: boolean;
+  /** The most files one call returns. */
+  maxFiles: number;
+  /** How many folder levels below a given folder are searched. */
+  maxDepth: number;
+}
+
+/** What an import did not take in, and the limits that say why. */
+export type ImportLimits = Omit<ExpandedPaths, "files">;
+
+/**
+ * Turns the files and folders the user dropped or picked into the files to read. Folders are
+ * searched for video files; a file given by itself is kept whatever it is.
+ */
+export function expandPaths(paths: string[]): Promise<ExpandedPaths> {
+  return call<ExpandedPaths>("expand_paths", { paths });
+}
+
+/**
+ * Reads what a file holds. Rejects with `media_unreadable` when it is no media, which is an
+ * outcome to show next to the file, not an error of the app.
+ */
+export function probeFile(path: string): Promise<MediaInfo> {
+  return call<MediaInfo>("probe_file", { path });
+}
+
+/**
+ * Lets the user choose files with the system dialog. Resolves with none when they cancel.
+ *
+ * The backend opens the dialog, so that it knows the answer is the user's: the commands that
+ * take a path take only what was picked here or dropped on the window.
+ */
+export function pickFiles(): Promise<string[]> {
+  return call<string[]>("pick_files");
+}
+
+/** Lets the user choose folders, as `pickFiles` does files. */
+export function pickFolders(): Promise<string[]> {
+  return call<string[]>("pick_folders");
+}
+
+/** What happens while the user drags files over the window. */
+export type DropEvent = { type: "enter" } | { type: "leave" } | { type: "drop"; paths: string[] };
+
+/**
+ * Calls `handler` when files are dragged into the window, out of it, or dropped on it.
+ * Resolves with the function that ends the subscription.
+ */
+export function onFilesDropped(handler: (event: DropEvent) => void): Promise<() => void> {
+  // Needs the window's `dragDropEnabled` in `src-tauri/tauri.conf.json`, which is on when
+  // not set. Switched off there, these events never arrive.
+  return asBackend(() =>
+    getCurrentWebview().onDragDropEvent(({ payload }) => {
+      // "over" arrives for every mouse movement and says nothing new.
+      if (payload.type === "enter") handler({ type: "enter" });
+      else if (payload.type === "leave") handler({ type: "leave" });
+      else if (payload.type === "drop") handler({ type: "drop", paths: payload.paths });
+    }),
+  );
+}
+
+/** The small pictures that stand for a file, as URLs an `<img>` can load. */
+export interface Thumbnails {
+  /** One frame from a little into the video. */
+  poster: string;
+  /** Frames spread over the length of the video, in order. */
+  strip: string[];
+}
+
+/**
+ * The URL under which the webview can load the file at `path`. Only files inside the asset
+ * protocol's scope (`assetProtocol` in `src-tauri/tauri.conf.json`) are served.
+ */
+export function assetUrl(path: string): string {
+  return convertFileSrc(path);
+}
+
+/**
+ * Asks for the thumbnails of the file at `path`. `duration` is its length in seconds, as the
+ * probe reported it. Resolves at once; the pictures arrive through `onThumbnails`.
+ */
+export function requestThumbnails(path: string, duration: number | null): Promise<void> {
+  return call<void>("request_thumbnails", { path, duration });
+}
+
+/** Says that the thumbnails of the file at `path` are no longer wanted. No event follows. */
+export function cancelThumbnails(path: string): Promise<void> {
+  return call<void>("cancel_thumbnails", { path });
+}
+
+/**
+ * Looks for a cover picture beside the file at `path`: a file named `cover` with a picture's
+ * ending in the same folder. Resolves with its path, for `assetUrl`, or `null` when there is
+ * none. A cover inside the file is a stream of its `MediaInfo` and not found here.
+ */
+export function findCover(path: string): Promise<string | null> {
+  return call<string | null>("find_cover", { path });
+}
+
+/**
+ * Makes a small copy of the cover picture beside the file at `path`, for a row of the Library.
+ * Resolves with the copy's path, for `assetUrl`, or `null` when there is no cover or it is no
+ * picture. The answer waits for its turn among the thumbnails, which may take a while.
+ */
+export function smallCover(path: string): Promise<string | null> {
+  return call<string | null>("small_cover", { path });
+}
+
+/** The answer to `requestThumbnails`, for the file at `path`. */
+export type ThumbnailEvent =
+  | { type: "ready"; path: string; thumbnails: Thumbnails }
+  | { type: "failed"; path: string; error: BackendError };
+
+/** Mirrors `ThumbnailsReady` in `src-tauri/src/thumbnails.rs`. The pictures are file paths. */
+interface ThumbnailsReadyPayload {
+  path: string;
+  poster: string;
+  strip: string[];
+}
+
+/** Mirrors `ThumbnailsFailed` in `src-tauri/src/thumbnails.rs`. */
+interface ThumbnailsFailedPayload {
+  path: string;
+  error: unknown;
+}
+
+/**
+ * Calls `handler` when thumbnails are ready or could not be made. Resolves with the function
+ * that ends the subscription.
+ */
+export async function onThumbnails(handler: (event: ThumbnailEvent) => void): Promise<() => void> {
+  let stopReady: (() => void) | undefined;
+  try {
+    // The event names are `READY_EVENT` and `FAILED_EVENT` in `src-tauri/src/thumbnails.rs`.
+    stopReady = await listen<ThumbnailsReadyPayload>("thumbnails://ready", ({ payload }) => {
+      handler({
+        type: "ready",
+        path: payload.path,
+        thumbnails: { poster: assetUrl(payload.poster), strip: payload.strip.map(assetUrl) },
+      });
+    });
+    const stopFailed = await listen<ThumbnailsFailedPayload>(
+      "thumbnails://failed",
+      ({ payload }) => {
+        handler({ type: "failed", path: payload.path, error: toBackendError(payload.error) });
+      },
+    );
+    const stop = stopReady;
+    return () => {
+      stop();
+      stopFailed();
+    };
+  } catch (error) {
+    // Half a subscription is none: nobody would ever end the first one.
+    stopReady?.();
+    throw toBackendError(error);
+  }
+}
+
+/**
+ * What keeps the webview from playing a file as it is; `value` is FFmpeg's name for it.
+ * Mirrors `ProxyReason` in `crates/vc-core/src/preview.rs`.
+ */
+export interface ProxyReason {
+  kind: "video" | "pixelFormat" | "audio" | "container";
+  value: string;
+}
+
+/** What the player is given for a file. Mirrors `PreviewSource` in `src-tauri/src/preview.rs`. */
+export interface PreviewSource {
+  /** `direct`: the file itself is played. `proxy`: a smaller copy made for the preview. */
+  kind: "direct" | "proxy";
+  /** The file to play, for `assetUrl`. `null` while the proxy is being made. */
+  path: string | null;
+  /** Why a proxy is needed; `null` for `direct`. */
+  reason: ProxyReason | null;
+  /** Names this opening to `cancelPreview`; `null` when there is nothing to cancel. */
+  ticket: number | null;
+}
+
+/**
+ * Asks what to play for the file at `path`. When the answer has no path, a proxy is being
+ * made and `onProxy` reports on it; subscribe before calling this, since the first report may
+ * come before the answer.
+ */
+export function openPreview(path: string): Promise<PreviewSource> {
+  return call<PreviewSource>("open_preview", { path });
+}
+
+/**
+ * Says that the opening of `path` that got `ticket` no longer wants the proxy. No event follows.
+ * Nothing happens when the file was opened again since: the newer opening still wants it.
+ */
+export function cancelPreview(path: string, ticket: number): Promise<void> {
+  return call<void>("cancel_preview", { path, ticket });
+}
+
+/** News about the proxy of the file at `path`. `file` is the finished proxy, for `assetUrl`. */
+export type ProxyEvent =
+  | { kind: "progress"; path: string; fraction: number }
+  | { kind: "ready"; path: string; file: string }
+  | { kind: "failed"; path: string; error: BackendError };
+
+/**
+ * Calls `handler` while proxies are made: how far one is, that it is ready, or that it could
+ * not be made. Resolves with the function that ends the subscription.
+ */
+export async function onProxy(handler: (event: ProxyEvent) => void): Promise<() => void> {
+  const stops: (() => void)[] = [];
+  try {
+    // The event names are `PROGRESS_EVENT`, `READY_EVENT` and `FAILED_EVENT`, and the
+    // payloads `ProxyProgress`, `ProxyReady` and `ProxyFailed`, in `src-tauri/src/preview.rs`.
+    stops.push(
+      await listen<{ path: string; fraction: number }>("proxy://progress", ({ payload }) => {
+        handler({ kind: "progress", path: payload.path, fraction: payload.fraction });
+      }),
+    );
+    stops.push(
+      await listen<{ path: string; file: string }>("proxy://ready", ({ payload }) => {
+        handler({ kind: "ready", path: payload.path, file: payload.file });
+      }),
+    );
+    stops.push(
+      await listen<{ path: string; error: unknown }>("proxy://failed", ({ payload }) => {
+        handler({ kind: "failed", path: payload.path, error: toBackendError(payload.error) });
+      }),
+    );
+    return () => stops.forEach((stop) => stop());
+  } catch (error) {
+    // Part of a subscription is none: nobody would ever end what was started.
+    stops.forEach((stop) => stop());
+    throw toBackendError(error);
+  }
 }

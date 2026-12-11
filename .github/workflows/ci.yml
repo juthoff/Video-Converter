@@ -48,7 +48,15 @@ jobs:
         run: brew install ffmpeg
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
-        run: choco install ffmpeg --no-progress -y
+        # Chocolatey puts a launcher named ffmpeg.exe on PATH, which starts the real program
+        # as a process of its own. The real program goes first on PATH, which is also how the
+        # app runs its own FFmpeg: directly. That a launcher works too is tested on purpose,
+        # in crates/vc-ffmpeg/tests/launcher.rs.
+        run: |
+          choco install ffmpeg --no-progress -y
+          $bin = "C:\ProgramData\chocolatey\lib\ffmpeg\tools\ffmpeg\bin"
+          if (-not (Test-Path "$bin\ffmpeg.exe")) { throw "FFmpeg is not where it was expected: $bin" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
       # Ubuntu 22.04 ships FFmpeg 4.4, older than the 6.0 the app requires, so Linux gets a
       # pinned static build instead. A changed download fails the checksum. BtbN removes old
       # builds in time: when this one is gone, pin a newer month-end build and its SHA-256
@@ -67,6 +75,11 @@ jobs:
           tar -xf "$RUNNER_TEMP/ffmpeg.tar.xz" -C "$RUNNER_TEMP/ffmpeg" --strip-components=1
           echo "$RUNNER_TEMP/ffmpeg/bin" >> "$GITHUB_PATH"
       - run: ffmpeg -version
+      # The tests try HDR tone mapping only with an FFmpeg that has this filter. Homebrew's does
+      # not, so at least this one must, or it would not be tried at all.
+      - name: Check that FFmpeg can do tone mapping (Linux)
+        if: runner.os == 'Linux'
+        run: ffmpeg -hide_banner -h filter=zscale | grep "^Filter zscale"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
