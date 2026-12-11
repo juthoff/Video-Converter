@@ -620,7 +620,8 @@ fn apply_mp4_scan(info: &mut MediaInfo, scan: Mp4Scan) {
 /// Reads what `path` holds, with the ffprobe at `ffprobe`.
 ///
 /// `runner` should allow [`PROBE_TIMEOUT`]. A file that is not there is an I/O error; a file
-/// ffprobe cannot make sense of is [`FfmpegError::MediaUnreadable`].
+/// ffprobe cannot make sense of is [`FfmpegError::MediaUnreadable`], and one it did not answer
+/// for in time [`FfmpegError::ProbeTimedOut`].
 pub fn probe(ffprobe: &Path, runner: &dyn Runner, path: &Path) -> Result<MediaInfo, FfmpegError> {
     let args = probe_args(path)?;
     let not_readable = |source: io::Error| FfmpegError::Io {
@@ -641,7 +642,9 @@ pub fn probe(ffprobe: &Path, runner: &dyn Runner, path: &Path) -> Result<MediaIn
         // INVARIANT: `TimedOut` is the kind a `Runner` reports for a process it killed for
         // running too long (see `run.rs`). Any other error means ffprobe itself did not run.
         if error.kind() == io::ErrorKind::TimedOut {
-            unreadable(path, format!("ffprobe ran out of time: {error}"))
+            FfmpegError::ProbeTimedOut {
+                path: path.to_owned(),
+            }
         } else {
             FfmpegError::Unusable {
                 path: ffprobe.to_owned(),
@@ -752,8 +755,8 @@ mod tests {
     //!     variant, `path`, `reason`.
     //! 41. ffprobe's stderr is cut to 2000 characters, at a character boundary: `reason`, its
     //!     number of characters.
-    //! 42. ffprobe running out of time is unreadable media whose reason says so: error variant,
-    //!     `path`, `reason`.
+    //! 42. ffprobe running out of time is an error of its own, not unreadable media: error
+    //!     variant, `path`, `kind()`.
     //! 43. ffprobe that cannot be started is unusable, naming ffprobe: error variant, `path`.
     //! 44. ffprobe succeeding with output that is not media is unreadable media: error variant,
     //!     `path`.
@@ -2414,20 +2417,17 @@ mod tests {
     }
 
     #[test]
-    fn ffprobe_running_out_of_time_is_unreadable_media_saying_so() {
+    fn ffprobe_running_out_of_time_says_so_and_not_that_the_file_is_unreadable() {
         let (_dir, path) = source_file(b"slow");
         let runner = FakeRunner::new(Reply::Error(io::ErrorKind::TimedOut));
 
         let error = probe(&ffprobe(), &runner, &path).expect_err("ffprobe timed out");
 
         assert!(
-            matches!(
-                &error,
-                FfmpegError::MediaUnreadable { path: at, reason }
-                    if *at == path && reason.to_lowercase().contains("time")
-            ),
+            matches!(&error, FfmpegError::ProbeTimedOut { path: at } if *at == path),
             "{error:?}"
         );
+        assert_eq!(error.kind(), ErrorKind::MediaTimedOut);
     }
 
     #[test]

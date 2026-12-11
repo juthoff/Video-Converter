@@ -16,6 +16,7 @@ export type ErrorKind =
   | "ffmpeg_missing_encoder"
   | "ffmpeg_unusable"
   | "media_unreadable"
+  | "media_timed_out"
   | "ffmpeg_failed";
 
 /**

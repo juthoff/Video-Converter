@@ -176,7 +176,10 @@ do not, and are worked out by the app:
 
 The file is always handed to FFmpeg as `-i file:<absolute path>`, so that no file name can be
 read as an option or as a network address. A file ffprobe cannot read gives `media_unreadable`,
-with ffprobe's own words as the detail; a file that is not there gives `io`.
+with ffprobe's own words as the detail; a file that is not there gives `io`. ffprobe gets 30
+seconds, which a sleeping disk or a slow network share may use up. That gives `media_timed_out`
+and not `media_unreadable`, since it says nothing about the file. Adding a file again that could
+not be read reads it again.
 
 ## Importing files
 
@@ -365,6 +368,7 @@ ever appears in `detail`.
 | `internal` | a bug or an unexpected state; nothing the user can fix |
 | `ffmpeg_not_found`, `ffmpeg_unusable`, `ffmpeg_too_old`, `ffmpeg_missing_encoder` | see [The FFmpeg the app uses](#the-ffmpeg-the-app-uses) |
 | `media_unreadable` | the file is not media the app can read; see [Reading a file](#reading-a-file) |
+| `media_timed_out` | reading the file took too long; it may be a good file |
 | `ffmpeg_failed` | FFmpeg started on a piece of work and ended with an error; the detail holds the end of what it printed |
 
 The app logs through `tracing`. The shell writes the events as JSON lines to

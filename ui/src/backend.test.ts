@@ -512,6 +512,14 @@ describe("ErrorKind", () => {
       toBackendError({ kind, message: "FFmpeg could not finish the work.", detail: "x" }).kind,
     ).toBe("ffmpeg_failed");
   });
+
+  it("includes media_timed_out, and a backend error of that kind passes through", () => {
+    const kind: ErrorKind = "media_timed_out";
+
+    expect(toBackendError({ kind, message: "Reading took too long.", detail: null }).kind).toBe(
+      "media_timed_out",
+    );
+  });
 });
 
 const FILM = "/Users/me/Movies/Film (2020).mkv";

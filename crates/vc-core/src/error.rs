@@ -30,6 +30,8 @@ pub enum ErrorKind {
     FfmpegUnusable,
     /// The file is not media the app can read.
     MediaUnreadable,
+    /// Reading the file took longer than the app waits; it may be a good file.
+    MediaTimedOut,
     /// FFmpeg started on a piece of work and ended with an error.
     FfmpegFailed,
 }
@@ -38,7 +40,7 @@ impl ErrorKind {
     /// Every kind, for tests and documentation that must cover all of them.
     // Not compiler-checked: a new variant must be added here by hand, and to the `ErrorKind`
     // union in `ui/src/backend.ts`.
-    pub const ALL: [ErrorKind; 9] = [
+    pub const ALL: [ErrorKind; 10] = [
         ErrorKind::InvalidArgument,
         ErrorKind::Io,
         ErrorKind::Internal,
@@ -47,6 +49,7 @@ impl ErrorKind {
         ErrorKind::FfmpegMissingEncoder,
         ErrorKind::FfmpegUnusable,
         ErrorKind::MediaUnreadable,
+        ErrorKind::MediaTimedOut,
         ErrorKind::FfmpegFailed,
     ];
 
@@ -61,6 +64,7 @@ impl ErrorKind {
             ErrorKind::FfmpegMissingEncoder => "ffmpeg_missing_encoder",
             ErrorKind::FfmpegUnusable => "ffmpeg_unusable",
             ErrorKind::MediaUnreadable => "media_unreadable",
+            ErrorKind::MediaTimedOut => "media_timed_out",
             ErrorKind::FfmpegFailed => "ffmpeg_failed",
         }
     }
@@ -102,7 +106,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const WIRE_NAMES: [(ErrorKind, &str); 9] = [
+    const WIRE_NAMES: [(ErrorKind, &str); 10] = [
         (ErrorKind::InvalidArgument, "invalid_argument"),
         (ErrorKind::Io, "io"),
         (ErrorKind::Internal, "internal"),
@@ -111,6 +115,7 @@ mod tests {
         (ErrorKind::FfmpegMissingEncoder, "ffmpeg_missing_encoder"),
         (ErrorKind::FfmpegUnusable, "ffmpeg_unusable"),
         (ErrorKind::MediaUnreadable, "media_unreadable"),
+        (ErrorKind::MediaTimedOut, "media_timed_out"),
         (ErrorKind::FfmpegFailed, "ffmpeg_failed"),
     ];
 

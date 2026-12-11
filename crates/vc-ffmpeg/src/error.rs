@@ -71,6 +71,10 @@ pub enum FfmpegError {
         .path.display()
     )]
     MediaUnreadable { path: PathBuf, reason: String },
+    /// ffprobe did not say in time what the file at `path` holds. That says nothing about the
+    /// file: it may lie on a sleeping disk or a slow network share.
+    #[error("Reading {} took too long. Add it again to try once more.", .path.display())]
+    ProbeTimedOut { path: PathBuf },
     /// FFmpeg started on a piece of work and ended with an error. `reason` is technical: the
     /// end of what it printed.
     #[error("FFmpeg could not finish its work on the file.")]
@@ -103,6 +107,7 @@ impl FfmpegError {
             FfmpegError::Unusable { .. } => ErrorKind::FfmpegUnusable,
             FfmpegError::InvalidPath { .. } => ErrorKind::InvalidArgument,
             FfmpegError::MediaUnreadable { .. } => ErrorKind::MediaUnreadable,
+            FfmpegError::ProbeTimedOut { .. } => ErrorKind::MediaTimedOut,
             FfmpegError::JobFailed { .. } => ErrorKind::FfmpegFailed,
         }
     }
@@ -128,6 +133,7 @@ impl FfmpegError {
             | FfmpegError::JobFailed { .. }
             | FfmpegError::InvalidPath { .. }
             | FfmpegError::MediaUnreadable { .. }
+            | FfmpegError::ProbeTimedOut { .. }
             | FfmpegError::NotFound { .. }
             | FfmpegError::TooOld { .. }
             | FfmpegError::MissingEncoders { .. } => None,
@@ -162,6 +168,8 @@ mod tests {
     //! 13. A failed job says in plain words that FFmpeg could not finish the work, and keeps
     //!     FFmpeg's output out of the message, in detail: `kind()`, `to_string()`, `detail()`.
     //! 14. A failed job without output has no detail: `detail()`.
+    //! 15. A file that took too long to read is named, with what took long and what to do, and is
+    //!     not called unreadable: `kind()`, `to_string()`, `detail()`.
 
     use super::*;
     use crate::version::{Version, MIN_VERSION};
@@ -183,6 +191,19 @@ mod tests {
                 "{part:?} missing in {message:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_file_that_took_too_long_to_read_is_named_with_what_to_do() {
+        let error = FfmpegError::ProbeTimedOut {
+            path: PathBuf::from("/nas/Film.mkv"),
+        };
+        let message = error.to_string();
+
+        assert_eq!(error.kind(), ErrorKind::MediaTimedOut);
+        assert_mentions(&message, &["/nas/Film.mkv", "took too long", "again"]);
+        assert!(!message.contains("not a video"), "{message:?}");
+        assert_eq!(error.detail(), None);
     }
 
     #[test]
