@@ -17,6 +17,7 @@ export type ErrorKind =
   | "ffmpeg_unusable"
   | "media_unreadable"
   | "media_timed_out"
+  | "cannot_convert"
   | "ffmpeg_failed";
 
 /**

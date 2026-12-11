@@ -32,6 +32,8 @@ pub enum ErrorKind {
     MediaUnreadable,
     /// Reading the file took longer than the app waits; it may be a good file.
     MediaTimedOut,
+    /// No export makes the file play in Media Player, because it is copy-protected for example.
+    CannotConvert,
     /// FFmpeg started on a piece of work and ended with an error.
     FfmpegFailed,
 }
@@ -40,7 +42,7 @@ impl ErrorKind {
     /// Every kind, for tests and documentation that must cover all of them.
     // Not compiler-checked: a new variant must be added here by hand, and to the `ErrorKind`
     // union in `ui/src/backend.ts`.
-    pub const ALL: [ErrorKind; 10] = [
+    pub const ALL: [ErrorKind; 11] = [
         ErrorKind::InvalidArgument,
         ErrorKind::Io,
         ErrorKind::Internal,
@@ -50,6 +52,7 @@ impl ErrorKind {
         ErrorKind::FfmpegUnusable,
         ErrorKind::MediaUnreadable,
         ErrorKind::MediaTimedOut,
+        ErrorKind::CannotConvert,
         ErrorKind::FfmpegFailed,
     ];
 
@@ -65,6 +68,7 @@ impl ErrorKind {
             ErrorKind::FfmpegUnusable => "ffmpeg_unusable",
             ErrorKind::MediaUnreadable => "media_unreadable",
             ErrorKind::MediaTimedOut => "media_timed_out",
+            ErrorKind::CannotConvert => "cannot_convert",
             ErrorKind::FfmpegFailed => "ffmpeg_failed",
         }
     }
@@ -82,12 +86,16 @@ pub enum CoreError {
     /// A value handed to the domain logic is not usable; the text says which and why.
     #[error("{0}")]
     InvalidArgument(String),
+    /// A file that cannot be converted for Media Player; the text says why.
+    #[error("{0}")]
+    CannotConvert(String),
 }
 
 impl CoreError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             CoreError::InvalidArgument(_) => ErrorKind::InvalidArgument,
+            CoreError::CannotConvert(_) => ErrorKind::CannotConvert,
         }
     }
 }
@@ -106,7 +114,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    const WIRE_NAMES: [(ErrorKind, &str); 10] = [
+    const WIRE_NAMES: [(ErrorKind, &str); 11] = [
         (ErrorKind::InvalidArgument, "invalid_argument"),
         (ErrorKind::Io, "io"),
         (ErrorKind::Internal, "internal"),
@@ -116,6 +124,7 @@ mod tests {
         (ErrorKind::FfmpegUnusable, "ffmpeg_unusable"),
         (ErrorKind::MediaUnreadable, "media_unreadable"),
         (ErrorKind::MediaTimedOut, "media_timed_out"),
+        (ErrorKind::CannotConvert, "cannot_convert"),
         (ErrorKind::FfmpegFailed, "ffmpeg_failed"),
     ];
 

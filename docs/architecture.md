@@ -84,7 +84,20 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    |---|---|---|
    | Remux | codecs are fine, only the container, faststart, tags or chapters change | disk speed |
    | Audio transcode | video is fine, the default audio track is not AAC | minutes at most |
-   | Full transcode | the video codec is not H.264 or HEVC, or the user asks for it | encoder speed |
+   | Full transcode | the video codec is not H.264 or HEVC, devices do not decode its pixels, or the user asks for it | encoder speed |
+
+   A file that plays well as it is needs no export at all. `vc_core::export::plan` makes the plan
+   from the media model and the user's choices; it is plain data that the UI shows and
+   `vc-ffmpeg` turns into arguments. Some rules:
+
+   - H.264 is copied as 8-bit 4:2:0 and HEVC as 8- or 10-bit 4:2:0, which is what devices decode.
+     Other H.264 and HEVC is encoded. Pixels of unknown format are copied.
+   - Encoded video becomes 8-bit H.264. HDR becomes 10-bit HEVC, or normal colours in H.264 where
+     no HEVC encoder works.
+   - Every audio track that is kept becomes AAC. A film without sound gets a silent track, since
+     Media Player refuses a file without one.
+   - Text subtitles become `mov_text`. Picture subtitles, data and attached files are left out,
+     each with a reason that the user sees.
 
    Cuts follow the same rule. A cut on a keyframe is a stream copy. A frame-accurate cut
    re-encodes only the group of pictures at each cut edge and copies everything between
@@ -383,6 +396,7 @@ ever appears in `detail`.
 | `ffmpeg_not_found`, `ffmpeg_unusable`, `ffmpeg_too_old`, `ffmpeg_missing_encoder` | see [The FFmpeg the app uses](#the-ffmpeg-the-app-uses) |
 | `media_unreadable` | the file is not media the app can read; see [Reading a file](#reading-a-file) |
 | `media_timed_out` | reading the file took too long; it may be a good file |
+| `cannot_convert` | no export makes the file play in Media Player: it holds no video, or is copy-protected |
 | `ffmpeg_failed` | FFmpeg started on a piece of work and ended with an error; the detail holds the end of what it printed |
 
 The app logs through `tracing`. The shell writes the events as JSON lines to

@@ -105,7 +105,7 @@
  * 49. The CSP still lets images come from the asset protocol (`asset:` and
  *     `http://asset.localhost`): tokens of the `img-src` directive. (The capability list stays
  *     as it is: scenario 45.)
- * 50. The error kinds are the same in Rust and in the UI, `media_timed_out` among the ten: wire
+ * 50. The error kinds are the same in Rust and in the UI, `media_timed_out` among the eleven: wire
  *     names in `ErrorKind::as_str` in crates/vc-core/src/error.rs and the `ErrorKind` union in
  *     ui/src/backend.ts.
  * 51. The CSP lets the preview's `<video>` load from the asset protocol (`asset:` and
@@ -1155,7 +1155,7 @@ describe("the repository's files", () => {
     assert.ok(mediaSrc.includes("http://asset.localhost"), mediaSrc.join(" "));
   });
 
-  it("the error kinds are the same in Rust and in the UI, media_timed_out among the ten", async () => {
+  it("the error kinds are the same in Rust and in the UI, media_timed_out among the eleven", async () => {
     const rustFile = path.join("crates", "vc-core", "src", "error.rs");
     const uiFile = path.join("ui", "src", "backend.ts");
     const rustSource = await readFile(path.join(REPO, rustFile), "utf8");
@@ -1167,7 +1167,7 @@ describe("the repository's files", () => {
     assert.ok(union, `no ErrorKind union in ${uiFile}`);
     const ui = [...union[1].matchAll(/"([a-z_]+)"/g)].map((match) => match[1]);
 
-    assert.equal(rust.length, 10, `Rust: ${rust.join(", ")}`);
+    assert.equal(rust.length, 11, `Rust: ${rust.join(", ")}`);
     assert.ok(rust.includes("media_timed_out"), `Rust: ${rust.join(", ")}`);
     assert.deepEqual([...ui].sort(), [...rust].sort());
   });
