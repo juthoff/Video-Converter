@@ -35,7 +35,7 @@ pub fn has_supported_extension(path: &Path) -> bool {
         })
 }
 
-/// What Media Player makes of a file. Mirrored in `ui/src/backend.ts`.
+/// What Media Player makes of a file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Verdict {
@@ -155,14 +155,7 @@ pub fn verdict(path: &Path, media: &MediaInfo) -> Verdict {
 /// The stream Media Player takes for the film: like [`MediaInfo::main_video`], but a stream
 /// that only looks like a picture is none either.
 pub fn main_video(media: &MediaInfo) -> Option<&Stream> {
-    let mut films = media
-        .streams
-        .iter()
-        .filter(|stream| stream.kind == StreamKind::Video && !is_picture(stream));
-    films
-        .clone()
-        .find(|stream| stream.has_disposition("default"))
-        .or_else(|| films.next())
+    media.main_of(|stream| stream.kind == StreamKind::Video && !is_picture(stream))
 }
 
 /// Whether a video stream is a picture for Media Player: `isCoverArt` in `verdict.go`.
@@ -202,8 +195,10 @@ fn container_reason(path: &Path, media: &MediaInfo) -> Option<Reason> {
     let message = if is_mp4 {
         "Media Player only looks at files that end in .mp4 or .m4v.".to_owned()
     } else {
-        let container = media.container_name.as_deref().unwrap_or(&media.container);
-        format!("The container is {container}. Media Player plays MP4 only.")
+        match media.container_name.as_deref().unwrap_or(&media.container) {
+            "" => "The container is unknown. Media Player plays MP4 only.".to_owned(),
+            name => format!("The container is {name}. Media Player plays MP4 only."),
+        }
     };
     Some(Reason::new(Rule::Container, message))
 }
@@ -257,12 +252,18 @@ fn audio_reason(audio: Option<&Stream>) -> Option<Reason> {
 
 /// The stream's codec as a sentence shows it.
 fn codec_name(stream: &Stream) -> &str {
-    stream.codec.as_deref().unwrap_or("in an unknown format")
+    stream
+        .codec
+        .as_deref()
+        // ffprobe's word for a codec it does not know.
+        .filter(|codec| *codec != "none")
+        .unwrap_or("in an unknown format")
 }
 
 /// Whether the pixels of a H.264 or HEVC stream are such that Apple's decoders take them; see
-/// "Device limits" in `docs/media-player-compatibility.md`. A format that is not known counts
-/// as one they take: encoding a film again for a guess costs hours and quality.
+/// "Device limits" in `docs/media-player-compatibility.md`. A stream that does not
+/// say its format counts as one they take: encoding a film again for a guess costs hours and
+/// quality.
 fn devices_decode_pixels(stream: &Stream) -> bool {
     let Some(format) = stream
         .video
@@ -361,7 +362,8 @@ mod tests {
     //! 17. Pixels that devices do not decode: `warnings`, `video_can_be_copied()`.
     //! 18. An audio track without a language, by its place among the audio tracks: `warnings`.
     //!
-    //! 19. The wire form: JSON value.
+    //! 19. The wire form, with the name of every rule and warning: JSON value.
+    //! 20. Of several films the one marked default counts, else the first: `reasons`.
 
     use super::*;
     use crate::media::{AudioProps, Mp4Layout, VideoProps};
@@ -567,6 +569,42 @@ mod tests {
     }
 
     #[test]
+    fn of_several_films_the_default_one_counts() {
+        let two = |first, second| rules(&judged(vec![first, second, audio(2, "aac")]));
+
+        assert_eq!(
+            two(video(0, "mpeg4"), with("default", video(1, "h264"))),
+            []
+        );
+        assert_eq!(two(video(0, "h264"), video(1, "mpeg4")), []);
+        assert_eq!(two(video(0, "mpeg4"), video(1, "h264")), [Rule::VideoCodec]);
+    }
+
+    #[test]
+    fn every_rule_and_warning_has_a_fixed_name_on_the_wire() {
+        for (rule, name) in [
+            (Rule::Container, "container"),
+            (Rule::VideoStream, "video_stream"),
+            (Rule::VideoEncryption, "video_encryption"),
+            (Rule::VideoCodec, "video_codec"),
+            (Rule::AudioStream, "audio_stream"),
+            (Rule::AudioEncryption, "audio_encryption"),
+            (Rule::AudioCodec, "audio_codec"),
+        ] {
+            assert_eq!(serde_json::to_value(rule).unwrap(), json!(name));
+        }
+        for (kind, name) in [
+            (WarningKind::NotFaststart, "not_faststart"),
+            (WarningKind::Fragmented, "fragmented"),
+            (WarningKind::Hev1, "hev1"),
+            (WarningKind::PixelFormat, "pixel_format"),
+            (WarningKind::NoLanguage, "no_language"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(name));
+        }
+    }
+
+    #[test]
     fn encrypted_video_does_not_play_whatever_its_codec() {
         for codec in ["h264", "mpeg4"] {
             let verdict = judged(vec![encrypted(video(0, codec)), audio(1, "aac")]);
@@ -585,11 +623,14 @@ mod tests {
             assert!(message.contains(codec), "{message}");
         }
 
-        let mut unknown = video(0, "h264");
-        unknown.codec = None;
-        let verdict = judged(vec![unknown, audio(1, "aac")]);
-        assert_eq!(rules(&verdict), [Rule::VideoCodec]);
-        assert!(verdict.reasons[0].message.contains("unknown"));
+        for unknown in [None, Some("none")] {
+            let mut film = video(0, "h264");
+            film.codec = unknown.map(str::to_owned);
+            let verdict = judged(vec![film, audio(1, "aac")]);
+            assert_eq!(rules(&verdict), [Rule::VideoCodec]);
+            let message = &verdict.reasons[0].message;
+            assert!(message.contains("unknown format"), "{message}");
+        }
     }
 
     #[test]

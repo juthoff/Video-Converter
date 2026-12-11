@@ -255,7 +255,8 @@ impl Rational {
 
 impl MediaInfo {
     /// The video stream a player shows: the one marked default, else the first. Cover art is
-    /// never it.
+    /// never it. What Media Player takes for cover art is more; see
+    /// [`crate::media_player::main_video`].
     pub fn main_video(&self) -> Option<&Stream> {
         self.main_of(|stream| stream.kind == StreamKind::Video && !stream.is_cover_art())
     }
@@ -265,7 +266,8 @@ impl MediaInfo {
         self.main_of(|stream| stream.kind == StreamKind::Audio)
     }
 
-    fn main_of(&self, wanted: impl Fn(&Stream) -> bool) -> Option<&Stream> {
+    /// Of the streams that are `wanted`, the one marked default, else the first.
+    pub(crate) fn main_of(&self, wanted: impl Fn(&Stream) -> bool) -> Option<&Stream> {
         let mut candidates = self.streams.iter().filter(|stream| wanted(stream));
         candidates
             .clone()
