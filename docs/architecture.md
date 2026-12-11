@@ -98,6 +98,12 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
      Media Player refuses a file without one.
    - Text subtitles become `mov_text`. Picture subtitles, data and attached files are left out,
      each with a reason that the user sees.
+   - Tags, chapters, languages and dispositions are kept; HEVC is marked `hvc1`; the index goes
+     first.
+
+   `vc_ffmpeg::export` writes the file under a hidden part name beside the target and gives it
+   its name only when it is whole. A name that is taken gets a number (`Film (2).mp4`); a file is
+   replaced only when the user said so in the system's Save dialog, and the source never is.
 
    Cuts follow the same rule. A cut on a keyframe is a stream copy. A frame-accurate cut
    re-encodes only the group of pictures at each cut edge and copies everything between

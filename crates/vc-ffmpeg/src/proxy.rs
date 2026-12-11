@@ -23,8 +23,8 @@ const MAX_ALLOC: u32 = 256 * 1024 * 1024;
 const PROXY_MAX_WIDTH: u32 = 2160;
 
 /// The filters that turn HDR or wide-gamut video into normal video (BT.709), if it needs any:
-/// the 8 bits of a proxy hold neither, and not every webview shows them right.
-fn to_normal_colors(video: Option<&VideoProps>, tone_mapping: bool) -> Option<String> {
+/// 8 bits hold neither, and not every webview shows them right.
+pub(crate) fn to_normal_colors(video: Option<&VideoProps>, tone_mapping: bool) -> Option<String> {
     let video = video?;
     match video.color_transfer.as_deref() {
         // `tonemap` works on light and not on its encoded form, hence a step before it and one

@@ -4,7 +4,7 @@
 //! A plan is plain data. The UI shows it, and `vc_ffmpeg::export` turns it into arguments.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -254,6 +254,21 @@ pub struct Broken {
     pub rule: Option<Rule>,
     /// A sentence for the user that names the choice.
     pub message: String,
+}
+
+/// `path` with a number behind its name, for when the name is taken: `Film (2).mp4`. The first is
+/// `path` itself.
+pub fn numbered_name(path: &Path, number: u32) -> PathBuf {
+    if number < 2 {
+        return path.to_owned();
+    }
+    let mut name = path.file_stem().unwrap_or_default().to_owned();
+    name.push(format!(" ({number})"));
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
 }
 
 /// Plans the export of the file at `path`, which holds `media`.
@@ -524,8 +539,9 @@ fn other_video_action(stream: &Stream, choices: &Choices) -> Action {
 const MIN_KBPS: u32 = 32;
 const MAX_KBPS: u32 = 512;
 
-/// The most channels of an encoded track: what FFmpeg's AAC encoder can do.
-const MAX_CHANNELS: u32 = 8;
+/// The most channels of an encoded track: 5.1, the most that the devices Media Player serves
+/// take in AAC. More are mixed down.
+const MAX_CHANNELS: u32 = 6;
 
 fn audio_action(stream: &Stream, choices: &Choices) -> Action {
     if stream.encrypted {
@@ -769,9 +785,10 @@ mod tests {
     //!
     //! 20. The estimate grows with the class, is missing without a duration, and is shorter with
     //!     hardware: `estimate`.
+    //! 21. The wire form of a plan and of choices: JSON value, deserialised value.
     //! 22. An encoder brings its codec with it, and none but the known ones are read: `codec`,
     //!     wire names, `Encoder::from_name()`.
-    //! 21. The wire form of a plan and of choices: JSON value, deserialised value.
+    //! 23. A taken name gets a number before its extension: `numbered_name()`.
 
     use super::*;
     use crate::error::ErrorKind;
@@ -1189,8 +1206,8 @@ mod tests {
             (Some(1), 96, 1),
             (Some(2), 160, 2),
             (Some(6), 416, 6),
-            (Some(8), 512, 8),
-            (Some(16), 512, 8),
+            (Some(8), 416, 6),
+            (Some(16), 416, 6),
             (Some(0), 96, 1),
             (None, 160, 2),
         ] {
@@ -1493,6 +1510,15 @@ mod tests {
         let encode = video_encode(&plan);
         assert_eq!((encode.codec, encode.ten_bit), (VideoCodec::H264, false));
         assert!(encode.normal_colors);
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        let name = |path, number| numbered_name(Path::new(path), number);
+        assert_eq!(name("v/Film.mp4", 1), Path::new("v/Film.mp4"));
+        assert_eq!(name("v/Film.mp4", 2), Path::new("v/Film (2).mp4"));
+        assert_eq!(name("v/Film 1.5.mp4", 10), Path::new("v/Film 1.5 (10).mp4"));
+        assert_eq!(name("v/Film", 3), Path::new("v/Film (3)"));
     }
 
     #[test]
