@@ -242,6 +242,10 @@ is kept, and saving the settings makes the next use search again. A search that 
 too, for five seconds (`FAILURE_MEMORY`): an import of many files without FFmpeg searches, and
 logs its warning, once and not once per file.
 
+When the app exits, an ffprobe that is still running is stopped (`vc_ffmpeg::run::Questions`):
+its time limit is kept by a thread of the app, so on a network drive that stalls it would outlive
+the app.
+
 A file that cannot be read is not an error of the app. It stays in the list with the reason.
 
 ## Thumbnails
@@ -385,6 +389,10 @@ The app logs through `tracing`. The shell writes the events as JSON lines to
 `video-converter.<date>.log` in the OS log directory, starts a new file each day and keeps the
 newest seven. FFmpeg's stderr is not mixed into that log: each job gets its own file,
 `jobs/<job id>.log` in the same directory (`vc_ffmpeg::job_log`).
+
+Logs get attached to bug reports, and a path usually holds the account name. So the app log names
+no file and no folder: a failure is logged with its error kind, and an FFmpeg that was found with
+where it came from (bundled, settings or `PATH`) and its version.
 
 ## Settings
 

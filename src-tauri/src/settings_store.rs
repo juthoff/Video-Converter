@@ -29,7 +29,8 @@ pub struct SettingsStore {
 
 impl SettingsStore {
     /// Loads the settings from `dir`. This never fails, because the app must start whatever
-    /// state the file is in; the returned sentences say what could not be used.
+    /// state the file is in; the returned sentences say what could not be used. They are for the
+    /// log and name no folder, since that usually holds the account name.
     pub fn open(dir: Option<PathBuf>) -> (Self, Vec<String>) {
         let (settings, warnings) = dir.as_deref().map(load).unwrap_or_default();
         let store = Self {
@@ -78,10 +79,8 @@ fn load(dir: &Path) -> (Settings, Vec<String>) {
             return (Settings::default(), Vec::new());
         }
         Err(error) => {
-            let warning = format!(
-                "The settings file {} could not be read ({error}); using the defaults.",
-                file.display()
-            );
+            let warning =
+                format!("The settings file could not be read ({error}); using the defaults.");
             return (Settings::default(), vec![warning]);
         }
     };
@@ -90,14 +89,12 @@ fn load(dir: &Path) -> (Settings, Vec<String>) {
         let aside = dir.join(INVALID_SETTINGS_FILE);
         // The rename replaces an older copy: only the latest unreadable file is kept.
         loaded.warnings.push(match fs::rename(&file, &aside) {
-            Ok(()) => format!(
-                "The unreadable settings file was kept as {}.",
-                aside.display()
-            ),
+            Ok(()) => {
+                format!("The unreadable settings file was kept as {INVALID_SETTINGS_FILE}.")
+            }
             Err(error) => format!(
-                "The unreadable settings file {} could not be set aside ({error}); the next \
-                 change to the settings overwrites it.",
-                file.display()
+                "The unreadable settings file could not be set aside ({error}); the next \
+                 change to the settings overwrites it."
             ),
         });
     }
@@ -164,6 +161,8 @@ mod tests {
     //!     after a restart.
     //! 22. A failed rename removes the `.part` file and reports I/O with the settings path:
     //!     error `kind`, `detail`, the folder's entries, `get()`.
+    //! 24. No warning names the config folder, which holds the account name and would end up in
+    //!     the log (issue #113): the warnings about a corrupt and an unreadable file.
     //! 23. Concurrent updates from several threads leave file and memory alike: file text against
     //!     `get()`, the folder's entries, `get()` after a restart.
 
@@ -411,6 +410,24 @@ mod tests {
 
         assert_eq!(store.get(), Settings::default());
         assert!(!warnings.is_empty());
+    }
+
+    #[test]
+    fn no_warning_names_the_config_folder() {
+        let corrupt = tempfile::tempdir().unwrap();
+        fs::write(corrupt.path().join(SETTINGS_FILE), "{ not json").unwrap();
+        let unreadable = tempfile::tempdir().unwrap();
+        fs::create_dir(unreadable.path().join(SETTINGS_FILE)).unwrap();
+
+        for dir in [corrupt, unreadable] {
+            let (_store, warnings) = open_in(dir.path());
+
+            assert!(!warnings.is_empty());
+            let folder = dir.path().display().to_string();
+            for warning in warnings {
+                assert!(!warning.contains(&folder), "{warning}");
+            }
+        }
     }
 
     #[test]
