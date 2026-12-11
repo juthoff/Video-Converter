@@ -9,6 +9,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::str::FromStr;
 use std::time::Duration;
 
 use serde::de::{MapAccess, Visitor};
@@ -59,7 +60,7 @@ pub fn probe_args(path: &Path) -> Result<Vec<String>, FfmpegError> {
 }
 
 /// Sample entry types that mark a track as encrypted. ffprobe prints them as the codec tag for
-/// some files; [`mp4_encrypted_tracks`] reads them from the file for the rest.
+/// some files; [`scan_mp4`] reads them from the file for the rest.
 const ENCRYPTED_SAMPLE_ENTRIES: [&str; 5] = ["encv", "enca", "drms", "drmi", "p608"];
 
 /// An object's members in the order the document has them. `serde_json`'s own map sorts its
@@ -127,7 +128,7 @@ struct RawProbe {
     chapters: Vec<RawChapter>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct RawFormat {
     format_name: Option<Value>,
     format_long_name: Option<Value>,
@@ -184,27 +185,20 @@ fn text(value: Option<&Value>) -> Option<String> {
 }
 
 /// A value as a whole number, whether ffprobe wrote `2` or `"2"`.
-fn whole<T: TryFrom<u64>>(value: Option<&Value>) -> Option<T> {
-    let number = match value? {
-        Value::Number(number) => number.as_u64()?,
-        Value::String(text) => text.parse().ok()?,
-        _ => return None,
-    };
-    T::try_from(number).ok()
+fn whole<T: FromStr>(value: Option<&Value>) -> Option<T> {
+    text(value)?.parse().ok()
 }
 
 /// A value as a point in time, in seconds. It may lie before zero.
 fn time(value: Option<&Value>) -> Option<f64> {
-    let number = match value? {
-        Value::Number(number) => number.as_f64()?,
-        Value::String(text) => text.parse().ok()?,
-        _ => return None,
-    };
-    number.is_finite().then_some(number)
+    text(value)?
+        .parse()
+        .ok()
+        .filter(|number: &f64| number.is_finite())
 }
 
-/// A value as seconds or another finite, non-negative measure.
-fn measure(value: Option<&Value>) -> Option<f64> {
+/// A value as a length of time, in seconds. Unlike a point in [`time`], it is never below zero.
+fn non_negative(value: Option<&Value>) -> Option<f64> {
     time(value).filter(|number| *number >= 0.0)
 }
 
@@ -258,7 +252,7 @@ fn stream_kind(codec_type: Option<&Value>) -> StreamKind {
     }
 }
 
-fn stream(raw: RawStream, position: usize) -> Stream {
+fn stream_from_raw(raw: RawStream, position: usize) -> Stream {
     let kind = stream_kind(raw.codec_type.as_ref());
     // ffprobe lists every disposition it knows with 0 or 1; only the ones set to 1 are kept.
     let dispositions: Vec<String> = raw
@@ -314,12 +308,20 @@ fn stream(raw: RawStream, position: usize) -> Stream {
         language: text(raw.tags.get("language")).filter(|language| language != "und"),
         title: tag_text(raw.tags.get("title")),
         start_time: time(raw.start_time.as_ref()),
-        duration: measure(raw.duration.as_ref()),
+        duration: non_negative(raw.duration.as_ref()),
         bit_rate: whole(raw.bit_rate.as_ref()),
         dispositions,
         tags: raw.tags.into_tags(),
         video,
         audio,
+    }
+}
+
+/// The error for a file that is not media the app can read.
+fn unreadable(path: &Path, reason: String) -> FfmpegError {
+    FfmpegError::MediaUnreadable {
+        path: path.to_owned(),
+        reason,
     }
 }
 
@@ -329,44 +331,39 @@ fn stream(raw: RawStream, position: usize) -> Stream {
 /// Output that does not describe at least one stream is [`FfmpegError::MediaUnreadable`]. A
 /// single odd or missing value never is: it becomes an empty value.
 pub fn parse_probe(path: &Path, json: &str) -> Result<MediaInfo, FfmpegError> {
-    let unreadable = |reason: String| FfmpegError::MediaUnreadable {
-        path: path.to_owned(),
-        reason,
-    };
-    let raw: RawProbe = serde_json::from_str(json)
-        .map_err(|error| unreadable(format!("ffprobe's answer could not be read: {error}")))?;
+    let raw: RawProbe = serde_json::from_str(json).map_err(|error| {
+        unreadable(path, format!("ffprobe's answer could not be read: {error}"))
+    })?;
     if raw.streams.is_empty() {
-        return Err(unreadable("ffprobe found no streams.".to_owned()));
+        return Err(unreadable(path, "ffprobe found no streams.".to_owned()));
     }
 
-    let format = raw.format;
-    let value =
-        |pick: fn(&RawFormat) -> &Option<Value>| format.as_ref().and_then(|f| pick(f).as_ref());
+    let format = raw.format.unwrap_or_default();
     Ok(MediaInfo {
-        container: text(value(|f| &f.format_name)).unwrap_or_default(),
-        container_name: text(value(|f| &f.format_long_name)),
-        start_time: time(value(|f| &f.start_time)),
-        duration: measure(value(|f| &f.duration)),
-        size: whole(value(|f| &f.size)),
-        bit_rate: whole(value(|f| &f.bit_rate)),
+        container: text(format.format_name.as_ref()).unwrap_or_default(),
+        container_name: text(format.format_long_name.as_ref()),
+        start_time: time(format.start_time.as_ref()),
+        duration: non_negative(format.duration.as_ref()),
+        size: whole(format.size.as_ref()),
+        bit_rate: whole(format.bit_rate.as_ref()),
         streams: raw
             .streams
             .into_iter()
             .enumerate()
-            .map(|(position, raw)| stream(raw, position))
+            .map(|(position, raw)| stream_from_raw(raw, position))
             .collect(),
         chapters: raw
             .chapters
             .into_iter()
             .filter_map(|chapter| {
                 Some(Chapter {
-                    start: measure(chapter.start_time.as_ref())?,
-                    end: measure(chapter.end_time.as_ref())?,
+                    start: non_negative(chapter.start_time.as_ref())?,
+                    end: non_negative(chapter.end_time.as_ref())?,
                     title: tag_text(chapter.tags.get("title")),
                 })
             })
             .collect(),
-        tags: format.map(|f| f.tags.into_tags()).unwrap_or_default(),
+        tags: format.tags.into_tags(),
         mp4_layout: None,
     })
 }
@@ -396,93 +393,94 @@ struct BoxReader<R> {
     headers_left: usize,
 }
 
-/// Reads the box header at `at`. `limit` is where the enclosing box (or the file) ends.
-///
-/// `None` means there is no further box: the data ends, or the header makes no sense. A box
-/// that claims to run past `limit` is cut off there, because a file that was not written to its
-/// end still has a readable start.
-fn read_box<R: Read + Seek>(
-    reader: &mut BoxReader<R>,
-    at: u64,
-    limit: u64,
-) -> io::Result<Option<BoxHeader>> {
-    let Some(mut contents) = at.checked_add(8).filter(|end| *end <= limit) else {
-        return Ok(None);
-    };
-    // INVARIANT: this is the only place a header is read, so it is the only place the budget is
-    // charged. Every nested walk passes the same `reader` on and so draws on the same budget.
-    if reader.headers_left == 0 {
-        return Ok(None);
-    }
-    reader.headers_left -= 1;
-    let source = &mut reader.source;
-    let mut header = [0u8; 8];
-    source.seek(SeekFrom::Start(at))?;
-    source.read_exact(&mut header)?;
-    let kind = [header[4], header[5], header[6], header[7]];
-    let size = match u32::from_be_bytes([header[0], header[1], header[2], header[3]]) {
-        // The box runs to the end of what encloses it.
-        0 => limit - at,
-        // The real size follows the type as a 64-bit number.
-        1 => {
-            let Some(after) = contents.checked_add(8).filter(|end| *end <= limit) else {
-                return Ok(None);
-            };
-            let mut large = [0u8; 8];
-            source.read_exact(&mut large)?;
-            contents = after;
-            u64::from_be_bytes(large)
+impl<R: Read + Seek> BoxReader<R> {
+    fn new(source: R) -> Self {
+        Self {
+            source,
+            headers_left: MAX_BOX_HEADERS,
         }
-        size => u64::from(size),
-    };
-    // INVARIANT: a box is never shorter than its own header. Without this check a size of 0..8
-    // would make the walk stand still or go backwards.
-    if size < contents - at {
-        return Ok(None);
     }
-    let end = at.checked_add(size).map_or(limit, |end| end.min(limit));
-    Ok(Some(BoxHeader {
-        kind,
-        contents,
-        end,
-    }))
-}
 
-/// Calls `visit` for the boxes between `from` and `limit`, at most [`MAX_BOXES_PER_LEVEL`] of
-/// them, until it returns `false`.
-fn each_box<R: Read + Seek>(
-    reader: &mut BoxReader<R>,
-    from: u64,
-    limit: u64,
-    mut visit: impl FnMut(&mut BoxReader<R>, BoxHeader) -> io::Result<bool>,
-) -> io::Result<()> {
-    let mut at = from;
-    for _ in 0..MAX_BOXES_PER_LEVEL {
-        let Some(header) = read_box(reader, at, limit)? else {
-            break;
+    /// Reads the box header at `at`. `limit` is where the enclosing box (or the file) ends.
+    ///
+    /// `None` means there is no further box: the data ends, or the header makes no sense. A box
+    /// that claims to run past `limit` is cut off there, because a file that was not written to
+    /// its end still has a readable start.
+    fn read_box(&mut self, at: u64, limit: u64) -> io::Result<Option<BoxHeader>> {
+        let Some(mut contents) = at.checked_add(8).filter(|end| *end <= limit) else {
+            return Ok(None);
         };
-        if !visit(reader, header)? {
-            break;
+        // INVARIANT: this is the only place a header is read, so it is the only place the budget
+        // is charged. Every nested walk goes through the same reader and so draws on the same
+        // budget.
+        if self.headers_left == 0 {
+            return Ok(None);
         }
-        at = header.end;
+        self.headers_left -= 1;
+        let mut header = [0u8; 8];
+        self.source.seek(SeekFrom::Start(at))?;
+        self.source.read_exact(&mut header)?;
+        let kind = [header[4], header[5], header[6], header[7]];
+        let size = match u32::from_be_bytes([header[0], header[1], header[2], header[3]]) {
+            // The box runs to the end of what encloses it.
+            0 => limit - at,
+            // The real size follows the type as a 64-bit number.
+            1 => {
+                let Some(after) = contents.checked_add(8).filter(|end| *end <= limit) else {
+                    return Ok(None);
+                };
+                let mut large = [0u8; 8];
+                self.source.read_exact(&mut large)?;
+                contents = after;
+                u64::from_be_bytes(large)
+            }
+            size => u64::from(size),
+        };
+        // INVARIANT: a box is never shorter than its own header. Without this check a size of
+        // 0..8 would make the walk stand still or go backwards.
+        if size < contents - at {
+            return Ok(None);
+        }
+        let end = at.checked_add(size).map_or(limit, |end| end.min(limit));
+        Ok(Some(BoxHeader {
+            kind,
+            contents,
+            end,
+        }))
     }
-    Ok(())
-}
 
-/// The first box of type `kind` directly inside `parent`.
-fn child<R: Read + Seek>(
-    reader: &mut BoxReader<R>,
-    parent: BoxHeader,
-    kind: &[u8; 4],
-) -> io::Result<Option<BoxHeader>> {
-    let mut found = None;
-    each_box(reader, parent.contents, parent.end, |_, header| {
-        if header.kind == *kind {
-            found = Some(header);
+    /// Calls `visit` for the boxes between `from` and `limit`, at most [`MAX_BOXES_PER_LEVEL`]
+    /// of them, until it returns `false`.
+    fn each_box(
+        &mut self,
+        from: u64,
+        limit: u64,
+        mut visit: impl FnMut(&mut Self, BoxHeader) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let mut at = from;
+        for _ in 0..MAX_BOXES_PER_LEVEL {
+            let Some(header) = self.read_box(at, limit)? else {
+                break;
+            };
+            if !visit(self, header)? {
+                break;
+            }
+            at = header.end;
         }
-        Ok(found.is_none())
-    })?;
-    Ok(found)
+        Ok(())
+    }
+
+    /// The first box of type `kind` directly inside `parent`.
+    fn child(&mut self, parent: BoxHeader, kind: &[u8; 4]) -> io::Result<Option<BoxHeader>> {
+        let mut found = None;
+        self.each_box(parent.contents, parent.end, |_, header| {
+            if header.kind == *kind {
+                found = Some(header);
+            }
+            Ok(found.is_none())
+        })?;
+        Ok(found)
+    }
 }
 
 /// Box types a file of the MP4 family can start with.
@@ -507,21 +505,18 @@ fn track_is_encrypted<R: Read + Seek>(
 ) -> io::Result<bool> {
     let mut parent = trak;
     for kind in [b"mdia", b"minf", b"stbl", b"stsd"] {
-        match child(reader, parent, kind)? {
-            Some(found) => parent = found,
-            None => return Ok(false),
-        }
+        let Some(found) = reader.child(parent, kind)? else {
+            return Ok(false);
+        };
+        parent = found;
     }
     // stsd: version and flags (4 bytes), entry count (4), then the first entry's header.
+    let Some(at) = parent.contents.checked_add(8) else {
+        return Ok(false);
+    };
     // A sample entry starts as a box does (size, then type), so `read_box` reads it and its
     // `kind` is the sample entry type.
-    let Some(entry) = parent
-        .contents
-        .checked_add(8)
-        .map(|at| read_box(reader, at, parent.end))
-        .transpose()?
-        .flatten()
-    else {
+    let Some(entry) = reader.read_box(at, parent.end)? else {
         return Ok(false);
     };
     Ok(ENCRYPTED_SAMPLE_ENTRIES
@@ -529,15 +524,44 @@ fn track_is_encrypted<R: Read + Seek>(
         .any(|name| name.as_bytes() == entry.kind))
 }
 
+/// Adds what the index `moov` says to `scan`: whether the file is fragmented, and its tracks.
+fn scan_moov<R: Read + Seek>(
+    reader: &mut BoxReader<R>,
+    moov: BoxHeader,
+    scan: &mut Mp4Scan,
+) -> io::Result<()> {
+    // INVARIANT: every `trak` is listed before any is walked into. The walks spend the header
+    // budget; listing first keeps one flag per track (which `apply_mp4_scan` counts on) and still
+    // sees an `mvex` that follows the tracks.
+    let mut tracks = Vec::new();
+    reader.each_box(moov.contents, moov.end, |_, inner| {
+        match &inner.kind {
+            b"mvex" => scan.layout.fragmented = true,
+            b"trak" => tracks.push(inner),
+            _ => {}
+        }
+        Ok(true)
+    })?;
+    for trak in tracks {
+        let encrypted = track_is_encrypted(reader, trak)?;
+        scan.encrypted_tracks.push(encrypted);
+    }
+    Ok(())
+}
+
 /// Walks the top-level boxes, and the first `moov` down to each track's first sample entry
-/// (`trak/mdia/minf/stbl/stsd`). `None` when the data is not ISO BMFF.
-fn scan_mp4<R: Read + Seek>(source: &mut R) -> io::Result<Option<Mp4Scan>> {
+/// (`trak/mdia/minf/stbl/stsd`). `None` when the data does not start like an ISO BMFF file.
+///
+/// ffprobe reports none of this: not where the index is (faststart means a `moov` comes before
+/// the first `mdat`), not whether the file is fragmented (a top-level `moof`, or an `mvex` in
+/// `moov`), and it names the codec inside an encrypted track as if it were not encrypted.
+///
+/// Damaged or cut-off data ends the walk, and so does the budget of [`MAX_BOX_HEADERS`]. What was
+/// seen until then is reported, and the caller is not told: no normal file comes near that.
+fn scan_mp4<R: Read + Seek>(mut source: R) -> io::Result<Option<Mp4Scan>> {
     let length = source.seek(SeekFrom::End(0))?;
-    let reader = &mut BoxReader {
-        source,
-        headers_left: MAX_BOX_HEADERS,
-    };
-    match read_box(reader, 0, length)? {
+    let mut reader = BoxReader::new(source);
+    match reader.read_box(0, length)? {
         Some(first) if FIRST_BOXES.contains(&&first.kind) => {}
         _ => return Ok(None),
     }
@@ -551,7 +575,7 @@ fn scan_mp4<R: Read + Seek>(source: &mut R) -> io::Result<Option<Mp4Scan>> {
     };
     let mut media_data_seen = false;
     let mut index_seen = false;
-    each_box(reader, 0, length, |reader, header| {
+    reader.each_box(0, length, |reader, header| {
         match &header.kind {
             b"mdat" => media_data_seen = true,
             b"moof" => scan.layout.fragmented = true,
@@ -560,50 +584,13 @@ fn scan_mp4<R: Read + Seek>(source: &mut R) -> io::Result<Option<Mp4Scan>> {
             b"moov" if !index_seen => {
                 index_seen = true;
                 scan.layout.faststart = !media_data_seen;
-                // INVARIANT: every `trak` is listed before any is walked into. The walks spend
-                // the header budget; listing first keeps one flag per track (which
-                // `apply_mp4_scan` counts on) and still sees an `mvex` that follows the tracks.
-                let mut tracks = Vec::new();
-                each_box(reader, header.contents, header.end, |_, inner| {
-                    match &inner.kind {
-                        b"mvex" => scan.layout.fragmented = true,
-                        b"trak" => tracks.push(inner),
-                        _ => {}
-                    }
-                    Ok(true)
-                })?;
-                for trak in tracks {
-                    let encrypted = track_is_encrypted(reader, trak)?;
-                    scan.encrypted_tracks.push(encrypted);
-                }
+                scan_moov(reader, header, &mut scan)?;
             }
             _ => {}
         }
         Ok(true)
     })?;
     Ok(Some(scan))
-}
-
-/// Where the index of an MP4-family file is and whether the file is fragmented, from its box
-/// headers. ffprobe reports neither.
-///
-/// `faststart` means a `moov` box comes before the first `mdat`. `fragmented` means there is a
-/// top-level `moof` box or an `mvex` box in `moov`. `Ok(None)` means the data does not start
-/// like an ISO BMFF file. Damaged or cut-off data ends the walk, and what was seen until then
-/// is reported.
-pub fn mp4_layout<R: Read + Seek>(reader: &mut R) -> io::Result<Option<Mp4Layout>> {
-    Ok(scan_mp4(reader)?.map(|scan| scan.layout))
-}
-
-/// For each track of an MP4-family file, in the file's order, whether it is encrypted. Empty
-/// when the data is not ISO BMFF or has no tracks.
-///
-/// ffprobe names the codec inside an encrypted track as if it were not encrypted, so the
-/// sample entry type in the file is the only sign.
-pub fn mp4_encrypted_tracks<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<bool>> {
-    Ok(scan_mp4(reader)?
-        .map(|scan| scan.encrypted_tracks)
-        .unwrap_or_default())
 }
 
 /// Whether ffprobe's format name is the demuxer for MP4, M4V, M4A, MOV and 3GP.
@@ -649,16 +636,12 @@ pub fn probe(ffprobe: &Path, runner: &dyn Runner, path: &Path) -> Result<MediaIn
         )));
     }
 
-    let unreadable = |reason: String| FfmpegError::MediaUnreadable {
-        path: path.to_owned(),
-        reason,
-    };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = runner.run(ffprobe, &args).map_err(|error| {
         // INVARIANT: `TimedOut` is the kind a `Runner` reports for a process it killed for
         // running too long (see `run.rs`). Any other error means ffprobe itself did not run.
         if error.kind() == io::ErrorKind::TimedOut {
-            unreadable(format!("ffprobe ran out of time: {error}"))
+            unreadable(path, format!("ffprobe ran out of time: {error}"))
         } else {
             FfmpegError::Unusable {
                 path: ffprobe.to_owned(),
@@ -670,14 +653,14 @@ pub fn probe(ffprobe: &Path, runner: &dyn Runner, path: &Path) -> Result<MediaIn
         // The start of what ffprobe printed says why; a damaged file can make it print the
         // same complaint thousands of times, and this text goes to the UI and the log.
         let reason = output.stderr.trim().chars().take(MAX_REASON_CHARS);
-        return Err(unreadable(reason.collect()));
+        return Err(unreadable(path, reason.collect()));
     }
     let mut info = parse_probe(path, &output.stdout)?;
 
     if is_mp4_family(&info.container) {
         // The layout is extra knowledge. A file that cannot be opened for it (moved away,
         // locked) is still described by what ffprobe said.
-        let scan = File::open(path).and_then(|mut file| scan_mp4(&mut file));
+        let scan = File::open(path).and_then(scan_mp4);
         if let Ok(Some(scan)) = scan {
             apply_mp4_scan(&mut info, scan);
         }
@@ -812,6 +795,18 @@ mod tests {
 
     fn some(text: &str) -> Option<String> {
         Some(text.to_owned())
+    }
+
+    /// The layout [`scan_mp4`] finds.
+    fn mp4_layout<R: Read + Seek>(source: &mut R) -> io::Result<Option<Mp4Layout>> {
+        Ok(scan_mp4(source)?.map(|scan| scan.layout))
+    }
+
+    /// The flags [`scan_mp4`] finds, one per track; none when it finds no MP4.
+    fn mp4_encrypted_tracks<R: Read + Seek>(source: &mut R) -> io::Result<Vec<bool>> {
+        Ok(scan_mp4(source)?
+            .map(|scan| scan.encrypted_tracks)
+            .unwrap_or_default())
     }
 
     fn strings(texts: &[&str]) -> Vec<String> {
