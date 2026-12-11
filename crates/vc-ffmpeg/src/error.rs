@@ -79,6 +79,10 @@ pub enum FfmpegError {
     /// end of what it printed.
     #[error("FFmpeg could not finish its work on the file.")]
     JobFailed { reason: String },
+    /// An export finished, but its file failed the check (`vc_core::export::check_export`).
+    /// `reason` is written for the user.
+    #[error("{reason}")]
+    ExportCheckFailed { reason: String },
 }
 
 fn not_found_message(settings_dir: Option<&Path>) -> String {
@@ -109,6 +113,7 @@ impl FfmpegError {
             FfmpegError::MediaUnreadable { .. } => ErrorKind::MediaUnreadable,
             FfmpegError::ProbeTimedOut { .. } => ErrorKind::MediaTimedOut,
             FfmpegError::JobFailed { .. } => ErrorKind::FfmpegFailed,
+            FfmpegError::ExportCheckFailed { .. } => ErrorKind::ExportCheckFailed,
         }
     }
 
@@ -136,7 +141,9 @@ impl FfmpegError {
             | FfmpegError::ProbeTimedOut { .. }
             | FfmpegError::NotFound { .. }
             | FfmpegError::TooOld { .. }
-            | FfmpegError::MissingEncoders { .. } => None,
+            | FfmpegError::MissingEncoders { .. }
+            // The message says it all.
+            | FfmpegError::ExportCheckFailed { .. } => None,
         }
     }
 }
@@ -170,6 +177,8 @@ mod tests {
     //! 14. A failed job without output has no detail: `detail()`.
     //! 15. A file that took too long to read is named, with what took long and what to do, and is
     //!     not called unreadable: `kind()`, `to_string()`, `detail()`.
+    //! 16. A failed check of an export says why in its message and has no detail: `kind()`,
+    //!     `to_string()`, `detail()`.
 
     use super::*;
     use crate::version::{Version, MIN_VERSION};
@@ -427,6 +436,20 @@ mod tests {
             reason: String::new(),
         };
 
+        assert_eq!(error.detail(), None);
+    }
+
+    #[test]
+    fn a_failed_check_says_why_in_its_message() {
+        let error = FfmpegError::ExportCheckFailed {
+            reason: "The finished file is 3.0 s long, but the film is 90.0 s.".to_owned(),
+        };
+
+        assert_eq!(error.kind(), ErrorKind::ExportCheckFailed);
+        assert_eq!(
+            error.to_string(),
+            "The finished file is 3.0 s long, but the film is 90.0 s."
+        );
         assert_eq!(error.detail(), None);
     }
 }

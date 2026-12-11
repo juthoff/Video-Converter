@@ -1155,7 +1155,7 @@ describe("the repository's files", () => {
     assert.ok(mediaSrc.includes("http://asset.localhost"), mediaSrc.join(" "));
   });
 
-  it("the error kinds are the same in Rust and in the UI, media_timed_out among the eleven", async () => {
+  it("the error kinds are the same in Rust and in the UI, export_check_failed among the twelve", async () => {
     const rustFile = path.join("crates", "vc-core", "src", "error.rs");
     const uiFile = path.join("ui", "src", "backend.ts");
     const rustSource = await readFile(path.join(REPO, rustFile), "utf8");
@@ -1167,8 +1167,8 @@ describe("the repository's files", () => {
     assert.ok(union, `no ErrorKind union in ${uiFile}`);
     const ui = [...union[1].matchAll(/"([a-z_]+)"/g)].map((match) => match[1]);
 
-    assert.equal(rust.length, 11, `Rust: ${rust.join(", ")}`);
-    assert.ok(rust.includes("media_timed_out"), `Rust: ${rust.join(", ")}`);
+    assert.equal(rust.length, 12, `Rust: ${rust.join(", ")}`);
+    assert.ok(rust.includes("export_check_failed"), `Rust: ${rust.join(", ")}`);
     assert.deepEqual([...ui].sort(), [...rust].sort());
   });
 });

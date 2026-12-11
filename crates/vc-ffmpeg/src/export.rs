@@ -9,15 +9,19 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use vc_core::export::{numbered_name, Action, Encoder, ExportPlan, StreamPlan, VideoCodec};
+use vc_core::export::{
+    check_export, numbered_name, Action, Encoder, ExportPlan, StreamPlan, VideoCodec,
+};
 use vc_core::media::{MediaInfo, Stream, StreamKind};
 
 use crate::encoders;
 use crate::error::FfmpegError;
 use crate::input::{file_argument, input_arguments};
 use crate::job::{self, CancelToken, JobEnd, Priority};
+use crate::probe::{probe, PROBE_TIMEOUT};
 use crate::progress;
 use crate::proxy::{to_normal_colors, Ffmpeg};
+use crate::run::{Questions, SystemRunner};
 
 /// The most memory, in bytes, that FFmpeg may ask for at once. A picture in 8K fits several
 /// times, and so does the silence for half an hour without sound.
@@ -309,6 +313,8 @@ pub struct Exported {
     pub path: PathBuf,
     /// The hardware encoder that failed, after which the software one did the work.
     pub instead_of: Option<Encoder>,
+    /// What the check of the file still warns about, as sentences. It plays.
+    pub warnings: Vec<String>,
 }
 
 impl Exported {
@@ -382,13 +388,56 @@ pub fn export(
         if fs::metadata(&part).map_err(io_error)?.len() == 0 {
             return Err(failed("FFmpeg ended without writing the file."));
         }
+        // Before it gets its name: a file that fails leaves nothing, as a failed export does.
+        let warnings = match ffmpeg.ffprobe {
+            Some(ffprobe) => check(ffprobe, ffmpeg.questions, &part, &target.path, media)?,
+            None => Vec::new(),
+        };
+        // A cancel that came while the file was checked still wins: nothing is kept.
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
         let path = put_in_place(&part, source, target).map_err(io_error)?;
-        Ok(Some(Exported { path, instead_of }))
+        Ok(Some(Exported {
+            path,
+            instead_of,
+            warnings,
+        }))
     });
     // After the rename the part file is gone, and that is fine.
     let _ = fs::remove_file(&part);
     let _ = fs::remove_dir(&work);
     result
+}
+
+/// Reads the finished `part` with `ffprobe` and checks it as the file `name` against the film
+/// `source` ([`vc_core::export::check_export`]). Gives the warnings that remain.
+fn check(
+    ffprobe: &Path,
+    questions: Option<&Questions>,
+    part: &Path,
+    name: &Path,
+    source: &MediaInfo,
+) -> Result<Vec<String>, FfmpegError> {
+    let runner = SystemRunner {
+        timeout: PROBE_TIMEOUT,
+        questions: questions.cloned().unwrap_or_default(),
+    };
+    let failed = |reason: &str| FfmpegError::ExportCheckFailed {
+        reason: reason.to_owned(),
+    };
+    let output = match probe(ffprobe, &runner, part) {
+        Ok(output) => output,
+        // The file FFmpeg just wrote is the trouble, not the source; and its name is ours.
+        Err(FfmpegError::MediaUnreadable { .. }) => {
+            return Err(failed("The finished file cannot be read."))
+        }
+        Err(FfmpegError::ProbeTimedOut { .. }) => {
+            return Err(failed("Reading the finished file took too long."))
+        }
+        Err(other) => return Err(other),
+    };
+    check_export(name, source, &output).map_err(|error| failed(&error.to_string()))
 }
 
 /// Runs FFmpeg once, writing `part`. Says whether it finished; `false` when it was cancelled.
@@ -1118,9 +1167,12 @@ mod tests {
                 cancel: &CancelToken,
                 on_line: &mut dyn FnMut(&str),
             ) -> Result<Option<Exported>, FfmpegError> {
+                // The fake writes no film, which a check would refuse.
                 let ffmpeg = Ffmpeg {
                     path: &self.program,
                     tone_mapping: false,
+                    ffprobe: None,
+                    questions: None,
                 };
                 export(ffmpeg, source, film, plan, target, cancel, on_line)
             }
@@ -1189,6 +1241,7 @@ mod tests {
                 Exported {
                     path: fake.out("film.mp4"),
                     instead_of: Some(Encoder::H264VideoToolbox),
+                    warnings: Vec::new(),
                 }
             );
             assert!(done.note().unwrap().contains("h264_videotoolbox failed"));

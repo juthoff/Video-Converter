@@ -131,7 +131,8 @@ fn search_failure(error: &FfmpegError) -> Option<FfmpegError> {
         | FfmpegError::InvalidPath { .. }
         | FfmpegError::MediaUnreadable { .. }
         | FfmpegError::ProbeTimedOut { .. }
-        | FfmpegError::JobFailed { .. } => None,
+        | FfmpegError::JobFailed { .. }
+        | FfmpegError::ExportCheckFailed { .. } => None,
     }
 }
 

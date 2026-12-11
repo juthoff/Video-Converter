@@ -110,6 +110,8 @@ fn ffmpeg(tone_mapping: bool) -> Ffmpeg<'static> {
     Ffmpeg {
         path: Path::new(FFMPEG),
         tone_mapping,
+        ffprobe: None,
+        questions: None,
     }
 }
 

@@ -132,6 +132,12 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    file again: the queue never takes a plan from the UI. A failed job keeps what FFmpeg said, in
    the job and in `<log folder>/jobs/export-<id>.log`.
 
+   "Done" means "will play" (ADR 0004). Before a finished file gets its name, ffprobe reads it
+   and `vc_core::export::check_export` checks it: Media Player's verdict, faststart, and its
+   length against the film's (within a second, or a thousandth of a long film, at most 5 s). A file that fails
+   is not kept, and the job fails with `export_check_failed` and the reason. A job that is done
+   carries what the verdict still warns about, such as a track without a language.
+
    While exports wait or run, closing the window and Cmd+Q ask first. On macOS the app has its
    own Quit item for that: Tauri's ends the app without a word. The Dock's Quit and logging out
    cannot be asked about; they still stop every export and leave no part file, as every exit
@@ -436,6 +442,7 @@ ever appears in `detail`.
 | `media_timed_out` | reading the file took too long; it may be a good file |
 | `cannot_convert` | no export makes the file play in Media Player: it holds no video, or is copy-protected |
 | `ffmpeg_failed` | FFmpeg started on a piece of work and ended with an error; the detail holds the end of what it printed |
+| `export_check_failed` | an export finished, but the file would not play as planned; the message says why, and the file is not kept |
 
 The app logs through `tracing`. The shell writes the events as JSON lines to
 `video-converter.<date>.log` in the OS log directory, starts a new file each day and keeps the

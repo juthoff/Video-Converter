@@ -26,6 +26,7 @@ use vc_ffmpeg::job::CancelToken;
 use vc_ffmpeg::job_log::JobLog;
 use vc_ffmpeg::locate::{locate, SearchEnv, Tool, Toolchain};
 use vc_ffmpeg::probe::{probe, PROBE_TIMEOUT};
+use vc_ffmpeg::proxy::Ffmpeg;
 use vc_ffmpeg::run::{Questions, Runner, SystemRunner};
 use vc_ffmpeg::thumbnail::Thumbnails;
 
@@ -707,8 +708,14 @@ fn start_exports(app: &tauri::App) {
             path: PathBuf::from(&job.target),
             replace: job.replace,
         };
+        // The check's ffprobe is one of the app's questions, so it ends when the app does.
+        let questions = runner.state::<Questions>();
+        let ffmpeg = Ffmpeg {
+            questions: Some(questions.inner()),
+            ..Ffmpeg::from(&toolchain)
+        };
         let done = vc_ffmpeg::export::export(
-            (&toolchain).into(),
+            ffmpeg,
             Path::new(&job.source),
             &work.media,
             &work.plan,
@@ -730,6 +737,7 @@ fn start_exports(app: &tauri::App) {
         done.map(|done| {
             done.map(|exported| exports::Finished {
                 note: exported.note(),
+                warnings: exported.warnings,
                 path: exported.path,
             })
         })

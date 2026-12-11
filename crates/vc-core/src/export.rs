@@ -332,6 +332,54 @@ pub fn numbered_name(path: &Path, number: u32) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Checks the file an export made, read as `output`, before it gets the name `name`: Media Player
+/// plays it, it starts at once (faststart), and it is as long as the film `source` (ADR 0004:
+/// "done" means "will play"). Gives what the verdict still warns about, as sentences.
+///
+/// The length is the source's because no plan trims or cuts yet; once one does (M4), the plan's
+/// length takes its place. A source of unknown length leaves the length unchecked.
+///
+/// Fails with [`CoreError::ExportCheckFailed`], whose text says what is wrong.
+pub fn check_export(
+    name: &Path,
+    source: &MediaInfo,
+    output: &MediaInfo,
+) -> Result<Vec<String>, CoreError> {
+    let failed = |why: String| Err(CoreError::ExportCheckFailed(why));
+    let verdict = media_player::verdict(name, output);
+    if let Some(reason) = verdict.reasons.first() {
+        return failed(format!(
+            "The finished file would not play in Media Player: {}",
+            reason.message
+        ));
+    }
+    if !output.mp4_layout.is_some_and(|layout| layout.faststart) {
+        return failed(
+            "The finished file has its index at the end, so it would not start at once.".to_owned(),
+        );
+    }
+    let usable = |seconds: Option<f64>| seconds.filter(|s| s.is_finite() && *s > 0.0);
+    if let Some(film) = usable(source.duration) {
+        // A second covers a frame or two and what containers round; a long film may differ by a
+        // thousandth (tracks of unequal length), at most 5 s. Lost minutes are never fine.
+        let tolerance = (film / 1000.0).clamp(1.0, 5.0);
+        match usable(output.duration) {
+            Some(made) if (made - film).abs() <= tolerance => {}
+            Some(made) => {
+                return failed(format!(
+                    "The finished file is {made:.1} s long, but the film is {film:.1} s."
+                ))
+            }
+            None => return failed("The finished file does not say how long it is.".to_owned()),
+        }
+    }
+    Ok(verdict
+        .warnings
+        .into_iter()
+        .map(|warning| warning.message)
+        .collect())
+}
+
 /// Plans the export of the file at `path`, which holds `media`.
 ///
 /// Fails with [`CoreError::CannotConvert`] for a file that no export makes playable, and with
@@ -862,6 +910,9 @@ mod tests {
     //!     preferred for its own codec only and never picks the codec: `encoder`, error, codec.
     //! 25. The encoders that work become capabilities; the first hardware one per codec counts:
     //!     `Capabilities::of()`, `hevc()`, `can_use()`.
+    //! 26. A finished file passes its check when it plays, has faststart and is as long as the
+    //!     film within a second (a thousandth of a long film, at most 5 s); otherwise the check says what is wrong; the
+    //!     verdict's warnings are kept: `check_export()` result, message.
 
     use super::*;
     use crate::error::ErrorKind;
@@ -1650,6 +1701,67 @@ mod tests {
         assert!(!Capabilities::of(&[Libx264]).hevc());
         assert!(Capabilities::default().can_use(Libx264));
         assert!(!Capabilities::default().can_use(Libx265));
+    }
+
+    #[test]
+    fn a_finished_file_is_checked_against_the_profile_and_the_film() {
+        let name = Path::new("v/Film.mp4");
+        let source = mkv(vec![video(0, "h264"), audio(1, "aac")]);
+        let good = || media(vec![video(0, "h264"), audio(1, "aac")]);
+        let with = |change: fn(&mut MediaInfo)| {
+            let mut output = good();
+            change(&mut output);
+            output
+        };
+        let why = |output: &MediaInfo| match check_export(name, &source, output) {
+            Err(CoreError::ExportCheckFailed(why)) => why,
+            other => panic!("{other:?}"),
+        };
+
+        // The verdict's warnings stay: the audio says no language.
+        let warnings = check_export(name, &source, &good()).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("language"), "{warnings:?}");
+        assert!(why(&with(
+            |output| output.streams[1].codec = Some("ac3".to_owned())
+        ))
+        .starts_with("The finished file would not play in Media Player: "));
+        assert!(why(&with(|output| output.mp4_layout = None)).contains("index"));
+        assert!(why(&with(|output| {
+            output.mp4_layout = Some(Mp4Layout {
+                faststart: false,
+                fragmented: false,
+            })
+        }))
+        .contains("index"));
+        assert_eq!(
+            why(&with(|output| output.duration = Some(3.0))),
+            "The finished file is 3.0 s long, but the film is 3600.0 s."
+        );
+        assert!(why(&with(|output| output.duration = None)).contains("how long"));
+        assert!(why(&with(|output| output.duration = Some(0.0))).contains("how long"));
+        assert!(why(&with(|output| output.duration = Some(f64::NAN))).contains("how long"));
+        // Off by a second for a short film, by a thousandth (at most 5 s) for a long one.
+        let lasting = |film: f64, made: f64| {
+            let mut source = source.clone();
+            source.duration = Some(film);
+            let mut output = good();
+            output.duration = Some(made);
+            check_export(name, &source, &output).is_ok()
+        };
+        assert!(lasting(100.0, 101.0));
+        assert!(!lasting(100.0, 101.1));
+        assert!(lasting(100.0, 99.0));
+        assert!(lasting(3600.0, 3603.5));
+        assert!(!lasting(3600.0, 3603.7));
+        assert!(lasting(10_000.0, 9_995.0));
+        assert!(!lasting(10_000.0, 9_994.9));
+        // Without a length of the film there is nothing to compare.
+        let mut unknown = source.clone();
+        unknown.duration = None;
+        assert!(check_export(name, &unknown, &with(|output| output.duration = None)).is_ok());
+        // The name counts: Media Player looks at .mp4 and .m4v only.
+        assert!(check_export(Path::new("v/Film.part"), &source, &good()).is_err());
     }
 
     #[test]

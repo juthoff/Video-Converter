@@ -36,13 +36,15 @@ pub enum ErrorKind {
     CannotConvert,
     /// FFmpeg started on a piece of work and ended with an error.
     FfmpegFailed,
+    /// An export finished, but the file it made would not play as planned.
+    ExportCheckFailed,
 }
 
 impl ErrorKind {
     /// Every kind, for tests and documentation that must cover all of them.
     // Not compiler-checked: a new variant must be added here by hand, and to the `ErrorKind`
     // union in `ui/src/backend.ts`.
-    pub const ALL: [ErrorKind; 11] = [
+    pub const ALL: [ErrorKind; 12] = [
         ErrorKind::InvalidArgument,
         ErrorKind::Io,
         ErrorKind::Internal,
@@ -54,6 +56,7 @@ impl ErrorKind {
         ErrorKind::MediaTimedOut,
         ErrorKind::CannotConvert,
         ErrorKind::FfmpegFailed,
+        ErrorKind::ExportCheckFailed,
     ];
 
     /// The name this kind has on the wire and in logs.
@@ -70,6 +73,7 @@ impl ErrorKind {
             ErrorKind::MediaTimedOut => "media_timed_out",
             ErrorKind::CannotConvert => "cannot_convert",
             ErrorKind::FfmpegFailed => "ffmpeg_failed",
+            ErrorKind::ExportCheckFailed => "export_check_failed",
         }
     }
 }
@@ -89,6 +93,9 @@ pub enum CoreError {
     /// A file that cannot be converted for Media Player; the text says why.
     #[error("{0}")]
     CannotConvert(String),
+    /// A finished export that would not play as planned; the text says why.
+    #[error("{0}")]
+    ExportCheckFailed(String),
 }
 
 impl CoreError {
@@ -96,6 +103,7 @@ impl CoreError {
         match self {
             CoreError::InvalidArgument(_) => ErrorKind::InvalidArgument,
             CoreError::CannotConvert(_) => ErrorKind::CannotConvert,
+            CoreError::ExportCheckFailed(_) => ErrorKind::ExportCheckFailed,
         }
     }
 }
@@ -107,14 +115,15 @@ mod tests {
     //! 2. A kind serialises as its wire name and reads back: JSON text, deserialised kind.
     //! 3. Wire names are unique: `as_str()` over `ErrorKind::ALL`.
     //! 4. A kind displays as its wire name: `to_string()`.
-    //! 5. An invalid argument keeps its message: `CoreError::kind()`, `to_string()`.
+    //! 5. An invalid argument and a failed check of an export keep their message:
+    //!    `CoreError::kind()`, `to_string()`.
     //! 6. `ALL` lists every kind, the FFmpeg kinds, `media_unreadable` and `ffmpeg_failed`
     //!    included: length and members of `ErrorKind::ALL`.
 
     use super::*;
     use std::collections::HashSet;
 
-    const WIRE_NAMES: [(ErrorKind, &str); 11] = [
+    const WIRE_NAMES: [(ErrorKind, &str); 12] = [
         (ErrorKind::InvalidArgument, "invalid_argument"),
         (ErrorKind::Io, "io"),
         (ErrorKind::Internal, "internal"),
@@ -126,6 +135,7 @@ mod tests {
         (ErrorKind::MediaTimedOut, "media_timed_out"),
         (ErrorKind::CannotConvert, "cannot_convert"),
         (ErrorKind::FfmpegFailed, "ffmpeg_failed"),
+        (ErrorKind::ExportCheckFailed, "export_check_failed"),
     ];
 
     #[test]
@@ -176,5 +186,12 @@ mod tests {
         let error = CoreError::InvalidArgument("The start must be before the end.".to_string());
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         assert_eq!(error.to_string(), "The start must be before the end.");
+    }
+
+    #[test]
+    fn a_failed_check_is_shown_as_its_message() {
+        let error = CoreError::ExportCheckFailed("The film is 3 s long, not 90 s.".to_string());
+        assert_eq!(error.kind(), ErrorKind::ExportCheckFailed);
+        assert_eq!(error.to_string(), "The film is 3 s long, not 90 s.");
     }
 }

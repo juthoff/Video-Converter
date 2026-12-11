@@ -16,12 +16,17 @@
 //!    plays, in 8 bits and, for HEVC from a 10-bit source, in 10; HEVC from each is `hvc1`:
 //!    `verdict()`, no fallback, bit depth, codec tag. Where no hardware passes its test (CI),
 //!    the software ones still run.
+//! 9. Every export is checked (ffprobe and the verdict). A deliberately wrong one (AC-3 copied as
+//!    the main track) fails with what is wrong and leaves nothing; a right one passes with the
+//!    warnings that remain: error variant, reason, what is in the folder, `warnings`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use vc_core::export::{plan, Capabilities, Choices, Encoder, ExportPlan, StreamChoice, VideoCodec};
+use vc_core::export::{
+    plan, Action, Capabilities, Choices, Encoder, ExportPlan, StreamChoice, VideoCodec,
+};
 use vc_core::media::{MediaInfo, Stream, StreamKind};
 use vc_core::media_player::{verdict, WarningKind};
 use vc_ffmpeg::encoders::{candidates, working};
@@ -37,6 +42,9 @@ fn ffmpeg() -> Ffmpeg<'static> {
     Ffmpeg {
         path: Path::new("ffmpeg"),
         tone_mapping: false,
+        // Every export of these tests is checked as in the app.
+        ffprobe: Some(Path::new("ffprobe")),
+        questions: None,
     }
 }
 
@@ -268,6 +276,64 @@ fn the_main_track_stays_the_main_track() {
     assert_eq!(
         main(&after) - after.main_video().unwrap().index,
         main(&before) - before.main_video().unwrap().index
+    );
+}
+
+#[test]
+fn a_wrong_file_is_caught_by_the_check_and_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = vc_testkit::clip(Clip::MkvH264Ac3);
+    let media = probed(&source);
+    let mut wrong = planned(&source, &media);
+    // A mistake in planning: the AC-3 main track copied, which Media Player refuses.
+    for stream in &mut wrong.streams {
+        if matches!(stream.action, Action::EncodeAudio { .. }) {
+            stream.action = Action::Copy;
+        }
+    }
+
+    let error = export_plan(
+        &source,
+        &media,
+        &wrong,
+        dir.path(),
+        &CancelToken::default(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+
+    match &error {
+        FfmpegError::ExportCheckFailed { reason } => {
+            assert!(reason.contains("would not play"), "{reason}");
+            assert!(
+                reason.contains("AC-3") || reason.contains("ac3"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(names(dir.path()), Vec::<String>::new());
+
+    let right = planned(&source, &media);
+    let done = export_plan(
+        &source,
+        &media,
+        &right,
+        dir.path(),
+        &CancelToken::default(),
+        &mut |_| {},
+    )
+    .unwrap()
+    .unwrap();
+    assert!(done.path.is_file());
+    // The check's result: it plays; what it still says is that no track names a language.
+    assert!(!done.warnings.is_empty());
+    assert!(
+        done.warnings
+            .iter()
+            .all(|warning| warning.contains("language")),
+        "{:?}",
+        done.warnings
     );
 }
 

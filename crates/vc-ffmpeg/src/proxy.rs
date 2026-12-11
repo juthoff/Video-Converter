@@ -15,6 +15,7 @@ use crate::input::{file_argument, input_arguments};
 use crate::job::{self, CancelToken, JobEnd, Priority};
 use crate::locate::Toolchain;
 use crate::progress;
+use crate::run::Questions;
 
 /// The most memory, in bytes, that FFmpeg may ask for at once. The picture of an 8K video fits.
 const MAX_ALLOC: u32 = 256 * 1024 * 1024;
@@ -154,12 +155,18 @@ pub fn proxy_args(
     Ok(args)
 }
 
-/// The FFmpeg that makes a proxy.
+/// The FFmpeg that makes a proxy or an export.
 #[derive(Debug, Clone, Copy)]
 pub struct Ffmpeg<'a> {
     pub path: &'a Path,
     /// See [`crate::locate::Toolchain::tone_mapping`].
     pub tone_mapping: bool,
+    /// The ffprobe that checks a finished export. `None` checks nothing: only for tests whose
+    /// FFmpeg writes no real film. Taken from the [`Toolchain`], it is always there.
+    pub ffprobe: Option<&'a Path>,
+    /// Where the app keeps the short questions it asks, so that they end when it exits. `None`:
+    /// a list of their own.
+    pub questions: Option<&'a Questions>,
 }
 
 impl<'a> From<&'a Toolchain> for Ffmpeg<'a> {
@@ -167,6 +174,8 @@ impl<'a> From<&'a Toolchain> for Ffmpeg<'a> {
         Self {
             path: &toolchain.ffmpeg.path,
             tone_mapping: toolchain.tone_mapping,
+            ffprobe: Some(&toolchain.ffprobe.path),
+            questions: None,
         }
     }
 }
@@ -962,6 +971,8 @@ echo '--end--' >> "$log"
             Ffmpeg {
                 path: program,
                 tone_mapping: false,
+                ffprobe: None,
+                questions: None,
             }
         }
 

@@ -56,6 +56,9 @@ pub enum JobState {
         path: String,
         /// Something the user should know about how it went, as a sentence.
         note: Option<String>,
+        /// The result of the check of the file, which passed: Media Player plays it. What the
+        /// check still warns about, as sentences; empty when nothing.
+        warnings: Vec<String>,
     },
     Failed {
         kind: ErrorKind,
@@ -324,6 +327,7 @@ mod tests {
         JobState::Done {
             path: "/v/out.mp4".to_owned(),
             note: None,
+            warnings: Vec::new(),
         }
     }
 

@@ -61,6 +61,8 @@ pub struct Finished {
     pub path: PathBuf,
     /// See [`JobState::Done`].
     pub note: Option<String>,
+    /// What the check of the file still warns about. See [`JobState::Done`].
+    pub warnings: Vec<String>,
 }
 
 /// Runs one job: `on_line` hears what FFmpeg prints with `-progress`. Gives what it made, or
@@ -330,6 +332,7 @@ impl Shared {
             Ok(Ok(Some(finished))) => JobState::Done {
                 path: finished.path.to_string_lossy().into_owned(),
                 note: finished.note,
+                warnings: finished.warnings,
             },
             Ok(Ok(None)) => JobState::Cancelled,
             Ok(Err(error)) => JobState::Failed {
@@ -397,8 +400,9 @@ impl Shared {
 mod tests {
     //! Scenarios and the attributes they check (no FFmpeg: the runs are closures that wait for
     //! the test, print lines or fail):
-    //! 1. An added job runs, ends as done with its path and the note of its run, and the UI hears
-    //!    the list after each change: returned job, `Changed` events, states.
+    //! 1. An added job runs, ends as done with its path, the note and the check's warnings of its
+    //!    run, and the UI hears the list after each change: returned job, `Changed` events,
+    //!    states.
     //! 2. A job that fails, and one that panics, end as failed with the kind and message: states.
     //! 3. Only one encode runs at a time, and the next starts when it ends: runs that started.
     //! 4. A cancelled running job is stopped through its token and ends as cancelled within a
@@ -545,6 +549,7 @@ mod tests {
             Ok(Some(Finished {
                 path: PathBuf::from(&job.target),
                 note: Some("A note.".to_owned()),
+                warnings: vec!["A warning.".to_owned()],
             }))
         });
         let notify: Box<Notify> = Box::new(move |event| heard.lock().unwrap().push(event));
@@ -666,6 +671,7 @@ mod tests {
             JobState::Done {
                 path: "/nowhere/film.mp4".to_owned(),
                 note: Some("A note.".to_owned()),
+                warnings: vec!["A warning.".to_owned()],
             }
         );
         assert_eq!(harness.changes(), [vec!["1: running"], vec!["1: done"]]);

@@ -18,7 +18,8 @@ export type ErrorKind =
   | "media_unreadable"
   | "media_timed_out"
   | "cannot_convert"
-  | "ffmpeg_failed";
+  | "ffmpeg_failed"
+  | "export_check_failed";
 
 /**
  * What every function of this module rejects with. Mirrors `CommandError` in
@@ -523,7 +524,8 @@ export type ExportClass = "nothing" | "remux" | "audio_transcode" | "full_transc
 export type JobState =
   | { state: "waiting" }
   | { state: "running" }
-  | { state: "done"; path: string; note: string | null }
+  /** Done means the file passed its check: Media Player plays it. `warnings` is what it still says. */
+  | { state: "done"; path: string; note: string | null; warnings: string[] }
   | { state: "failed"; kind: ErrorKind; message: string; detail: string | null }
   | { state: "cancelled" };
 
