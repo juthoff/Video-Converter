@@ -856,7 +856,12 @@ mod tests {
             .into_iter()
             .map(|job| job.target)
             .collect();
-        assert_eq!(targets, ["/nowhere/film.mp4", "/nowhere/film (2).mp4"]);
+        // Built as the code builds it: Windows joins with `\`.
+        let second = target.with_file_name("film (2).mp4");
+        assert_eq!(
+            targets,
+            [target.display().to_string(), second.display().to_string()]
+        );
     }
 
     #[test]
