@@ -7,6 +7,7 @@ mod cache;
 pub mod cover;
 pub mod encoders;
 pub mod error;
+mod input;
 pub mod job;
 pub mod job_log;
 pub mod locate;

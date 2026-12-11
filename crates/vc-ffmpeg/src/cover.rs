@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use crate::cache;
 use crate::error::FfmpegError;
+use crate::input::input_arguments;
 use crate::job::CancelToken;
-use crate::thumbnail::{file_argument, make_picture, prepare, Frame};
+use crate::thumbnail::{make_picture, prepare, Frame};
 
 /// The copy fits into a square of this many pixels: twice what a row shows, for screens with
 /// twice the pixels.
@@ -33,7 +34,7 @@ fn picture_format(start: &[u8]) -> Option<&'static str> {
 
 /// The arguments that print `cover`, a picture in `format`, as a small JPEG.
 fn small_cover_args(cover: &Path, format: &str) -> Result<Vec<String>, FfmpegError> {
-    let cover = file_argument(cover)?;
+    let [whitelist, protocol, input, cover] = input_arguments(cover)?;
     let args = [
         "-hide_banner",
         "-nostdin",
@@ -47,11 +48,11 @@ fn small_cover_args(cover: &Path, format: &str) -> Result<Vec<String>, FfmpegErr
         "40000000",
         // INVARIANT: FFmpeg is told what the file is and does not guess. Any file may be named
         // `cover.jpg`, and a playlist by that name would have FFmpeg open what it lists.
-        "-protocol_whitelist",
-        "file",
         "-f",
         format,
-        "-i",
+        &whitelist,
+        &protocol,
+        &input,
         &cover,
         "-frames:v",
         "1",
@@ -151,8 +152,8 @@ mod tests {
             "-v", "error",
             "-threads", "1",
             "-max_pixels", "40000000",
-            "-protocol_whitelist", "file",
             "-f", "png_pipe",
+            "-protocol_whitelist", "file",
             "-i", &input,
             "-frames:v", "1",
             "-vf", "scale=128:128:force_original_aspect_ratio=decrease",

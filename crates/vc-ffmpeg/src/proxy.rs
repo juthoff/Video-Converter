@@ -11,10 +11,10 @@ use vc_core::preview::{proxy_height, proxy_max_bytes, proxy_max_duration};
 
 use crate::cache;
 use crate::error::FfmpegError;
+use crate::input::{file_argument, input_arguments};
 use crate::job::{self, CancelToken, JobEnd, Priority};
 use crate::locate::Toolchain;
 use crate::progress;
-use crate::thumbnail::file_argument;
 
 /// The most memory, in bytes, that FFmpeg may ask for at once. The picture of an 8K video fits.
 const MAX_ALLOC: u32 = 256 * 1024 * 1024;
@@ -70,7 +70,7 @@ pub fn proxy_args(
     out: &Path,
     tone_mapping: bool,
 ) -> Result<Vec<String>, FfmpegError> {
-    let source = file_argument(source)?;
+    let source = input_arguments(source)?;
     let out = file_argument(out)?;
     let video = media.main_video();
     let audio = media.main_audio();
@@ -84,7 +84,7 @@ pub fn proxy_args(
     // `aresample` below makes the silence for a whole gap at once, which takes gigabytes for an
     // hour. With this much it fills about ten minutes of one, and the sound then comes too early.
     args.extend(["-max_alloc".to_owned(), MAX_ALLOC.to_string()]);
-    args.extend(["-i".to_owned(), source]);
+    args.extend(source);
     for stream in [video, audio].into_iter().flatten() {
         args.extend(["-map".to_owned(), format!("0:{}", stream.index)]);
     }
@@ -501,6 +501,7 @@ mod tests {
             "-v", "error",
             "-y",
             "-max_alloc", "268435456",
+            "-protocol_whitelist", "file",
             "-i", &input,
             "-map", "0:0",
             "-map", "0:1",
@@ -567,6 +568,7 @@ mod tests {
             "-v", "error",
             "-y",
             "-max_alloc", "268435456",
+            "-protocol_whitelist", "file",
             "-i", &input,
             "-map", "0:0",
             "-sn",
@@ -612,6 +614,7 @@ mod tests {
             "-v", "error",
             "-y",
             "-max_alloc", "268435456",
+            "-protocol_whitelist", "file",
             "-i", &input,
             "-map", "0:0",
             "-sn",

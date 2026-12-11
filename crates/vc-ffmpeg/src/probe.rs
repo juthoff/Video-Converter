@@ -21,6 +21,7 @@ use vc_core::media::{
 };
 
 use crate::error::FfmpegError;
+use crate::input::input_arguments;
 use crate::run::Runner;
 
 /// How long ffprobe gets for one file. It answers in well under a second for a local file; a
@@ -34,12 +35,7 @@ const MAX_REASON_CHARS: usize = 2000;
 ///
 /// `path` must be absolute and valid UTF-8, or this is [`FfmpegError::InvalidPath`].
 pub fn probe_args(path: &Path) -> Result<Vec<String>, FfmpegError> {
-    let text = path
-        .to_str()
-        .filter(|_| path.is_absolute())
-        .ok_or_else(|| FfmpegError::InvalidPath {
-            path: path.to_owned(),
-        })?;
+    let source = input_arguments(path)?;
     let mut args: Vec<String> = [
         "-v",
         "error",
@@ -48,14 +44,10 @@ pub fn probe_args(path: &Path) -> Result<Vec<String>, FfmpegError> {
         "-show_format",
         "-show_streams",
         "-show_chapters",
-        "-i",
     ]
     .map(str::to_owned)
     .into();
-    // INVARIANT: the file is always named as `-i file:<absolute path>`. FFmpeg reads a bare
-    // argument as an option when it starts with `-` and as a protocol when it has a scheme
-    // (`concat:`, `http://`), and file names come from outside the app.
-    args.push(format!("file:{text}"));
+    args.extend(source);
     Ok(args)
 }
 
@@ -676,7 +668,7 @@ mod tests {
     //! Scenarios and the attributes they check (no real ffprobe; `FakeRunner` answers instead,
     //! and the ffprobe output comes from `tests/fixtures/ffprobe/`):
     //! 1. ffprobe is asked for JSON with format, streams and chapters, reading the path through
-    //!    `file:`: the whole `probe_args()` list.
+    //!    `file:` and nothing but files: the whole `probe_args()` list.
     //! 2. No absolute path can be read as an option or a protocol, and a relative or empty path
     //!    is refused: the last two arguments, error variant and `path`.
     //! 3. A path that is not UTF-8 is refused (Unix only): error variant, `path`.
@@ -940,6 +932,8 @@ mod tests {
             "-show_format",
             "-show_streams",
             "-show_chapters",
+            "-protocol_whitelist",
+            "file",
             "-i",
             &file,
         ];

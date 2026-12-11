@@ -9,6 +9,7 @@ do run FFmpeg generate their own clips of a few seconds.
 | Module | Holds |
 |---|---|
 | `error` | `FfmpegError`, the error type of this crate |
+| `input` | how FFmpeg is given a file: by its full path, and limited to local files |
 | `job` | running FFmpeg for work that takes a while: cancellable, and at low priority when asked |
 | `job_log` | the file that keeps one job's FFmpeg stderr |
 | `progress` | reading what FFmpeg prints with `-progress`: how far a job is |
