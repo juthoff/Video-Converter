@@ -9,7 +9,7 @@ This document is the single source for what "compatible" means. The rules in
 
 Sources in the Media-Player repo: `server/internal/media/verdict.go`, `media/tracks.go`,
 `media/tags.go`, `scanner/subtitles.go`, and decision records 0005, 0019 and 0028.
-Last checked: 2026-12-09.
+Last checked: 2026-12-11.
 
 ## What Media Player enforces
 
@@ -29,6 +29,16 @@ track follows it**. When no track is marked default, the first one is judged.
 
 Additional audio tracks are judged one by one. A non-AAC track is listed in the player but cannot
 be selected. The converter therefore converts every kept audio track to AAC unless told otherwise.
+
+Cover art is a video stream that is marked as an attached picture or a still image, or whose codec
+is one for pictures (`mjpeg`, `png`, `bmp`, `gif`, `webp`, `tiff`). A file whose only video is cover
+art fails rule 2.
+
+`vc_core::media_player::verdict` gives all the reasons a file fails, not only the first, so that
+the user sees at once what there is to do. It also says of each audio track whether it can be
+selected, and warns of what does not keep a file from playing but may keep it from playing well:
+a missing faststart, fragments, `hev1`, pixels that devices do not decode, and audio tracks without
+a language.
 
 ## What Media Player reads but does not enforce
 
