@@ -174,6 +174,11 @@ do not, and are worked out by the app:
 - **Cover art** is a video stream for ffprobe. The model marks it, and it is never taken for the
   video to play.
 
+A file can be made to hold any number of these, and the Library keeps the description of
+thousands of files. So only the first 500 streams, chapters and tags are kept, 2,000 tags of all
+streams together, and the first 2,000 characters of a text; `leftOut` says what that cost. It is
+the description that is bounded: an export copies a file's tags and chapters from the file.
+
 The file is always handed to FFmpeg as `-protocol_whitelist file -i file:<absolute path>`, here
 and wherever else FFmpeg reads one (`vc_ffmpeg::input`). `file:` keeps a file name from being read
 as an option or as a network address. The whitelist does the same for what is in the file: a

@@ -237,6 +237,18 @@ export interface MediaInfo {
   chapters: Chapter[];
   /** For MP4-family files only. */
   mp4Layout: Mp4Layout | null;
+  /** What the file holds beyond what is here. Not there for a normal file. */
+  leftOut?: LeftOut;
+}
+
+/** How much of a file is not in its `MediaInfo`. Mirrors `LeftOut` in `crates/vc-core/src/media.rs`. */
+export interface LeftOut {
+  streams: number;
+  chapters: number;
+  /** Of the container and of the streams that are kept. */
+  tags: number;
+  /** The texts that are kept in part. */
+  texts: number;
 }
 
 /** Mirrors `Expanded` in `src-tauri/src/import.rs`. */

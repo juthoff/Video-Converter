@@ -16,8 +16,8 @@ use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use vc_core::media::{
-    bit_depth_of_pixel_format, AudioProps, Chapter, MediaInfo, Mp4Layout, Rational, Stream,
-    StreamKind, Tag, VideoProps,
+    bit_depth_of_pixel_format, AudioProps, Chapter, LeftOut, MediaInfo, Mp4Layout, Rational,
+    Stream, StreamKind, Tag, VideoProps,
 };
 
 use crate::error::FfmpegError;
@@ -346,13 +346,73 @@ fn unreadable(path: &Path, reason: String) -> FfmpegError {
     }
 }
 
+/// The most streams, chapters and tags of the container that are kept, and the most tags of one
+/// stream. No real file comes near it.
+const MAX_ITEMS: usize = 500;
+
+/// The most tags that are kept of all streams together: each of them could have [`MAX_ITEMS`].
+const MAX_STREAM_TAGS: usize = 2000;
+
+/// The most of a text from the file that is kept, in characters.
+const MAX_TEXT_CHARS: usize = 2000;
+
+/// Shortens `info` to what the app keeps of a file, and notes in it what that left out.
+fn bound(info: &mut MediaInfo) {
+    let mut left_out = LeftOut {
+        streams: truncate(&mut info.streams, MAX_ITEMS),
+        chapters: truncate(&mut info.chapters, MAX_ITEMS),
+        tags: truncate(&mut info.tags, MAX_ITEMS),
+        texts: 0,
+    };
+    let tags_per_stream = MAX_ITEMS.min(MAX_STREAM_TAGS / info.streams.len().max(1));
+    for stream in &mut info.streams {
+        left_out.tags += truncate(&mut stream.tags, tags_per_stream);
+        // Not counted: both are also among the stream's tags.
+        for text in [&mut stream.language, &mut stream.title] {
+            text.as_mut().map(cut);
+        }
+        left_out.texts += cut_tags(&mut stream.tags);
+    }
+    left_out.texts += cut_tags(&mut info.tags);
+    let titles = info.chapters.iter_mut().filter_map(|c| c.title.as_mut());
+    left_out.texts += titles.map(cut).map(u32::from).sum::<u32>();
+    info.left_out = (left_out != LeftOut::default()).then_some(left_out);
+}
+
+/// Drops what is past the first `max` items, and says how many that were.
+fn truncate<T>(items: &mut Vec<T>, max: usize) -> u32 {
+    let dropped = items.len().saturating_sub(max);
+    items.truncate(max);
+    u32::try_from(dropped).unwrap_or(u32::MAX)
+}
+
+/// Cuts the texts of `tags`, and says how many were too long.
+fn cut_tags(tags: &mut [Tag]) -> u32 {
+    tags.iter_mut()
+        .map(|tag| u32::from(cut(&mut tag.key)) + u32::from(cut(&mut tag.value)))
+        .sum()
+}
+
+/// Cuts `text` when it is longer than [`MAX_TEXT_CHARS`], and says whether it was.
+fn cut(text: &mut String) -> bool {
+    let Some((end, _)) = text.char_indices().nth(MAX_TEXT_CHARS) else {
+        return false;
+    };
+    text.truncate(end);
+    text.push('…');
+    // What was cut off would otherwise stay in memory, unused.
+    text.shrink_to_fit();
+    true
+}
+
 /// Turns ffprobe's JSON for `path` into the media model. `mp4_layout` is left empty; [`probe`]
 /// fills it from the file.
 ///
 /// Output that does not describe at least one stream is [`FfmpegError::MediaUnreadable`]. A
 /// single odd or missing value never is: it becomes an empty value. The same goes for a part that
 /// is not of the shape ffprobe gives it, such as `"tags": null`. A chapter that starts before
-/// zero starts at zero; one without a start or an end is left out.
+/// zero starts at zero; one without a start or an end is left out. Of a file made to hold very
+/// much, only a part is kept, and [`MediaInfo::left_out`] says so.
 pub fn parse_probe(path: &Path, json: &str) -> Result<MediaInfo, FfmpegError> {
     let raw: RawProbe = serde_json::from_str(json).map_err(|error| {
         unreadable(path, format!("ffprobe's answer could not be read: {error}"))
@@ -367,7 +427,7 @@ pub fn parse_probe(path: &Path, json: &str) -> Result<MediaInfo, FfmpegError> {
         return Err(unreadable(path, "ffprobe found no streams.".to_owned()));
     }
     let format = raw.format;
-    Ok(MediaInfo {
+    let mut info = MediaInfo {
         container: text(format.format_name.as_ref()).unwrap_or_default(),
         container_name: text(format.format_long_name.as_ref()),
         start_time: time(format.start_time.as_ref()),
@@ -390,7 +450,10 @@ pub fn parse_probe(path: &Path, json: &str) -> Result<MediaInfo, FfmpegError> {
             .collect(),
         tags: format.tags.into_tags(),
         mp4_layout: None,
-    })
+        left_out: None,
+    };
+    bound(&mut info);
+    Ok(info)
 }
 
 /// The header of one ISO BMFF box: its type and where its contents are in the file.
@@ -791,6 +854,12 @@ mod tests {
     //!     counts as left out, and the rest of the file is read: `tags`, `dispositions`,
     //!     `chapters`, container values, `index` of the streams.
     //! 48. A language that says `N/A` is no language, and its tag stays: `language`, `tags`.
+    //! 49. 500 streams, chapters and tags of the file are kept whole, and of more the first 500:
+    //!     what is kept, `left_out`.
+    //! 50. A stream keeps at most 500 tags, and all together keep 2,000, shared out evenly:
+    //!     `tags` of the streams, `left_out`.
+    //! 51. A tag, a language, a stream's and a chapter's title of 2,000 characters is kept whole,
+    //!     and of a longer one the first 2,000 and `…`: the texts, `left_out`.
     //! 46. Transfer and primaries of a video are read by ffprobe's names: `color_transfer`,
     //!     `color_primaries`.
 
@@ -805,7 +874,8 @@ mod tests {
     use tempfile::TempDir;
     use vc_core::error::ErrorKind;
     use vc_core::media::{
-        AudioProps, Chapter, MediaInfo, Mp4Layout, Rational, Stream, StreamKind, Tag, VideoProps,
+        AudioProps, Chapter, LeftOut, MediaInfo, Mp4Layout, Rational, Stream, StreamKind, Tag,
+        VideoProps,
     };
 
     const MP4_H264_AAC: &str = include_str!("../../../tests/fixtures/ffprobe/mp4-h264-aac.json");
@@ -949,6 +1019,7 @@ mod tests {
             ]),
             chapters: Vec::new(),
             mp4_layout: None,
+            left_out: None,
         }
     }
 
@@ -1683,6 +1754,97 @@ mod tests {
         }
     }
 
+    /// `count` members of a JSON object: `"t0": "0", "t1": "1"` and so on.
+    fn many_tags(count: usize) -> String {
+        let members: Vec<String> = (0..count).map(|n| format!(r#""t{n}": "{n}""#)).collect();
+        format!("{{{}}}", members.join(","))
+    }
+
+    /// ffprobe's JSON for a file with so many streams, each with so many tags, so many chapters
+    /// and so many tags of its own.
+    fn large(streams: usize, stream_tags: usize, chapters: usize, tags: usize) -> String {
+        let stream = format!(
+            r#"{{"codec_type": "audio", "tags": {}}}"#,
+            many_tags(stream_tags)
+        );
+        let chapter = r#"{"start_time": "0", "end_time": "1"}"#;
+        format!(
+            r#"{{"streams": [{}], "chapters": [{}], "format": {{"tags": {}}}}}"#,
+            vec![stream; streams].join(","),
+            vec![chapter; chapters].join(","),
+            many_tags(tags)
+        )
+    }
+
+    #[test]
+    fn the_first_500_streams_chapters_and_tags_are_kept() {
+        let whole = parsed(&large(500, 0, 500, 500));
+        let counts = |info: &MediaInfo| (info.streams.len(), info.chapters.len(), info.tags.len());
+        assert_eq!(counts(&whole), (500, 500, 500));
+        assert_eq!(whole.left_out, None);
+
+        let part = parsed(&large(501, 0, 502, 503));
+
+        assert_eq!(counts(&part), (500, 500, 500));
+        assert_eq!(part.streams, whole.streams);
+        assert_eq!(part.tags, whole.tags);
+        assert_eq!(
+            part.left_out,
+            Some(LeftOut {
+                streams: 1,
+                chapters: 2,
+                tags: 3,
+                texts: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn the_tags_of_the_streams_share_2000_places() {
+        for (streams, tags, kept) in [(1, 501, 500), (4, 500, 500), (5, 500, 400), (500, 12, 4)] {
+            let info = parsed(&large(streams, tags, 0, 0));
+
+            for stream in &info.streams {
+                assert_eq!(stream.tags.len(), kept, "{streams} streams");
+                assert_eq!(stream.tags[kept - 1].key, format!("t{}", kept - 1));
+            }
+            let left_out = u32::try_from(streams * (tags - kept)).unwrap();
+            assert_eq!(
+                info.left_out.map_or(0, |left_out| left_out.tags),
+                left_out,
+                "{streams} streams"
+            );
+        }
+    }
+
+    #[test]
+    fn of_a_very_long_text_the_start_is_kept() {
+        // Two bytes each, so that the cut is counted in characters.
+        let long = "ü".repeat(2001);
+        let whole = "ü".repeat(2000);
+        let cut = format!("{whole}…");
+        let info = parsed(&format!(
+            r#"{{
+                "streams": [{{"codec_type": "audio",
+                             "tags": {{"language": "{long}", "title": "{long}", "{long}": "a"}}}}],
+                "chapters": [{{"start_time": "0", "end_time": "1", "tags": {{"title": "{long}"}}}}],
+                "format": {{"tags": {{"a": "{long}", "b": "{whole}"}}}}
+            }}"#
+        ));
+
+        let audio = stream(&info, 0);
+        assert_eq!(audio.language.as_deref(), Some(&cut[..]));
+        assert_eq!(audio.title.as_deref(), Some(&cut[..]));
+        assert_eq!(
+            audio.tags,
+            tags(&[("language", &cut), ("title", &cut), (&cut, "a")])
+        );
+        assert_eq!(info.chapters[0].title.as_deref(), Some(&cut[..]));
+        assert_eq!(info.tags, tags(&[("a", &cut), ("b", &whole)]));
+        // Language and title count once, as the tags they come from.
+        assert_eq!(info.left_out.map(|left_out| left_out.texts), Some(5));
+    }
+
     #[test]
     fn a_language_that_says_n_a_is_no_language() {
         let info = parsed(
@@ -2280,6 +2442,7 @@ mod tests {
         );
         let expected = MediaInfo {
             mp4_layout: layout_of(true, false),
+            left_out: None,
             ..mp4_h264_aac()
         };
         assert_eq!(info, expected);

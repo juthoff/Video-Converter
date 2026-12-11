@@ -82,6 +82,24 @@ pub struct MediaInfo {
     /// For MP4-family files: where the index is and whether the file is fragmented. `None` for
     /// other containers and when the file could not be read for it.
     pub mp4_layout: Option<Mp4Layout>,
+    /// What the file holds beyond what is kept of it. `None` for every normal file, and then
+    /// absent from the JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<LeftOut>,
+}
+
+/// How much of a file is not in its [`MediaInfo`]. A file can be made to hold any number of
+/// streams, chapters and tags, and texts of any length, while the app keeps the description of
+/// thousands of files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftOut {
+    pub streams: u32,
+    pub chapters: u32,
+    /// Of the container and of the streams that are kept.
+    pub tags: u32,
+    /// The texts that are kept in part: the start of each, followed by `…`.
+    pub texts: u32,
 }
 
 /// One tag of a container or stream, for example `title` = `Film`.
@@ -340,6 +358,8 @@ mod tests {
     //!     name with spaces or non-ASCII letters: `has_video_extension()`.
     //! 13. Other extensions, no extension, an extension only as part of a longer one (`mp4.part`,
     //!     `.mp4x`), a trailing dot and a dotted folder name do not count: `has_video_extension()`.
+    //! 15. What was left out of a file is on the wire by its count, and absent when nothing was;
+    //!     both read back: JSON value, deserialised value.
     //! 14. A name whose extension is not text does not count and does not panic (Unix only):
     //!     `has_video_extension()`.
 
@@ -442,6 +462,31 @@ mod tests {
             tags: Vec::new(),
             chapters: Vec::new(),
             mp4_layout: None,
+            left_out: None,
+        }
+    }
+
+    #[test]
+    fn what_was_left_out_is_on_the_wire_only_when_something_was() {
+        let whole = info(Vec::new());
+        let mut part = info(Vec::new());
+        part.left_out = Some(LeftOut {
+            streams: 1,
+            chapters: 2,
+            tags: 3,
+            texts: 4,
+        });
+
+        let whole_json = serde_json::to_value(&whole).unwrap();
+        let part_json = serde_json::to_value(&part).unwrap();
+
+        assert!(whole_json.get("leftOut").is_none(), "{whole_json}");
+        assert_eq!(
+            part_json["leftOut"],
+            json!({"streams": 1, "chapters": 2, "tags": 3, "texts": 4})
+        );
+        for (json, info) in [(whole_json, whole), (part_json, part)] {
+            assert_eq!(serde_json::from_value::<MediaInfo>(json).unwrap(), info);
         }
     }
 
@@ -524,6 +569,7 @@ mod tests {
                 faststart: true,
                 fragmented: false,
             }),
+            left_out: None,
         };
         let wire = json!({
             "container": "mov,mp4,m4a,3gp,3g2,mj2",

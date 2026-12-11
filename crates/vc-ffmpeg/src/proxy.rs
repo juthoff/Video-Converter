@@ -443,6 +443,7 @@ mod tests {
             tags: Vec::new(),
             chapters: Vec::new(),
             mp4_layout: None,
+            left_out: None,
         }
     }
 
