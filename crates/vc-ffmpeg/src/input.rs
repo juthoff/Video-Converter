@@ -23,7 +23,7 @@ pub(crate) fn file_argument(path: &Path) -> Result<String, FfmpegError> {
 /// before them.
 // INVARIANT: every file from outside is read with these. A playlist named like a video lists other
 // addresses to open; the whitelist keeps FFmpeg from any that is not a file, whatever its own
-// defaults are.
+// defaults are. It does not keep FFmpeg from other files.
 pub(crate) fn input_arguments(path: &Path) -> Result<[String; 4], FfmpegError> {
     Ok([
         "-protocol_whitelist".to_owned(),

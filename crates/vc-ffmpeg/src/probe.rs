@@ -356,6 +356,10 @@ const MAX_STREAM_TAGS: usize = 2000;
 /// The most of a text from the file that is kept, in characters.
 const MAX_TEXT_CHARS: usize = 2000;
 
+/// The most that is kept of all texts of a file together, in characters: each of its thousands
+/// of tags and chapters could have [`MAX_TEXT_CHARS`].
+const MAX_TOTAL_CHARS: usize = 200_000;
+
 /// Shortens `info` to what the app keeps of a file, and notes in it what that left out.
 fn bound(info: &mut MediaInfo) {
     let mut left_out = LeftOut {
@@ -364,18 +368,23 @@ fn bound(info: &mut MediaInfo) {
         tags: truncate(&mut info.tags, MAX_ITEMS),
         texts: 0,
     };
+    let mut room = MAX_TOTAL_CHARS;
     let tags_per_stream = MAX_ITEMS.min(MAX_STREAM_TAGS / info.streams.len().max(1));
     for stream in &mut info.streams {
         left_out.tags += truncate(&mut stream.tags, tags_per_stream);
         // Not counted: both are also among the stream's tags.
-        for text in [&mut stream.language, &mut stream.title] {
-            text.as_mut().map(cut);
+        for text in [&mut stream.language, &mut stream.title]
+            .into_iter()
+            .flatten()
+        {
+            cut(text, &mut room);
         }
-        left_out.texts += cut_tags(&mut stream.tags);
+        left_out.texts += cut_tags(&mut stream.tags, &mut room);
     }
-    left_out.texts += cut_tags(&mut info.tags);
-    let titles = info.chapters.iter_mut().filter_map(|c| c.title.as_mut());
-    left_out.texts += titles.map(cut).map(u32::from).sum::<u32>();
+    left_out.texts += cut_tags(&mut info.tags, &mut room);
+    for title in info.chapters.iter_mut().filter_map(|c| c.title.as_mut()) {
+        left_out.texts += u32::from(cut(title, &mut room));
+    }
     info.left_out = (left_out != LeftOut::default()).then_some(left_out);
 }
 
@@ -387,17 +396,21 @@ fn truncate<T>(items: &mut Vec<T>, max: usize) -> u32 {
 }
 
 /// Cuts the texts of `tags`, and says how many were too long.
-fn cut_tags(tags: &mut [Tag]) -> u32 {
+fn cut_tags(tags: &mut [Tag], room: &mut usize) -> u32 {
     tags.iter_mut()
-        .map(|tag| u32::from(cut(&mut tag.key)) + u32::from(cut(&mut tag.value)))
+        .map(|tag| u32::from(cut(&mut tag.key, room)) + u32::from(cut(&mut tag.value, room)))
         .sum()
 }
 
-/// Cuts `text` when it is longer than [`MAX_TEXT_CHARS`], and says whether it was.
-fn cut(text: &mut String) -> bool {
-    let Some((end, _)) = text.char_indices().nth(MAX_TEXT_CHARS) else {
+/// Cuts `text` when it is longer than [`MAX_TEXT_CHARS`] or than the `room` left, and says
+/// whether it was. What is kept of it is taken from `room`.
+fn cut(text: &mut String, room: &mut usize) -> bool {
+    let max = MAX_TEXT_CHARS.min(*room);
+    let Some((end, _)) = text.char_indices().nth(max) else {
+        *room -= text.chars().count();
         return false;
     };
+    *room -= max;
     text.truncate(end);
     text.push('…');
     // What was cut off would otherwise stay in memory, unused.
@@ -860,6 +873,8 @@ mod tests {
     //!     `tags` of the streams, `left_out`.
     //! 51. A tag, a language, a stream's and a chapter's title of 2,000 characters is kept whole,
     //!     and of a longer one the first 2,000 and `…`: the texts, `left_out`.
+    //! 52. All texts of a file together keep at most 200,000 characters; past that each is cut to
+    //!     nothing but `…`: characters of all texts, `left_out`.
     //! 46. Transfer and primaries of a video are read by ffprobe's names: `color_transfer`,
     //!     `color_primaries`.
 
@@ -1843,6 +1858,46 @@ mod tests {
         assert_eq!(info.tags, tags(&[("a", &cut), ("b", &whole)]));
         // Language and title count once, as the tags they come from.
         assert_eq!(info.left_out.map(|left_out| left_out.texts), Some(5));
+    }
+
+    #[test]
+    fn all_texts_of_a_file_together_keep_200000_characters() {
+        let long = "x".repeat(2000);
+        let members: Vec<String> = (0..500).map(|_| format!(r#""{long}": "{long}""#)).collect();
+        let tags = format!("{{{}}}", members.join(","));
+        let chapter =
+            format!(r#"{{"start_time": "0", "end_time": "1", "tags": {{"title": "{long}"}}}}"#);
+        let info = parsed(&format!(
+            r#"{{
+                "streams": [{{"codec_type": "audio",
+                             "tags": {{"language": "{long}", "title": "{long}"}}}}],
+                "chapters": [{}],
+                "format": {{"tags": {tags}}}
+            }}"#,
+            vec![chapter; 500].join(",")
+        ));
+
+        let stream = stream(&info, 0);
+        let all_tags = || info.tags.iter().chain(&stream.tags);
+        let texts: Vec<&str> = all_tags()
+            .flat_map(|tag| [&tag.key[..], &tag.value[..]])
+            .chain(info.chapters.iter().filter_map(|c| c.title.as_deref()))
+            .chain([&stream.language, &stream.title].map(|text| text.as_deref().unwrap()))
+            .collect();
+        let kept: usize = texts
+            .iter()
+            .map(|text| text.trim_end_matches('…').chars().count())
+            .sum();
+
+        assert_eq!(kept, 200_000);
+        // The streams come first, the chapters last.
+        assert_eq!(stream.title.as_deref(), Some(&long[..]));
+        assert_eq!(info.chapters[499].title.as_deref(), Some("…"));
+        let cut = texts.iter().filter(|text| text.ends_with('…')).count();
+        assert_eq!(
+            info.left_out.map(|left_out| left_out.texts),
+            Some(u32::try_from(cut).unwrap())
+        );
     }
 
     #[test]

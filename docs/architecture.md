@@ -176,14 +176,16 @@ do not, and are worked out by the app:
 
 A file can be made to hold any number of these, and the Library keeps the description of
 thousands of files. So only the first 500 streams, chapters and tags are kept, 2,000 tags of all
-streams together, and the first 2,000 characters of a text; `leftOut` says what that cost. It is
-the description that is bounded: an export copies a file's tags and chapters from the file.
+streams together, and the first 2,000 characters of a text, 200,000 of all texts together;
+`leftOut` says what that cost. It is the description that is bounded: an export copies a file's
+tags and chapters from the file.
 
 The file is always handed to FFmpeg as `-protocol_whitelist file -i file:<absolute path>`, here
 and wherever else FFmpeg reads one (`vc_ffmpeg::input`). `file:` keeps a file name from being read
 as an option or as a network address. The whitelist does the same for what is in the file: a
-playlist named like a video lists addresses to open, and FFmpeg refuses any that is no file. Its
-defaults refuse most of them too, but they are not the app's to rely on. A file ffprobe cannot read gives `media_unreadable`,
+playlist named like a video lists addresses to open, and FFmpeg refuses any that needs the
+network. Its defaults refuse most of them too, but they are not the app's to rely on. What the
+playlist lists as files is still opened. A file ffprobe cannot read gives `media_unreadable`,
 with ffprobe's own words as the detail; a file that is not there gives `io`. ffprobe gets 30
 seconds, which a sleeping disk or a slow network share may use up. That gives `media_timed_out`
 and not `media_unreadable`, since it says nothing about the file. Adding a file again that could
