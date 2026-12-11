@@ -358,10 +358,10 @@ mod tests {
     //!     name with spaces or non-ASCII letters: `has_video_extension()`.
     //! 13. Other extensions, no extension, an extension only as part of a longer one (`mp4.part`,
     //!     `.mp4x`), a trailing dot and a dotted folder name do not count: `has_video_extension()`.
-    //! 15. What was left out of a file is on the wire by its count, and absent when nothing was;
-    //!     both read back: JSON value, deserialised value.
     //! 14. A name whose extension is not text does not count and does not panic (Unix only):
     //!     `has_video_extension()`.
+    //! 15. What was left out of a file is on the wire by its count, and absent when nothing was;
+    //!     both read back: JSON value, deserialised value.
 
     use super::*;
     use serde_json::json;

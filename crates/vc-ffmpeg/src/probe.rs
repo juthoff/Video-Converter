@@ -424,8 +424,8 @@ fn cut(text: &mut String, room: &mut usize) -> bool {
 /// Output that does not describe at least one stream is [`FfmpegError::MediaUnreadable`]. A
 /// single odd or missing value never is: it becomes an empty value. The same goes for a part that
 /// is not of the shape ffprobe gives it, such as `"tags": null`. A chapter that starts before
-/// zero starts at zero; one without a start or an end is left out. Of a file made to hold very
-/// much, only a part is kept, and [`MediaInfo::left_out`] says so.
+/// zero starts at zero; one without a start or an end is left out. Nothing is left out for being
+/// too much; [`probe`] does that too.
 pub fn parse_probe(path: &Path, json: &str) -> Result<MediaInfo, FfmpegError> {
     let raw: RawProbe = serde_json::from_str(json).map_err(|error| {
         unreadable(path, format!("ffprobe's answer could not be read: {error}"))
@@ -440,7 +440,7 @@ pub fn parse_probe(path: &Path, json: &str) -> Result<MediaInfo, FfmpegError> {
         return Err(unreadable(path, "ffprobe found no streams.".to_owned()));
     }
     let format = raw.format;
-    let mut info = MediaInfo {
+    Ok(MediaInfo {
         container: text(format.format_name.as_ref()).unwrap_or_default(),
         container_name: text(format.format_long_name.as_ref()),
         start_time: time(format.start_time.as_ref()),
@@ -464,9 +464,7 @@ pub fn parse_probe(path: &Path, json: &str) -> Result<MediaInfo, FfmpegError> {
         tags: format.tags.into_tags(),
         mp4_layout: None,
         left_out: None,
-    };
-    bound(&mut info);
-    Ok(info)
+    })
 }
 
 /// The header of one ISO BMFF box: its type and where its contents are in the file.
@@ -722,7 +720,8 @@ fn apply_mp4_scan(info: &mut MediaInfo, scan: Mp4Scan) {
 ///
 /// `runner` should allow [`PROBE_TIMEOUT`]. A file that is not there is an I/O error; a file
 /// ffprobe cannot make sense of is [`FfmpegError::MediaUnreadable`], and one it did not answer
-/// for in time [`FfmpegError::ProbeTimedOut`].
+/// for in time [`FfmpegError::ProbeTimedOut`]. Of a file made to hold very much only a part is
+/// kept, and [`MediaInfo::left_out`] says so.
 pub fn probe(ffprobe: &Path, runner: &dyn Runner, path: &Path) -> Result<MediaInfo, FfmpegError> {
     let args = probe_args(path)?;
     let not_readable = |source: io::Error| FfmpegError::Io {
@@ -769,6 +768,8 @@ pub fn probe(ffprobe: &Path, runner: &dyn Runner, path: &Path) -> Result<MediaIn
             apply_mp4_scan(&mut info, scan);
         }
     }
+    // INVARIANT: last, since the scan matches the file's tracks with all of the streams.
+    bound(&mut info);
     Ok(info)
 }
 
@@ -875,6 +876,8 @@ mod tests {
     //!     and of a longer one the first 2,000 and `…`: the texts, `left_out`.
     //! 52. All texts of a file together keep at most 200,000 characters; past that each is cut to
     //!     nothing but `…`: characters of all texts, `left_out`.
+    //! 53. The encrypted tracks of a file with more streams than are kept still flag theirs:
+    //!     number of streams, `encrypted` of the first two.
     //! 46. Transfer and primaries of a video are read by ffprobe's names: `color_transfer`,
     //!     `color_primaries`.
 
@@ -947,6 +950,13 @@ mod tests {
 
     fn parsed(json: &str) -> MediaInfo {
         parse_probe(&source(), json).unwrap_or_else(|error| panic!("{error}: {:?}", error.detail()))
+    }
+
+    /// [`parsed`], and shortened as [`probe`] does.
+    fn bounded(json: &str) -> MediaInfo {
+        let mut info = parsed(json);
+        bound(&mut info);
+        info
     }
 
     fn stream(info: &MediaInfo, index: usize) -> &Stream {
@@ -1793,12 +1803,12 @@ mod tests {
 
     #[test]
     fn the_first_500_streams_chapters_and_tags_are_kept() {
-        let whole = parsed(&large(500, 0, 500, 500));
+        let whole = bounded(&large(500, 0, 500, 500));
         let counts = |info: &MediaInfo| (info.streams.len(), info.chapters.len(), info.tags.len());
         assert_eq!(counts(&whole), (500, 500, 500));
         assert_eq!(whole.left_out, None);
 
-        let part = parsed(&large(501, 0, 502, 503));
+        let part = bounded(&large(501, 0, 502, 503));
 
         assert_eq!(counts(&part), (500, 500, 500));
         assert_eq!(part.streams, whole.streams);
@@ -1817,7 +1827,7 @@ mod tests {
     #[test]
     fn the_tags_of_the_streams_share_2000_places() {
         for (streams, tags, kept) in [(1, 501, 500), (4, 500, 500), (5, 500, 400), (500, 12, 4)] {
-            let info = parsed(&large(streams, tags, 0, 0));
+            let info = bounded(&large(streams, tags, 0, 0));
 
             for stream in &info.streams {
                 assert_eq!(stream.tags.len(), kept, "{streams} streams");
@@ -1838,7 +1848,7 @@ mod tests {
         let long = "ü".repeat(2001);
         let whole = "ü".repeat(2000);
         let cut = format!("{whole}…");
-        let info = parsed(&format!(
+        let info = bounded(&format!(
             r#"{{
                 "streams": [{{"codec_type": "audio",
                              "tags": {{"language": "{long}", "title": "{long}", "{long}": "a"}}}}],
@@ -1867,7 +1877,7 @@ mod tests {
         let tags = format!("{{{}}}", members.join(","));
         let chapter =
             format!(r#"{{"start_time": "0", "end_time": "1", "tags": {{"title": "{long}"}}}}"#);
-        let info = parsed(&format!(
+        let info = bounded(&format!(
             r#"{{
                 "streams": [{{"codec_type": "audio",
                              "tags": {{"language": "{long}", "title": "{long}"}}}}],
@@ -2584,6 +2594,25 @@ mod tests {
         for case in cases {
             assert_encrypted_flags(case);
         }
+    }
+
+    #[test]
+    fn encrypted_tracks_flag_their_streams_also_when_there_are_more_than_are_kept() {
+        let stream = r#"{"codec_type": "audio", "codec_name": "aac"}"#;
+        let output = format!(
+            r#"{{"streams": [{}], "format": {{"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}}}}"#,
+            vec![stream; 501].join(",")
+        );
+        let mut traks = vec![trak(b"mp4a"); 501];
+        traks[1] = trak(b"enca");
+        let (_dir, path) = source_file(&movie(&traks));
+        let runner = FakeRunner::new(Reply::Prints(output.leak()));
+
+        let info = probed(&runner, &path);
+
+        assert_eq!(info.streams.len(), 500);
+        let flags = info.streams[..2].iter().map(|stream| stream.encrypted);
+        assert_eq!(flags.collect::<Vec<_>>(), [false, true]);
     }
 
     /// ffprobe output with the cover art between a video and an audio stream.
