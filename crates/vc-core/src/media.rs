@@ -201,7 +201,7 @@ pub struct AudioProps {
     pub sample_rate: Option<u32>,
 }
 
-/// A named section of the timeline. Times are in seconds.
+/// A named section of the timeline. Times are in seconds and never below zero.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Chapter {

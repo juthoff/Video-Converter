@@ -12,7 +12,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use serde::de::{MapAccess, Visitor};
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use vc_core::media::{
@@ -109,15 +109,42 @@ fn tag_text(value: Option<&Value>) -> Option<String> {
     }
 }
 
+/// A part of ffprobe's output that should have the shape of `T`, whatever it really is.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Part<T> {
+    AsExpected(T),
+    Odd(IgnoredAny),
+}
+
+impl<T> Part<T> {
+    fn expected(self) -> Option<T> {
+        match self {
+            Part::AsExpected(part) => Some(part),
+            Part::Odd(_) => None,
+        }
+    }
+}
+
+/// Reads a part of ffprobe's output, and takes one of another shape for left out.
+fn or_left_out<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(Part::deserialize(deserializer)?
+        .expected()
+        .unwrap_or_default())
+}
+
 /// ffprobe's output. Every value is optional and loosely typed: ffprobe writes most numbers as
 /// strings, leaves out what it does not know and prints `N/A` for the rest.
 #[derive(Debug, Deserialize)]
 struct RawProbe {
-    #[serde(default)]
-    streams: Vec<RawStream>,
-    format: Option<RawFormat>,
-    #[serde(default)]
-    chapters: Vec<RawChapter>,
+    #[serde(default, deserialize_with = "or_left_out")]
+    streams: Vec<Part<RawStream>>,
+    #[serde(default, deserialize_with = "or_left_out")]
+    format: RawFormat,
+    #[serde(default, deserialize_with = "or_left_out")]
+    chapters: Vec<Part<RawChapter>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -128,7 +155,7 @@ struct RawFormat {
     duration: Option<Value>,
     size: Option<Value>,
     bit_rate: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_left_out")]
     tags: Members,
 }
 
@@ -153,9 +180,9 @@ struct RawStream {
     channels: Option<Value>,
     channel_layout: Option<Value>,
     sample_rate: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_left_out")]
     disposition: Members,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_left_out")]
     tags: Members,
 }
 
@@ -163,7 +190,7 @@ struct RawStream {
 struct RawChapter {
     start_time: Option<Value>,
     end_time: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_left_out")]
     tags: Members,
 }
 
@@ -297,6 +324,8 @@ fn stream_from_raw(raw: RawStream, position: usize) -> Stream {
             .as_deref()
             .is_some_and(|tag| ENCRYPTED_SAMPLE_ENTRIES.contains(&tag)),
         codec_tag,
+        // `und` is how a file says that it does not know. `N/A` is no language either, so here
+        // it is not kept as it is in a title.
         language: text(raw.tags.get("language")).filter(|language| language != "und"),
         title: tag_text(raw.tags.get("title")),
         start_time: time(raw.start_time.as_ref()),
@@ -321,16 +350,23 @@ fn unreadable(path: &Path, reason: String) -> FfmpegError {
 /// fills it from the file.
 ///
 /// Output that does not describe at least one stream is [`FfmpegError::MediaUnreadable`]. A
-/// single odd or missing value never is: it becomes an empty value.
+/// single odd or missing value never is: it becomes an empty value. The same goes for a part that
+/// is not of the shape ffprobe gives it, such as `"tags": null`. A chapter that starts before
+/// zero starts at zero; one without a start or an end is left out.
 pub fn parse_probe(path: &Path, json: &str) -> Result<MediaInfo, FfmpegError> {
     let raw: RawProbe = serde_json::from_str(json).map_err(|error| {
         unreadable(path, format!("ffprobe's answer could not be read: {error}"))
     })?;
-    if raw.streams.is_empty() {
+    let streams: Vec<Stream> = raw
+        .streams
+        .into_iter()
+        .enumerate()
+        .filter_map(|(position, raw)| Some(stream_from_raw(raw.expected()?, position)))
+        .collect();
+    if streams.is_empty() {
         return Err(unreadable(path, "ffprobe found no streams.".to_owned()));
     }
-
-    let format = raw.format.unwrap_or_default();
+    let format = raw.format;
     Ok(MediaInfo {
         container: text(format.format_name.as_ref()).unwrap_or_default(),
         container_name: text(format.format_long_name.as_ref()),
@@ -338,18 +374,15 @@ pub fn parse_probe(path: &Path, json: &str) -> Result<MediaInfo, FfmpegError> {
         duration: non_negative(format.duration.as_ref()),
         size: whole(format.size.as_ref()),
         bit_rate: whole(format.bit_rate.as_ref()),
-        streams: raw
-            .streams
-            .into_iter()
-            .enumerate()
-            .map(|(position, raw)| stream_from_raw(raw, position))
-            .collect(),
+        streams,
         chapters: raw
             .chapters
             .into_iter()
             .filter_map(|chapter| {
+                let chapter = chapter.expected()?;
                 Some(Chapter {
-                    start: non_negative(chapter.start_time.as_ref())?,
+                    // A file whose timeline starts before zero may have a chapter there.
+                    start: time(chapter.start_time.as_ref())?.max(0.0),
                     end: non_negative(chapter.end_time.as_ref())?,
                     title: tag_text(chapter.tags.get("title")),
                 })
@@ -700,8 +733,8 @@ mod tests {
     //! 16. Durations, sizes, bit rates and chapter times written as JSON numbers read like
     //!     strings: container `duration`, `size`, `bit_rate`, stream `duration`, `bit_rate`,
     //!     `chapters`.
-    //! 17. A chapter without a usable start or end (missing, `N/A`, negative, infinite) is
-    //!     dropped: `chapters`.
+    //! 17. A chapter without a usable start or end (missing, `N/A`, infinite, a negative end) is
+    //!     dropped, and one that starts before zero starts at zero: `chapters`.
     //! 18. An unknown, missing or non-text `codec_type` is data: `kind`, `video`, `audio`.
     //! 19. A missing or unreadable `index` falls back to the stream's position: `index` of every
     //!     stream.
@@ -754,6 +787,10 @@ mod tests {
     //!     `path`.
     //! 45. The start times of the file and of a stream are read, also before zero, and are absent
     //!     when ffprobe says none: `start_time`.
+    //! 47. A part that is not of the shape ffprobe gives it (`null`, a text, a number, a list)
+    //!     counts as left out, and the rest of the file is read: `tags`, `dispositions`,
+    //!     `chapters`, container values, `index` of the streams.
+    //! 48. A language that says `N/A` is no language, and its tag stays: `language`, `tags`.
     //! 46. Transfer and primaries of a video are read by ffprobe's names: `color_transfer`,
     //!     `color_primaries`.
 
@@ -1562,7 +1599,8 @@ mod tests {
                 {"start_time": "N/A", "end_time": "1.000000", "tags": {"title": "N/A start"}},
                 {"start_time": "0.000000", "tags": {"title": "no end"}},
                 {"start_time": "0.000000", "end_time": "N/A", "tags": {"title": "N/A end"}},
-                {"start_time": "-1.000000", "end_time": "1.000000", "tags": {"title": "negative"}},
+                {"start_time": "-1.000000", "end_time": "1.000000", "tags": {"title": "early"}},
+                {"start_time": "-2.000000", "end_time": "-1.000000", "tags": {"title": "before"}},
                 {"start_time": "0.000000", "end_time": "inf", "tags": {"title": "infinite"}},
                 {"start_time": "1.000000", "end_time": "2.000000", "tags": {"title": "kept"}}
             ],
@@ -1573,12 +1611,86 @@ mod tests {
 
         assert_eq!(
             info.chapters,
-            [Chapter {
-                start: 1.0,
-                end: 2.0,
-                title: some("kept"),
-            }]
+            [
+                Chapter {
+                    start: 0.0,
+                    end: 1.0,
+                    title: some("early"),
+                },
+                Chapter {
+                    start: 1.0,
+                    end: 2.0,
+                    title: some("kept"),
+                }
+            ]
         );
+    }
+
+    #[test]
+    fn a_part_of_an_unexpected_shape_counts_as_left_out() {
+        for odd in ["null", "\"x\"", "7", "[1]", "true"] {
+            let info = parsed(&format!(
+                r#"{{
+                    "streams": [
+                        {odd},
+                        {{"codec_type": "video", "codec_name": "h264", "tags": {odd},
+                          "disposition": {odd}}},
+                        {{"index": 2, "codec_type": "audio", "tags": {{"title": "Sound"}}}}
+                    ],
+                    "chapters": [
+                        {odd},
+                        {{"start_time": "0", "end_time": "1", "tags": {odd}}}
+                    ],
+                    "format": {{"format_name": "matroska,webm", "duration": "2.0", "tags": {odd}}}
+                }}"#
+            ));
+
+            let indexes: Vec<u32> = info.streams.iter().map(|stream| stream.index).collect();
+            assert_eq!(indexes, [1, 2], "{odd}");
+            assert_eq!(stream(&info, 0).codec, some("h264"), "{odd}");
+            assert_eq!(stream(&info, 0).tags, [], "{odd}");
+            assert_eq!(stream(&info, 0).dispositions, strings(&[]), "{odd}");
+            assert_eq!(stream(&info, 1).title, some("Sound"), "{odd}");
+            assert_eq!(
+                info.chapters,
+                [Chapter {
+                    start: 0.0,
+                    end: 1.0,
+                    title: None
+                }],
+                "{odd}"
+            );
+            assert_eq!((info.duration, &info.tags[..]), (Some(2.0), &[][..]));
+        }
+    }
+
+    #[test]
+    fn a_whole_section_of_an_unexpected_shape_counts_as_left_out() {
+        for odd in ["null", "\"x\"", "7", "{\"a\": 1}"] {
+            let info = parsed(&format!(
+                r#"{{"streams": [{{"index": 0, "codec_type": "audio"}}],
+                    "chapters": {odd}, "format": {odd}}}"#
+            ));
+
+            assert_eq!(info.streams.len(), 1, "{odd}");
+            assert_eq!(info.chapters, [], "{odd}");
+            assert_eq!((&info.container[..], info.duration), ("", None), "{odd}");
+
+            // Without streams there is nothing left to read.
+            let error = parse_probe(&source(), &format!(r#"{{"streams": {odd}}}"#))
+                .expect_err("no streams");
+            assert_eq!(error.kind(), ErrorKind::MediaUnreadable, "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_language_that_says_n_a_is_no_language() {
+        let info = parsed(
+            r#"{"streams": [{"index": 0, "codec_type": "audio", "tags": {"language": "N/A"}}]}"#,
+        );
+
+        assert_eq!(stream(&info, 0).language, None);
+        assert_eq!(stream(&info, 0).tags, tags(&[("language", "N/A")]));
     }
 
     #[test]
