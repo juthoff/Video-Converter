@@ -83,7 +83,7 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    | Path | When | Cost |
    |---|---|---|
    | Remux | codecs are fine, only the container, faststart, tags or chapters change | disk speed |
-   | Audio transcode | video is fine, the default audio track is not AAC | minutes at most |
+   | Audio transcode | video is fine, an audio track that is kept is not AAC, or there is none | minutes at most |
    | Full transcode | the video codec is not H.264 or HEVC, devices do not decode its pixels, or the user asks for it | encoder speed |
 
    A file that plays well as it is needs no export at all. `vc_core::export::plan` makes the plan

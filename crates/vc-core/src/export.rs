@@ -13,7 +13,6 @@ use crate::media::{MediaInfo, Stream, StreamKind};
 use crate::media_player::{self, Rule, WarningKind};
 
 /// What the user wants other than the planner. Everything left out is the planner's choice.
-/// Mirrored in `ui/src/backend.ts`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Choices {
@@ -21,15 +20,15 @@ pub struct Choices {
     pub streams: BTreeMap<u32, StreamChoice>,
     /// The audio stream to play unless the viewer picks another.
     pub default_audio: Option<u32>,
-    /// The languages of audio and subtitle streams, as codes such as `eng`.
+    /// The languages of streams, as codes such as `eng`.
     pub languages: BTreeMap<u32, String>,
-    /// For video that is encoded.
+    /// For video that is encoded. It does not have it encoded; `streams` does.
     pub video_codec: Option<VideoCodec>,
-    /// FFmpeg's name of the encoder, for example `hevc_nvenc`. Left out, the fastest that works.
-    pub encoder: Option<String>,
+    /// Left out, the fastest that works. One for another codec than `video_codec` is refused.
+    pub encoder: Option<Encoder>,
     /// From 0, the smallest file, to [`MAX_QUALITY`], the best picture.
     pub quality: Option<u8>,
-    /// The most rows of pixels the picture may have; a larger one is scaled down.
+    /// The most rows of pixels that encoded video may have; a larger one is scaled down.
     pub max_height: Option<u32>,
     /// For audio that is encoded: kbit/s of each track.
     pub audio_kbps: Option<u32>,
@@ -38,6 +37,7 @@ pub struct Choices {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamChoice {
+    /// Video and audio that MP4 has no place for is encoded all the same.
     Copy,
     Encode,
     Drop,
@@ -48,6 +48,96 @@ pub enum StreamChoice {
 pub enum VideoCodec {
     H264,
     Hevc,
+}
+
+/// The video encoders the app knows, by FFmpeg's names.
+// INVARIANT: a closed list. The name reaches FFmpeg's command line and can come from the webview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Encoder {
+    #[serde(rename = "libx264")]
+    Libx264,
+    #[serde(rename = "libx265")]
+    Libx265,
+    #[serde(rename = "h264_videotoolbox")]
+    H264VideoToolbox,
+    #[serde(rename = "hevc_videotoolbox")]
+    HevcVideoToolbox,
+    #[serde(rename = "h264_nvenc")]
+    H264Nvenc,
+    #[serde(rename = "hevc_nvenc")]
+    HevcNvenc,
+    #[serde(rename = "h264_qsv")]
+    H264Qsv,
+    #[serde(rename = "hevc_qsv")]
+    HevcQsv,
+    #[serde(rename = "h264_amf")]
+    H264Amf,
+    #[serde(rename = "hevc_amf")]
+    HevcAmf,
+    #[serde(rename = "h264_vaapi")]
+    H264Vaapi,
+    #[serde(rename = "hevc_vaapi")]
+    HevcVaapi,
+}
+
+impl Encoder {
+    pub const ALL: [Encoder; 12] = [
+        Encoder::Libx264,
+        Encoder::Libx265,
+        Encoder::H264VideoToolbox,
+        Encoder::HevcVideoToolbox,
+        Encoder::H264Nvenc,
+        Encoder::HevcNvenc,
+        Encoder::H264Qsv,
+        Encoder::HevcQsv,
+        Encoder::H264Amf,
+        Encoder::HevcAmf,
+        Encoder::H264Vaapi,
+        Encoder::HevcVaapi,
+    ];
+
+    /// What FFmpeg calls it, and the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoder::Libx264 => "libx264",
+            Encoder::Libx265 => "libx265",
+            Encoder::H264VideoToolbox => "h264_videotoolbox",
+            Encoder::HevcVideoToolbox => "hevc_videotoolbox",
+            Encoder::H264Nvenc => "h264_nvenc",
+            Encoder::HevcNvenc => "hevc_nvenc",
+            Encoder::H264Qsv => "h264_qsv",
+            Encoder::HevcQsv => "hevc_qsv",
+            Encoder::H264Amf => "h264_amf",
+            Encoder::HevcAmf => "hevc_amf",
+            Encoder::H264Vaapi => "h264_vaapi",
+            Encoder::HevcVaapi => "hevc_vaapi",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|encoder| encoder.name() == name)
+    }
+
+    pub fn codec(self) -> VideoCodec {
+        match self {
+            Encoder::Libx264
+            | Encoder::H264VideoToolbox
+            | Encoder::H264Nvenc
+            | Encoder::H264Qsv
+            | Encoder::H264Amf
+            | Encoder::H264Vaapi => VideoCodec::H264,
+            Encoder::Libx265
+            | Encoder::HevcVideoToolbox
+            | Encoder::HevcNvenc
+            | Encoder::HevcQsv
+            | Encoder::HevcAmf
+            | Encoder::HevcVaapi => VideoCodec::Hevc,
+        }
+    }
+
+    pub fn is_hardware(self) -> bool {
+        !matches!(self, Encoder::Libx264 | Encoder::Libx265)
+    }
 }
 
 pub const MAX_QUALITY: u8 = 100;
@@ -68,7 +158,7 @@ pub struct Capabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Class {
-    /// Media Player plays the file well as it is.
+    /// Media Player plays the file well as it is, and the user wants nothing else.
     Nothing,
     /// Every stream that is kept is copied.
     Remux,
@@ -76,7 +166,7 @@ pub enum Class {
     FullTranscode,
 }
 
-/// What an export does. Mirrored in `ui/src/backend.ts`.
+/// What an export does.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportPlan {
@@ -85,7 +175,7 @@ pub struct ExportPlan {
     pub streams: Vec<StreamPlan>,
     /// A silent audio track is added, because Media Player plays no file without one.
     pub add_silence: bool,
-    /// Roughly how long it takes, in seconds. `None` when the length of the file is not known.
+    /// Roughly how long it takes, in seconds, also where none is needed. `None` when the length of the file is not known.
     pub estimate: Option<u64>,
     /// The choices of the user that keep the result from playing. Empty when it will play.
     pub broken_by: Vec<Broken>,
@@ -143,7 +233,7 @@ impl Action {
 pub struct VideoEncode {
     pub codec: VideoCodec,
     /// See [`Choices::encoder`].
-    pub encoder: Option<String>,
+    pub encoder: Option<Encoder>,
     pub quality: u8,
     /// 10 bits per colour instead of 8. Only ever with HEVC.
     pub ten_bit: bool,
@@ -178,6 +268,11 @@ pub fn plan(
 ) -> Result<ExportPlan, CoreError> {
     check(media, choices, capabilities)?;
     let video = video_to_convert(media)?;
+    if choices.streams.get(&video.index) == Some(&StreamChoice::Drop) {
+        return Err(CoreError::InvalidArgument(
+            "The video of a film cannot be left out.".to_owned(),
+        ));
+    }
     let kept_audio = kept_audio(media, choices)?;
     let default_audio = default_audio(media, &kept_audio, choices)?;
 
@@ -201,7 +296,8 @@ pub fn plan(
                 language: choices
                     .languages
                     .get(&stream.index)
-                    .or(stream.language.as_ref())
+                    // What a file says can be anything.
+                    .or(stream.language.as_ref().filter(|code| is_language(code)))
                     .cloned(),
                 action,
             }
@@ -228,6 +324,11 @@ fn drop(reason: &str) -> Action {
 
 fn cannot_convert(reason: &str) -> CoreError {
     CoreError::CannotConvert(reason.to_owned())
+}
+
+/// Whether `code` looks like a language code, such as `eng` or `de`.
+fn is_language(code: &str) -> bool {
+    (2..=3).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_lowercase())
 }
 
 /// Refuses choices that make no sense. They come from the webview.
@@ -263,16 +364,19 @@ fn check(
             "The audio bit rate must be between {MIN_KBPS} and {MAX_KBPS} kbit/s."
         ));
     }
-    let is_code = |code: &str| {
-        (2..=3).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_lowercase())
-    };
-    if let Some(code) = choices.languages.values().find(|code| !is_code(code)) {
+    if let Some(code) = choices.languages.values().find(|code| !is_language(code)) {
         let start: String = code.chars().take(20).collect();
         return invalid(format!(
             "\"{start}\" is not a language code of two or three letters, such as eng."
         ));
     }
-    if choices.video_codec == Some(VideoCodec::Hevc) && !capabilities.hevc {
+    let encoder_codec = choices.encoder.map(Encoder::codec);
+    if let (Some(codec), Some(of_encoder)) = (choices.video_codec, encoder_codec) {
+        if codec != of_encoder {
+            return invalid("The encoder is not one for the chosen codec.".to_owned());
+        }
+    }
+    if choices.video_codec.or(encoder_codec) == Some(VideoCodec::Hevc) && !capabilities.hevc {
         return invalid("This FFmpeg cannot encode HEVC. Choose H.264.".to_owned());
     }
     Ok(())
@@ -345,11 +449,29 @@ fn default_audio(
         .or_else(|| kept.first().copied()))
 }
 
+/// The codecs an MP4 file can carry.
+const MP4_VIDEO: [&str; 7] = [
+    "h264",
+    "hevc",
+    "av1",
+    "vp9",
+    "mpeg4",
+    "mpeg2video",
+    "mpeg1video",
+];
+const MP4_AUDIO: [&str; 8] = ["aac", "ac3", "eac3", "mp3", "alac", "dts", "opus", "flac"];
+
+fn fits_mp4(stream: &Stream, codecs: &[&str]) -> bool {
+    stream
+        .codec
+        .as_deref()
+        .is_some_and(|codec| codecs.contains(&codec))
+}
+
 fn video_action(video: &Stream, choices: &Choices, capabilities: Capabilities) -> Action {
     let encode = match choices.streams.get(&video.index) {
         Some(StreamChoice::Encode) => true,
-        Some(StreamChoice::Copy) => false,
-        // A film without its picture is not one; the choice is not offered.
+        Some(StreamChoice::Copy) => !fits_mp4(video, &MP4_VIDEO),
         Some(StreamChoice::Drop) | None => !media_player::video_can_be_copied(video),
     };
     if !encode {
@@ -358,7 +480,8 @@ fn video_action(video: &Stream, choices: &Choices, capabilities: Capabilities) -
     let props = video.video.as_ref();
     let special_colors = props.is_some_and(|props| props.is_hdr() || props.has_wide_gamut());
     let hdr = props.is_some_and(|props| props.is_hdr());
-    let codec = choices.video_codec.unwrap_or(if hdr && capabilities.hevc {
+    let chosen = choices.video_codec.or(choices.encoder.map(Encoder::codec));
+    let codec = chosen.unwrap_or(if hdr && capabilities.hevc {
         VideoCodec::Hevc
     } else {
         VideoCodec::H264
@@ -375,7 +498,7 @@ fn video_action(video: &Stream, choices: &Choices, capabilities: Capabilities) -
         .filter(|max| props.is_some_and(|props| props.height > *max));
     Action::EncodeVideo(VideoEncode {
         codec,
-        encoder: choices.encoder.clone(),
+        encoder: choices.encoder,
         quality: choices.quality.unwrap_or(DEFAULT_QUALITY),
         ten_bit,
         normal_colors: special_colors && !ten_bit,
@@ -411,7 +534,7 @@ fn audio_action(stream: &Stream, choices: &Choices) -> Action {
     let is_aac = stream.codec.as_deref() == Some(media_player::AUDIO_CODEC);
     let copy = match choices.streams.get(&stream.index) {
         Some(StreamChoice::Drop) => return drop(LEFT_OUT),
-        Some(StreamChoice::Copy) => true,
+        Some(StreamChoice::Copy) => fits_mp4(stream, &MP4_AUDIO),
         Some(StreamChoice::Encode) => false,
         None => is_aac,
     };
@@ -586,13 +709,13 @@ fn estimate(
             f64::from(height) / f64::from(props.height.max(1))
         });
         let pixels = f64::from(props.width) * f64::from(props.height) * scale * scale;
-        let speed = match (encode.codec, &encode.encoder) {
-            (VideoCodec::H264, Some(name)) if name == "libx264" => H264,
-            (VideoCodec::Hevc, Some(name)) if name == "libx265" => HEVC,
-            (_, Some(_)) => HARDWARE,
-            (_, None) if capabilities.hardware => HARDWARE,
-            (VideoCodec::H264, None) => H264,
-            (VideoCodec::Hevc, None) => HEVC,
+        let hardware = encode
+            .encoder
+            .map_or(capabilities.hardware, Encoder::is_hardware);
+        let speed = match encode.codec {
+            _ if hardware => HARDWARE,
+            VideoCodec::H264 => H264,
+            VideoCodec::Hevc => HEVC,
         };
         seconds = seconds.max(frames * pixels / speed);
     }
@@ -646,6 +769,8 @@ mod tests {
     //!
     //! 20. The estimate grows with the class, is missing without a duration, and is shorter with
     //!     hardware: `estimate`.
+    //! 22. An encoder brings its codec with it, and none but the known ones are read: `codec`,
+    //!     wire names, `Encoder::from_name()`.
     //! 21. The wire form of a plan and of choices: JSON value, deserialised value.
 
     use super::*;
@@ -1039,7 +1164,9 @@ mod tests {
     fn a_language_is_the_files_or_the_chosen_one() {
         let mut english = audio(1, "aac");
         english.language = Some("eng".to_owned());
-        let film = media(vec![video(0, "h264"), english, audio(2, "aac")]);
+        let mut odd = audio(3, "aac");
+        odd.language = Some("x=y\nz".to_owned());
+        let film = media(vec![video(0, "h264"), english, audio(2, "aac"), odd]);
         let choices = Choices {
             languages: [(2, "deu".to_owned())].into(),
             ..Choices::default()
@@ -1052,7 +1179,7 @@ mod tests {
             .iter()
             .map(|stream| stream.language.as_deref())
             .collect();
-        assert_eq!(languages, [None, Some("eng"), Some("deu")]);
+        assert_eq!(languages, [None, Some("eng"), Some("deu"), None]);
         assert_eq!(plan.class, Class::Remux, "a tag changes");
     }
 
@@ -1143,7 +1270,7 @@ mod tests {
         let film = media(vec![video(0, "mpeg4"), audio(1, "aac")]);
         let choices = Choices {
             video_codec: Some(VideoCodec::Hevc),
-            encoder: Some("hevc_videotoolbox".to_owned()),
+            encoder: Some(Encoder::HevcVideoToolbox),
             quality: Some(80),
             max_height: Some(720),
             ..Choices::default()
@@ -1153,7 +1280,7 @@ mod tests {
             *video_encode(&plan_with(&film, &choices)),
             VideoEncode {
                 codec: VideoCodec::Hevc,
-                encoder: Some("hevc_videotoolbox".to_owned()),
+                encoder: Some(Encoder::HevcVideoToolbox),
                 quality: 80,
                 ten_bit: false,
                 normal_colors: false,
@@ -1256,6 +1383,15 @@ mod tests {
         };
         let cases = [
             (choose(&[(9, StreamChoice::Drop)]), "stream 9"),
+            (choose(&[(0, StreamChoice::Drop)]), "video"),
+            (
+                Choices {
+                    video_codec: Some(VideoCodec::H264),
+                    encoder: Some(Encoder::HevcNvenc),
+                    ..default()
+                },
+                "encoder",
+            ),
             (
                 Choices {
                     languages: [(7, "eng".to_owned())].into(),
@@ -1328,9 +1464,49 @@ mod tests {
             video_codec: Some(VideoCodec::Hevc),
             ..default()
         };
-        let error = plan(Path::new("Film.mp4"), &film, &hevc, Capabilities::default())
+        let by_encoder = Choices {
+            encoder: Some(Encoder::HevcNvenc),
+            ..default()
+        };
+        for choices in [hevc, by_encoder] {
+            let error = plan(
+                Path::new("Film.mp4"),
+                &film,
+                &choices,
+                Capabilities::default(),
+            )
             .expect_err("there is no HEVC encoder");
-        assert!(error.to_string().contains("HEVC"), "{error}");
+            assert!(error.to_string().contains("HEVC"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_encoder_decides_the_codec() {
+        let film = media(vec![hdr(0, "vp9"), audio(1, "aac")]);
+        let choices = Choices {
+            encoder: Some(Encoder::Libx264),
+            ..Choices::default()
+        };
+
+        let plan = plan_with(&film, &choices);
+
+        let encode = video_encode(&plan);
+        assert_eq!((encode.codec, encode.ten_bit), (VideoCodec::H264, false));
+        assert!(encode.normal_colors);
+    }
+
+    #[test]
+    fn encoders_go_by_ffmpegs_names() {
+        for encoder in Encoder::ALL {
+            let name = encoder.name();
+            assert_eq!(serde_json::to_value(encoder).unwrap(), json!(name));
+            assert_eq!(Encoder::from_name(name), Some(encoder));
+            let hevc = name.starts_with("hevc") || name == "libx265";
+            assert_eq!(encoder.codec() == VideoCodec::Hevc, hevc, "{name}");
+            assert_eq!(encoder.is_hardware(), !name.starts_with("lib"), "{name}");
+        }
+        assert_eq!(Encoder::from_name("-y"), None);
+        assert!(serde_json::from_value::<Encoder>(json!("mpeg4")).is_err());
     }
 
     // ----- what breaks it -----
@@ -1338,6 +1514,11 @@ mod tests {
     #[test]
     fn a_choice_that_keeps_the_result_from_playing_is_named() {
         let copy = |index| choose(&[(index, StreamChoice::Copy)]);
+
+        // What MP4 cannot carry is encoded, since the export would fail.
+        let odd = media(vec![video(0, "wmv3"), audio(1, "aac"), audio(2, "wmav2")]);
+        assert_eq!(actions(&plan_with(&odd, &copy(0)))[0], "video");
+        assert_eq!(actions(&plan_with(&odd, &copy(2)))[2], "audio");
 
         let film = media(vec![video(0, "mpeg4"), audio(1, "aac")]);
         let plan = plan_with(&film, &copy(0));
@@ -1467,7 +1648,7 @@ mod tests {
                 default_audio: Some(2),
                 languages: [(2, "deu".to_owned())].into(),
                 video_codec: Some(VideoCodec::Hevc),
-                encoder: Some("libx265".to_owned()),
+                encoder: Some(Encoder::Libx265),
                 quality: Some(70),
                 max_height: Some(720),
                 audio_kbps: Some(128),
