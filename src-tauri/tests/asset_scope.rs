@@ -42,6 +42,7 @@ fn nothing_else_is_let_in() {
     let app = app();
     for path in [
         "thumbs/0123456789abcdef/complete",
+        "thumbs/0123456789abcdef/cover.jpg.source",
         "thumbs/0123456789abcdef/poster.jpg.part",
         "thumbs/0123456789abcdef/below/poster.jpg",
         "thumbs/poster.jpg",

@@ -417,6 +417,7 @@ fn make_small_cover(
     Ok(vc_ffmpeg::cover::small_cover(
         &toolchain.ffmpeg.path,
         cover,
+        &thumbnails::stamp_of(cover)?,
         &dir,
         cancel,
     )?)
