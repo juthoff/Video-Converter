@@ -413,7 +413,8 @@ fn is_unfinished_source(queue: &Queue, path: &Path) -> bool {
 /// What two paths of the same file have in common, whether the file exists yet or not: its
 /// folder as the file system resolves it, with links and `..` gone, and its name.
 ///
-/// On macOS and Windows letter case is ignored, as their usual file systems do (#143). On a
+/// On macOS and Windows letter case is ignored, as their usual file systems do (#143), and on
+/// macOS so is Unicode normalization (#146). On a
 /// volume there that tells case apart, two names that differ only in case are then taken for
 /// one file: a job gets a number it did not need, which is safe; two jobs writing one file is not.
 fn place(path: &Path) -> PathBuf {
@@ -428,13 +429,27 @@ fn resolved(folder: &Path) -> PathBuf {
     fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned())
 }
 
-/// `place` in one letter case where the system's usual file systems ignore case; see [`place`].
+/// `place` in one letter case where the system's usual file systems ignore case, and on macOS in
+/// one Unicode normalization too; see [`place`].
 fn fold_case(path: PathBuf) -> PathBuf {
-    if cfg!(any(target_os = "macos", windows)) {
-        // Unicode lower case only approximates how APFS and NTFS fold case, and names that
-        // differ only in Unicode normalization (NFC/NFD) are still told apart.
+    // Unicode lower case only approximates how APFS and NTFS fold case.
+    #[cfg(target_os = "macos")]
+    {
+        // APFS also takes the NFC and NFD spellings of a name for one file (#146); NTFS does not.
+        use unicode_normalization::UnicodeNormalization;
+        PathBuf::from(
+            path.to_string_lossy()
+                .to_lowercase()
+                .nfc()
+                .collect::<String>(),
+        )
+    }
+    #[cfg(windows)]
+    {
         PathBuf::from(path.to_string_lossy().to_lowercase())
-    } else {
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
         path
     }
 }
@@ -646,6 +661,11 @@ mod tests {
     //! 11. A target reached through another spelling of its folder, with `..` or (Unix) through
     //!     a link to the folder, is the same target (issue #143): error kind and message.
     //!     11a. An export that does not replace gets a number instead: target file name.
+    //! 12. Where the file system takes the NFC and NFD spellings of a name for one file (APFS;
+    //!     skipped elsewhere, with a `SKIPPED` note), they are one target (issue #146):
+    //!     12a. A replacing export to the other spelling of an unfinished job's target is
+    //!     refused: error kind and message.
+    //!     12b. An export that does not replace gets a number instead: target file name.
 
     use super::*;
     use std::sync::mpsc;
@@ -1283,6 +1303,94 @@ mod tests {
         assert_eq!(
             Path::new(&second.target).file_name().unwrap(),
             "film (2).mp4"
+        );
+    }
+
+    /// `Café.mp4` with the `é` as one character (NFC, as a Save dialog gives it) and as `e` with a
+    /// combining accent (NFD, as a name from an older HFS+ volume may come).
+    const CAFE_NFC: &str = "Caf\u{e9}.mp4";
+    const CAFE_NFD: &str = "Cafe\u{301}.mp4";
+
+    /// A folder for the files of one test, where its file system takes the NFC and NFD
+    /// spellings of a name for one file (APFS); `None` and a `SKIPPED` note elsewhere.
+    fn normalization_blind_folder(name: &str) -> Option<tempfile::TempDir> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CAFE_NFC), "").unwrap();
+        let blind = dir.path().join(CAFE_NFD).exists();
+        std::fs::remove_file(dir.path().join(CAFE_NFC)).unwrap();
+        if blind {
+            Some(dir)
+        } else {
+            eprintln!("SKIPPED {name}: the file system of the temp folder tells NFC and NFD apart");
+            None
+        }
+    }
+
+    #[test]
+    fn a_replacing_export_to_another_unicode_spelling_is_refused_where_it_is_one_file() {
+        let Some(dir) =
+            normalization_blind_folder("a_replacing_export_to_another_unicode_spelling")
+        else {
+            return;
+        };
+        let harness = harness(acts(&[(1, Act::Wait)]));
+        harness
+            .exports
+            .enqueue(
+                &dir.path().join("one.mkv"),
+                &dir.path().join(CAFE_NFC),
+                true,
+                work(Class::Remux),
+            )
+            .unwrap();
+        harness.next_start();
+
+        let error = harness
+            .exports
+            .enqueue(
+                &dir.path().join("two.mkv"),
+                &dir.path().join(CAFE_NFD),
+                true,
+                work(Class::Remux),
+            )
+            .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(error.message, "Another export goes to that file already.");
+    }
+
+    #[test]
+    fn an_export_to_another_unicode_spelling_gets_a_number_where_it_is_one_file() {
+        let Some(dir) =
+            normalization_blind_folder("an_export_to_another_unicode_spelling_gets_a_number")
+        else {
+            return;
+        };
+        let harness = harness(acts(&[(1, Act::Wait)]));
+        harness
+            .exports
+            .enqueue(
+                &dir.path().join("one.mkv"),
+                &dir.path().join(CAFE_NFD),
+                true,
+                work(Class::Remux),
+            )
+            .unwrap();
+        harness.next_start();
+
+        let second = harness
+            .exports
+            .enqueue(
+                &dir.path().join("two.mkv"),
+                &dir.path().join(CAFE_NFC),
+                false,
+                work(Class::Remux),
+            )
+            .unwrap();
+
+        assert_eq!(
+            Path::new(&second.target).file_name().unwrap(),
+            "Caf\u{e9} (2).mp4"
         );
     }
 
