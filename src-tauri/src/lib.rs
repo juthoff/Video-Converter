@@ -1529,9 +1529,11 @@ mod tests {
     fn settings_with_a_stale_folder_for_exports_are_refused_and_change_nothing() {
         let config = TempDir::new().unwrap();
         let (store, _) = SettingsStore::open(Some(config.path().to_owned()));
+        // Full paths on every system: the store refuses others.
+        let folder = |name: &str| config.path().join(name).to_string_lossy().into_owned();
         let read_by_the_ui = store
             .update(Settings {
-                output_dir: Some("/Users/me/Films".to_owned()),
+                output_dir: Some(folder("Films")),
                 ..Settings::default()
             })
             .unwrap();
@@ -1539,7 +1541,7 @@ mod tests {
         let picked = store
             .change(|current| {
                 Ok(Settings {
-                    output_dir: Some("/Users/me/Exports".to_owned()),
+                    output_dir: Some(folder("Exports")),
                     ..current.clone()
                 })
             })
