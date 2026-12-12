@@ -39,6 +39,7 @@ const backend = vi.hoisted(() => ({
       skippedDeep: false,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     }),
   /** The cover found beside the file at `path`: none. Unasked while files stay "probing". */
   findCover: (() => Promise.resolve(null)) as (path: string) => Promise<unknown>,
@@ -157,6 +158,7 @@ beforeEach(() => {
       skippedDeep: false,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     });
   backend.findCover = () => Promise.resolve(null);
   subscribed = new Set();
@@ -228,7 +230,9 @@ describe("DropZone subscription", () => {
     await settle();
 
     expect(onDropped).toHaveBeenCalledTimes(1);
-    expect(expandCalls()).toEqual([["expand_paths", { paths: ["/Users/me/a.mp4"] }]]);
+    expect(expandCalls()).toEqual([
+      ["expand_paths", { paths: ["/Users/me/a.mp4"], search: expect.any(Number) }],
+    ]);
   });
 });
 
@@ -288,7 +292,9 @@ describe("DropZone drop", () => {
     emit({ type: "drop", paths: dropped, position: POSITION });
     await settle();
 
-    expect(expandCalls()).toEqual([["expand_paths", { paths: dropped }]]);
+    expect(expandCalls()).toEqual([
+      ["expand_paths", { paths: dropped, search: expect.any(Number) }],
+    ]);
     expect(entryPaths()).toEqual(dropped);
     expect(onDropped).toHaveBeenCalledTimes(1);
   });
@@ -307,6 +313,8 @@ describe("DropZone drop", () => {
     expect(webview.onDragDropEvent).toHaveBeenCalledTimes(1);
     expect(first).not.toHaveBeenCalled();
     expect(latest).toHaveBeenCalledTimes(1);
-    expect(expandCalls()).toEqual([["expand_paths", { paths: ["/Users/me/a.mp4"] }]]);
+    expect(expandCalls()).toEqual([
+      ["expand_paths", { paths: ["/Users/me/a.mp4"], search: expect.any(Number) }],
+    ]);
   });
 });

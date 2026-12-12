@@ -38,7 +38,7 @@ use crate::encoders::Encoders;
 use crate::error::CommandError;
 use crate::exports::{Exports, Work};
 use crate::guard::is_app_url;
-use crate::import::Expanded;
+use crate::import::{Expanded, Searches, Stop};
 use crate::keyed_worker::KeyedWorker;
 use crate::picked::PickedTargets;
 use crate::preview::{PreviewKind, PreviewSource, ProxyFailed, ProxyProgress, ProxyReady};
@@ -276,15 +276,52 @@ fn remember_picked(app: &tauri::AppHandle, picked: Option<Vec<FilePath>>) -> Vec
 }
 
 /// Turns the files and folders the user dropped or picked into the list of files to read.
-/// A large folder takes a while to search, so this runs on a blocking thread.
+/// A large folder takes a while to search, so this runs on a blocking thread. `search` is the
+/// UI's id for it, with which [`stop_search`] stops it. It ends within
+/// [`import::TIME_LIMIT`] and a little.
 #[tauri::command]
 async fn expand_paths(
     chosen: tauri::State<'_, ChosenPaths>,
+    searches: tauri::State<'_, Searches>,
     paths: Vec<String>,
+    search: u64,
 ) -> Result<Expanded, CommandError> {
     paths.iter().try_for_each(|path| chosen.check(path))?;
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    blocking("The search for files", move || import::expand_paths(&paths)).await?
+    import::require_absolute(&paths)?;
+    // Too many walks hang already (a share that went away): one more would hang as well.
+    let Some(slot) = searches.walk_slot() else {
+        return Ok(import::nothing_found(
+            &import::LIMITS,
+            import::LeftOut::TimedOut,
+        ));
+    };
+    let (cancel, _running) = searches.start(search);
+    let stop = Stop {
+        cancel: cancel.clone(),
+        deadline: Some(Instant::now() + import::TIME_LIMIT),
+    };
+    blocking("The search for files", move || {
+        let walk = move || {
+            // Held for as long as the walk's thread lives, which may be past the answer.
+            let _slot = slot;
+            import::search(&paths, &import::LIMITS, &stop)
+        };
+        import::wait_for(
+            walk,
+            &cancel,
+            import::TIME_LIMIT,
+            import::GRACE,
+            &import::LIMITS,
+        )
+    })
+    .await
+}
+
+/// Stops the search the UI gave the id `search`. It returns what it found by then.
+#[tauri::command]
+fn stop_search(searches: tauri::State<'_, Searches>, search: u64) {
+    searches.stop(search);
 }
 
 /// Probes `path` with the cached toolchain, locating FFmpeg first if needed.
@@ -1301,6 +1338,7 @@ pub fn run() {
         .manage(ToolchainCache::default())
         .manage(Questions::default())
         .manage(ChosenPaths::default())
+        .manage(Searches::default())
         .manage(PickedTargets::default())
         // The window's own event, which the webview cannot send. Tauri tells the UI of the drop
         // just before it calls this, but the UI's request for the files comes through the same
@@ -1339,6 +1377,7 @@ pub fn run() {
             pick_files,
             pick_folders,
             expand_paths,
+            stop_search,
             probe_file,
             request_thumbnails,
             cancel_thumbnails,

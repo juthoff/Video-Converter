@@ -2,9 +2,10 @@
  * Scenarios and the attributes they check (through a probe component that holds `useLibrary()`):
  *
  * Adding
- * 1. `add` expands the given paths, lists every file as "probing" in the order the backend
- *    returned, and each becomes "ready" with its media: arguments of `expand_paths`, each
- *    entry's `path`, `name`, `status`, `media`, `error`, `thumbnails`, `cover`.
+ * 1. `add` expands the given paths (with a search id), lists every file as "probing" in the
+ *    order the backend returned, and each becomes "ready" with its media: arguments of
+ *    `expand_paths`, each entry's `path`, `name`, `status`, `media`, `error`, `thumbnails`,
+ *    `cover`.
  * 2. A path already in the list is ignored and its entry left as it was: entries, the kept
  *    entry's `media` (same object), number of `probe_file` calls for it.
  * 3. `add([])` does nothing and runs no command: calls to `invoke`, entries.
@@ -30,6 +31,11 @@
  *     one keeps the earlier, and `skippedDeep` stays true once it was: `limits` after each import.
  * 9c. A later `leftOut` "files" does not replace an earlier "entries" (an incomplete search
  *     outranks a full list), but does count again after `clear()`: `limits` after each import.
+ * 9d. `unreadable` is summed over the imports, and an import whose only report is unreadable
+ *     folders sets `limits` (issue #115): `limits` after each import, and after `clear()`.
+ * 9e. "stopped" and "timed_out" outrank "files" either way round, and of two incomplete
+ *     reasons ("entries", "stopped", "timed_out") the earlier is kept (issue #115):
+ *     `limits.leftOut` after two imports, for each pair.
  *
  * Removing and clearing
  * 10. `remove` drops one entry and keeps the others in order: entries.
@@ -144,6 +150,20 @@
  * 57. It is read again, in its place in the list: entries after adding it again and after the
  *     answer, number of `probe_file` calls. One that is being read again is not read a third
  *     time.
+ *
+ * Stopping a folder search (issue #115)
+ * 58. Every `add` sends its own numeric search id with its paths: `search` of each
+ *     `expand_paths` call, how many distinct ids.
+ * 59. `searching` is false at first, true while any `expand_paths` is pending, true until the
+ *     last of two pending ones answers, and false again after one that fails: `searching` after
+ *     each step.
+ * 60. `stopSearch()` sends `stop_search` once with the id of every search still running, not
+ *     of one that answered: arguments of the `stop_search` calls.
+ * 61. `stopSearch()` with no search running sends nothing: calls to `stop_search`.
+ * 62. The files a stopped search found are listed and read, and `limits` says it was stopped:
+ *     entries' paths, paths of the `probe_file` calls, `limits`.
+ * 63. `clear()` stops the searches still running: arguments of the `stop_search` calls.
+ *
  * Without a backend nothing is invoked because nothing can be added: pinned by
  * `Library.test.tsx` (6) and `App.test.tsx` (7).
  */
@@ -196,7 +216,9 @@ const backend = vi.hoisted(() => {
         skippedDeep: false,
         maxFiles: 10000,
         maxDepth: 16,
+        unreadable: 0,
       }),
+    stopSearch: accept as (args: Record<string, unknown>) => Promise<unknown>,
     probeFile: (path: string): Promise<unknown> =>
       Promise.reject(new Error(`no media for ${path}`)),
     requestThumbnails: accept as (args: Record<string, unknown>) => Promise<unknown>,
@@ -211,7 +233,9 @@ const backend = vi.hoisted(() => {
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => backend.isTauri,
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
+    // The search id is read from the recorded calls (`searchIds`).
     if (command === "expand_paths") return backend.expandPaths(args.paths as string[]);
+    if (command === "stop_search") return backend.stopSearch(args);
     if (command === "probe_file") return backend.probeFile(args.path as string);
     if (command === "request_thumbnails") return backend.requestThumbnails(args);
     if (command === "cancel_thumbnails") return backend.cancelThumbnails(args);
@@ -415,7 +439,20 @@ function holdProbes() {
  * limits of `expand_paths`.
  */
 function found(files: string[], hit: Partial<Omit<ExpandedPaths, "files">> = {}): ExpandedPaths {
-  return { files, leftOut: null, skippedDeep: false, maxFiles: 10000, maxDepth: 16, ...hit };
+  return {
+    files,
+    leftOut: null,
+    skippedDeep: false,
+    maxFiles: 10000,
+    maxDepth: 16,
+    unreadable: 0,
+    ...hit,
+  };
+}
+
+/** The search ids `expand_paths` was sent, in order. */
+function searchIds() {
+  return calls("expand_paths").map(([, args]) => (args as { search: unknown }).search);
 }
 
 /** `count` video paths in `/videos`, named so that their order is plain: 001.mp4, 002.mp4 … */
@@ -430,6 +467,7 @@ beforeEach(() => {
   latest = null;
   backend.isTauri = true;
   backend.expandPaths = (paths) => Promise.resolve(found(paths));
+  backend.stopSearch = () => Promise.resolve(null);
   backend.probeFile = (path) => Promise.reject(new Error(`no media for ${path}`));
   backend.requestThumbnails = () => Promise.resolve(null);
   backend.cancelThumbnails = () => Promise.resolve(null);
@@ -452,7 +490,9 @@ describe("LibraryProvider adding", () => {
 
     await add(["/videos"]);
 
-    expect(calls("expand_paths")).toEqual([["expand_paths", { paths: ["/videos"] }]]);
+    expect(calls("expand_paths")).toEqual([
+      ["expand_paths", { paths: ["/videos"], search: expect.any(Number) }],
+    ]);
     expect(library().entries).toEqual([
       {
         path: "/videos/b/Film (2020).mkv",
@@ -657,6 +697,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: false,
       maxFiles: 2500,
       maxDepth: 16,
+      unreadable: 0,
     });
 
     backend.expandPaths = () => Promise.resolve(found(["/other/1.mp4"]));
@@ -666,6 +707,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: false,
       maxFiles: 2500,
       maxDepth: 16,
+      unreadable: 0,
     });
 
     act(() => library().clear());
@@ -685,6 +727,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: true,
       maxFiles: 10000,
       maxDepth: 5,
+      unreadable: 0,
     });
   });
 
@@ -703,6 +746,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: true,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     });
 
     backend.expandPaths = () => Promise.resolve(found(["/three/1.mp4"], { skippedDeep: true }));
@@ -713,6 +757,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: true,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     });
   });
 
@@ -732,6 +777,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: false,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     });
 
     act(() => library().clear());
@@ -742,7 +788,64 @@ describe("LibraryProvider limits", () => {
       skippedDeep: false,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     });
+  });
+
+  it("sums unreadable folders over the imports, and they alone are a report", async () => {
+    holdProbes();
+    renderLibrary();
+
+    backend.expandPaths = () => Promise.resolve(found(["/one/1.mp4"], { unreadable: 1 }));
+    await add(["/one"]);
+
+    expect(library().limits).toEqual({
+      leftOut: null,
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+      unreadable: 1,
+    });
+
+    backend.expandPaths = () => Promise.resolve(found(["/two/1.mp4"]));
+    await add(["/two"]);
+    backend.expandPaths = () =>
+      Promise.resolve(found(["/three/1.mp4"], { unreadable: 2, leftOut: "files" }));
+    await add(["/three"]);
+
+    expect(library().limits).toEqual({
+      leftOut: "files",
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+      unreadable: 3,
+    });
+
+    act(() => library().clear());
+    expect(library().limits).toBeNull();
+  });
+
+  it.each([
+    ["files", "stopped", "stopped"],
+    ["files", "timed_out", "timed_out"],
+    ["stopped", "files", "stopped"],
+    ["timed_out", "files", "timed_out"],
+    ["entries", "stopped", "entries"],
+    ["stopped", "entries", "stopped"],
+    ["stopped", "timed_out", "stopped"],
+    ["timed_out", "stopped", "timed_out"],
+  ] as const)('after "%s" then "%s" the reason is "%s"', async (earlier, later, reason) => {
+    holdProbes();
+    renderLibrary();
+
+    backend.expandPaths = () => Promise.resolve(found(["/one/1.mp4"], { leftOut: earlier }));
+    await add(["/one"]);
+    backend.expandPaths = () => Promise.resolve(found(["/two/1.mp4"], { leftOut: later }));
+    await add(["/two"]);
+
+    // The premise: the second import took place.
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/one/1.mp4", "/two/1.mp4"]);
+    expect(library().limits?.leftOut).toBe(reason);
   });
 });
 
@@ -982,6 +1085,114 @@ describe("LibraryProvider removing and clearing", () => {
     expect(probes.mostUnsettled()).toBe(PROBE_CONCURRENCY);
     expect(probedPaths()).toEqual([...first, ...second]);
     expect(statuses()).toEqual(second.map((path) => [path, "ready"]));
+  });
+});
+
+describe("LibraryProvider stopping a search", () => {
+  it("sends a new numeric search id with every add", async () => {
+    holdProbes();
+    renderLibrary();
+
+    await add(["/one"]);
+    await add(["/two"]);
+    await add(["/one"]);
+
+    const ids = searchIds();
+    expect(ids).toEqual([expect.any(Number), expect.any(Number), expect.any(Number)]);
+    expect(new Set(ids).size).toBe(3);
+  });
+
+  it("is searching while any expansion is pending, and not after the last one ends", async () => {
+    const one = pending();
+    const two = pending();
+    backend.expandPaths = ([path]) => (path === "/one" ? one.promise : two.promise);
+    holdProbes();
+    renderLibrary();
+    expect(library().searching).toBe(false);
+
+    await add(["/one"]);
+    expect(library().searching).toBe(true);
+    await add(["/two"]);
+
+    one.resolve(found(["/one/1.mp4"]));
+    await settle();
+    expect(library().searching).toBe(true);
+
+    two.reject({ kind: "io", message: "The folder could not be read.", detail: null });
+    await settle();
+    expect(library().searching).toBe(false);
+  });
+
+  it("stops every search still running, and not one that answered", async () => {
+    const one = pending();
+    const two = pending();
+    backend.expandPaths = ([path]) => {
+      if (path === "/one") return one.promise;
+      if (path === "/two") return two.promise;
+      return Promise.resolve(found(["/three/1.mp4"]));
+    };
+    holdProbes();
+    renderLibrary();
+    await add(["/one"]);
+    await add(["/three"]);
+    await add(["/two"]);
+    const [oneId, threeId, twoId] = searchIds();
+    // The premise: the third search answered and is no longer running.
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/three/1.mp4"]);
+
+    act(() => library().stopSearch());
+    await settle();
+
+    const stopped = calls("stop_search").map(([, args]) => (args as { search: unknown }).search);
+    expect([...stopped].sort()).toEqual([oneId, twoId].sort());
+    expect(stopped).not.toContain(threeId);
+  });
+
+  it("sends no stop when no search is running", async () => {
+    holdProbes();
+    renderLibrary();
+    await add(["/one"]);
+
+    act(() => library().stopSearch());
+    await settle();
+
+    expect(calls("stop_search")).toEqual([]);
+  });
+
+  it("lists and reads the files a stopped search found, and says it was stopped", async () => {
+    const expansion = pending();
+    backend.expandPaths = () => expansion.promise;
+    holdProbes();
+    renderLibrary();
+    await add(["/big"]);
+
+    act(() => library().stopSearch());
+    expansion.resolve(found(["/big/1.mp4", "/big/2.mp4"], { leftOut: "stopped" }));
+    await settle();
+
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/big/1.mp4", "/big/2.mp4"]);
+    expect(probedPaths()).toEqual(["/big/1.mp4", "/big/2.mp4"]);
+    expect(library().limits).toEqual({
+      leftOut: "stopped",
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+      unreadable: 0,
+    });
+    expect(library().searching).toBe(false);
+  });
+
+  it("stops the searches still running on clear", async () => {
+    const expansion = pending();
+    backend.expandPaths = () => expansion.promise;
+    renderLibrary();
+    await add(["/big"]);
+    const [id] = searchIds();
+
+    act(() => library().clear());
+    await settle();
+
+    expect(calls("stop_search")).toEqual([["stop_search", { search: id }]]);
   });
 });
 

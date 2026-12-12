@@ -70,7 +70,14 @@ vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => true,
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
     if (command === "expand_paths") {
-      return { files: args.paths, leftOut: null, skippedDeep: false, maxFiles: 10000, maxDepth: 16 };
+      return {
+        files: args.paths,
+        leftOut: null,
+        skippedDeep: false,
+        maxFiles: 10000,
+        maxDepth: 16,
+        unreadable: 0,
+      };
     }
     if (command === "probe_file") return backend.probeFile(args.path as string);
     if (command === "find_cover") return backend.findCover(args.path as string);
