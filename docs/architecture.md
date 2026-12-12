@@ -409,8 +409,12 @@ The Editor plays the file that was opened from the Library. Why it works this wa
 - A proxy has normal colours (BT.709). HDR video (PQ or HLG) is tone-mapped if FFmpeg has the
   filters `zscale` and `tonemap`, which is looked up with its version; Homebrew's has no `zscale`.
   Without them, HDR gets the right colours but stays flat and dim, and BT.2020 video that is not
-  HDR needs no more than that. Such video is taken to have the usual BT.2020 matrix, whatever the
-  file says about it; the rare other ones get wrong colours.
+  HDR needs no more than that. Such video is read with the matrix the file names (#130): BT.709,
+  the usual BT.2020 one, or RGB, which tone mapping reads as such and which keeps its colours
+  without it (the `colorspace` filter takes no RGB). FFmpeg's filters cannot read constant
+  luminance (`bt2020c`) with HDR, so such a file is read as the usual BT.2020 and is a little
+  off; any other matrix is taken for the usual one too. Dolby Vision profile 5 and Display-P3
+  are not recognised and are left as they are.
 - A file may hold far more than it says. A proxy may take 4 MiB for every second of the file's
   length, at least 64 MiB and at most 4 GiB (`vc_core::preview::proxy_max_bytes`), and may be a
   tenth and five seconds longer than the file says, up to a day (`proxy_max_duration`). One that
