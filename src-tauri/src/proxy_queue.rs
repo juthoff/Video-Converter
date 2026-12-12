@@ -6,9 +6,8 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
 
-use crate::keyed_worker::KeyedWorker;
+use crate::exports::{Background, Exports, Piece};
 
 #[derive(Default)]
 struct Tickets {
@@ -18,32 +17,34 @@ struct Tickets {
     newest: HashMap<String, u64>,
 }
 
-/// A [`KeyedWorker`] whose pieces are cancelled by ticket. Its keys are the paths of files.
-pub struct ProxyQueue<P> {
-    worker: KeyedWorker<P>,
+/// The [`Background::Proxies`] lane of the export queue, whose pieces are cancelled by ticket.
+/// Its keys are the paths of files.
+pub struct ProxyQueue {
+    exports: Exports,
     tickets: Mutex<Tickets>,
 }
 
-impl<P: Send + 'static> ProxyQueue<P> {
-    pub fn new(worker: KeyedWorker<P>) -> Self {
+impl ProxyQueue {
+    pub fn new(exports: Exports) -> Self {
         Self {
-            worker,
+            exports,
             tickets: Mutex::default(),
         }
     }
 
-    /// Queues the proxy of `path` and gives the ticket that cancels it. When that proxy is
-    /// already waiting or in work, the one ticket takes the place of the other.
-    pub fn request(&self, path: String, payload: P) -> u64 {
+    /// Queues `piece`, the making of the proxy of `path`, and gives the ticket that cancels it.
+    /// When that proxy is already waiting or in work, the one ticket takes the place of the
+    /// other, and `piece` is dropped.
+    pub fn request(&self, path: &str, piece: Piece) -> u64 {
         // INVARIANT: held until the piece is queued. Else a cancel with the ticket before this
         // one could come in between, and stop the piece this one counts on.
         let mut tickets = self.lock();
         tickets.last += 1;
         let ticket = tickets.last;
-        tickets.newest.insert(path.clone(), ticket);
+        tickets.newest.insert(path.to_owned(), ticket);
         // Refused when the proxy is already waiting or in work: the events of that build answer
         // this opening too.
-        self.worker.submit(path, payload);
+        self.exports.submit(Background::Proxies, path, piece);
         ticket
     }
 
@@ -52,18 +53,8 @@ impl<P: Send + 'static> ProxyQueue<P> {
         let mut tickets = self.lock();
         if tickets.newest.get(path) == Some(&ticket) {
             tickets.newest.remove(path);
-            self.worker.cancel(path);
+            self.exports.cancel_key(Background::Proxies, path);
         }
-    }
-
-    /// See [`KeyedWorker::close`].
-    pub fn close(&self) {
-        self.worker.close();
-    }
-
-    /// See [`KeyedWorker::shutdown`].
-    pub fn shutdown(&self, limit: Duration) -> bool {
-        self.worker.shutdown(limit)
     }
 
     fn lock(&self) -> MutexGuard<'_, Tickets> {
@@ -86,9 +77,12 @@ mod tests {
     //! 5. Every opening gets a ticket of its own: tickets.
 
     use super::*;
+    use crate::exports::{Notify, Run};
     use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Arc;
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+    use vc_ffmpeg::job::CancelToken;
 
     const WAIT: Duration = Duration::from_secs(5);
     const FILM: &str = "/videos/film.mkv";
@@ -102,17 +96,45 @@ mod tests {
     }
 
     struct Setup {
-        queue: ProxyQueue<()>,
+        exports: Exports,
+        queue: ProxyQueue,
+        report: Sender<Report>,
         reports: Receiver<Report>,
         /// Lets one piece finish.
         go: Sender<()>,
+        gate: Arc<Mutex<Receiver<()>>>,
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            self.exports.shutdown(WAIT);
+        }
     }
 
     fn setup() -> Setup {
         let (report, reports) = channel();
         let (go, gate) = channel::<()>();
-        let worker = KeyedWorker::start("test proxies", move |path, (), cancel| {
-            let path = path.to_owned();
+        // No exports are added here.
+        let run: Box<Run> = Box::new(|_, _, _, _| Ok(None));
+        let notify: Box<Notify> = Box::new(|_| {});
+        let exports = Exports::new(run, notify);
+        Setup {
+            queue: ProxyQueue::new(exports.clone()),
+            exports,
+            report,
+            reports,
+            go,
+            gate: Arc::new(Mutex::new(gate)),
+        }
+    }
+
+    /// Asks for the proxy of `path`, made by a piece that reports.
+    fn request(setup: &Setup, path: &str) -> u64 {
+        let report = setup.report.clone();
+        let gate = Arc::clone(&setup.gate);
+        let key = path;
+        let path = path.to_owned();
+        let piece: Piece = Box::new(move |cancel: &CancelToken| {
             report.send(Report::Started(path.clone())).unwrap();
             let until = Instant::now() + WAIT;
             while Instant::now() < until {
@@ -120,18 +142,14 @@ mod tests {
                     report.send(Report::Cancelled(path)).unwrap();
                     return;
                 }
-                if gate.try_recv().is_ok() {
+                if gate.lock().unwrap().try_recv().is_ok() {
                     report.send(Report::Finished(path)).unwrap();
                     return;
                 }
                 thread::sleep(Duration::from_millis(2));
             }
         });
-        Setup {
-            queue: ProxyQueue::new(worker),
-            reports,
-            go,
-        }
+        setup.queue.request(key, piece)
     }
 
     fn next(setup: &Setup) -> Report {
@@ -140,7 +158,7 @@ mod tests {
 
     /// Opens FILM and waits until its proxy is in work.
     fn opened(setup: &Setup) -> u64 {
-        let ticket = setup.queue.request(FILM.to_owned(), ());
+        let ticket = request(setup, FILM);
         assert_eq!(next(setup), Report::Started(FILM.to_owned()));
         ticket
     }
@@ -165,7 +183,7 @@ mod tests {
     fn an_older_ticket_does_not_cancel_what_a_newer_opening_waits_for() {
         let setup = setup();
         let left = opened(&setup);
-        setup.queue.request(FILM.to_owned(), ());
+        request(&setup, FILM);
 
         setup.queue.cancel(FILM, left);
         let_go(&setup);
@@ -177,7 +195,7 @@ mod tests {
     fn the_newer_ticket_cancels_the_proxy_both_waited_for() {
         let setup = setup();
         opened(&setup);
-        let newer = setup.queue.request(FILM.to_owned(), ());
+        let newer = request(&setup, FILM);
 
         setup.queue.cancel(FILM, newer);
 
@@ -188,7 +206,7 @@ mod tests {
     fn a_ticket_of_another_file_cancels_nothing() {
         let setup = setup();
         let ticket = opened(&setup);
-        let other = setup.queue.request(HOLIDAY.to_owned(), ());
+        let other = request(&setup, HOLIDAY);
 
         setup.queue.cancel(FILM, other);
         setup.queue.cancel("/videos/unknown.mkv", ticket);
@@ -217,8 +235,7 @@ mod tests {
     fn every_opening_gets_a_ticket_of_its_own() {
         let setup = setup();
 
-        let tickets =
-            [FILM, FILM, HOLIDAY, FILM].map(|path| setup.queue.request(path.to_owned(), ()));
+        let tickets = [FILM, FILM, HOLIDAY, FILM].map(|path| request(&setup, path));
 
         assert_eq!(tickets, [1, 2, 3, 4]);
     }

@@ -4,8 +4,13 @@
 //! A job runs on a thread of its own as soon as its lane has room. Every change of the list is
 //! told as a whole, and the progress of every running job at least once a second, also while
 //! FFmpeg says nothing because it moves the index to the front.
+//!
+//! The queue also runs the background work, thumbnails and proxies, in lanes of its own
+//! ([`Background`]): one piece at a time in each, each piece on a thread of its own, keyed so
+//! that it can be cancelled. They are no jobs: the list and its events do not show them. A
+//! shutdown stops them with the jobs, so that no FFmpeg outlives the app.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -81,15 +86,44 @@ pub type Notify = dyn Fn(Event) + Send + Sync;
 /// otherwise fill the disk with copies.
 pub const MAX_UNFINISHED: usize = 100;
 
-/// The export queue of the app.
+/// A lane of background work. Each runs one piece at a time, apart from the other and from the
+/// exports: a proxy that takes minutes must not keep the Library's pictures waiting. The work
+/// runs FFmpeg at low priority, so it does not slow the exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Background {
+    Thumbnails,
+    Proxies,
+}
+
+impl Background {
+    /// The name of the threads its pieces run on, for debuggers and crash reports.
+    fn thread_name(self) -> &'static str {
+        match self {
+            Self::Thumbnails => "thumbnails",
+            Self::Proxies => "proxies",
+        }
+    }
+}
+
+/// A piece of background work. It stops early when its token is cancelled.
+pub type Piece = Box<dyn FnOnce(&CancelToken) + Send>;
+
+/// How many pieces may wait in one lane. An import of as many files as one may hold
+/// ([`crate::import::MAX_FILES`]) fits, and it keeps the memory in bounds.
+pub const MAX_WAITING: usize = crate::import::MAX_FILES;
+
+/// The export queue of the app, with its lanes of background work. A handle: its clones are
+/// the one queue.
+#[derive(Clone)]
 pub struct Exports {
     shared: Arc<Shared>,
 }
 
 struct Shared {
     state: Mutex<State>,
-    /// Told when a job ends, and when the queue closes. The heartbeat waits on it too, so the end
-    /// of a job also tells the progress of the others early.
+    /// Told when a job ends, when the queue closes, and when a piece of background work ends
+    /// after that. The heartbeat waits on it too, so the end of a job also tells the progress of
+    /// the others early.
     changed: Condvar,
     run: Box<Run>,
     notify: Box<Notify>,
@@ -101,7 +135,29 @@ struct State {
     /// Of every job that may still run: waiting, running, or to be tried again.
     work: HashMap<JobId, Arc<Work>>,
     running: HashMap<JobId, Running>,
+    /// The background work, apart from the jobs: it is not in the list and not in its events.
+    lanes: HashMap<Background, Lane>,
     closed: bool,
+}
+
+impl State {
+    /// Whether a job or a piece of background work runs.
+    fn is_running(&self) -> bool {
+        !self.running.is_empty() || self.lanes.values().any(|lane| lane.running.is_some())
+    }
+}
+
+/// One lane of background work: the pieces that wait, first in first out, and the one that runs.
+#[derive(Default)]
+struct Lane {
+    /// The pieces that wait, by when they came: the first is the next.
+    waiting: BTreeMap<u64, (String, Piece)>,
+    /// Where in `waiting` each key is, so that nothing has to search through it.
+    places: HashMap<String, u64>,
+    /// The place of the next piece that comes.
+    next_place: u64,
+    /// The key of the piece that runs, with the token that stops it.
+    running: Option<(String, CancelToken)>,
 }
 
 struct Running {
@@ -239,21 +295,80 @@ impl Exports {
         }
     }
 
-    /// Stops every job and starts none, and waits up to `limit` for them to end. Says whether
-    /// they did.
+    /// Queues `piece` in `lane`, under `key`. `false`, and nothing is queued (the piece is
+    /// dropped), when `key` already waits or runs in that lane, when [`MAX_WAITING`] pieces wait
+    /// there, or after a shutdown. A piece that was cancelled and has not stopped yet does not
+    /// count: its key can be queued again, and runs after it.
+    pub fn submit(&self, lane: Background, key: &str, piece: Piece) -> bool {
+        let mut state = self.shared.lock();
+        if state.closed {
+            return false;
+        }
+        let queued = state.lanes.entry(lane).or_default();
+        // Cancelled work gives no result and may take a moment to stop. Were its key still known,
+        // a file removed from the Library and added again in that moment would get no previews.
+        let known = queued
+            .running
+            .as_ref()
+            .is_some_and(|(running, token)| running == key && !token.is_cancelled())
+            || queued.places.contains_key(key);
+        if known || queued.waiting.len() >= MAX_WAITING {
+            return false;
+        }
+        let place = queued.next_place;
+        queued.next_place += 1;
+        queued.places.insert(key.to_owned(), place);
+        queued.waiting.insert(place, (key.to_owned(), piece));
+        self.shared.start_background(&mut state, lane);
+        true
+    }
+
+    /// Drops the piece of `lane` with `key` if it still waits; tells it to stop if it runs. How
+    /// fast it stops is up to the piece.
+    pub fn cancel_key(&self, lane: Background, key: &str) {
+        let mut state = self.shared.lock();
+        let Some(queued) = state.lanes.get_mut(&lane) else {
+            return;
+        };
+        let dropped = queued
+            .places
+            .remove(key)
+            .and_then(|place| queued.waiting.remove(&place));
+        if let Some((running, token)) = &queued.running {
+            if running == key {
+                token.cancel();
+            }
+        }
+        // Dropped once the lock is free: what a piece holds is not ours to know.
+        drop(state);
+        drop(dropped);
+    }
+
+    /// Stops every job and every piece of background work, starts none, drops the pieces that
+    /// wait, and waits up to `limit` for what runs to end. Says whether it did.
     pub fn shutdown(&self, limit: Duration) -> bool {
         let mut state = self.shared.lock();
         state.closed = true;
         for running in state.running.values() {
             running.cancel.cancel();
         }
+        let mut dropped = Vec::new();
+        for queued in state.lanes.values_mut() {
+            queued.places.clear();
+            dropped.push(std::mem::take(&mut queued.waiting));
+            if let Some((_, token)) = &queued.running {
+                token.cancel();
+            }
+        }
         self.shared.changed.notify_all();
+        drop(state);
+        drop(dropped);
         let (state, _) = self
             .shared
             .changed
-            .wait_timeout_while(state, limit, |state| !state.running.is_empty())
+            .wait_timeout_while(self.shared.lock(), limit, |state| state.is_running())
             .unwrap_or_else(|error| error.into_inner());
-        state.running.is_empty()
+        !state.is_running()
     }
 }
 
@@ -412,6 +527,49 @@ impl Shared {
         locked.queue.end(job.id, state);
         self.start_ready(&mut locked);
         self.changed.notify_all();
+    }
+
+    /// Starts the next piece of `lane` on a thread of its own, unless one runs there already.
+    fn start_background(self: &Arc<Self>, state: &mut State, lane: Background) {
+        if state.closed {
+            return;
+        }
+        let queued = state.lanes.entry(lane).or_default();
+        while queued.running.is_none() {
+            let Some((_, (key, piece))) = queued.waiting.pop_first() else {
+                return;
+            };
+            queued.places.remove(&key);
+            let cancel = CancelToken::default();
+            queued.running = Some((key, cancel.clone()));
+            let shared = Arc::clone(self);
+            let started = thread::Builder::new()
+                .name(lane.thread_name().to_owned())
+                .spawn(move || shared.run_piece(lane, piece, &cancel));
+            if let Err(error) = started {
+                // The piece is dropped with the closure that did not start.
+                tracing::error!("A piece of background work could not be started: {error}");
+                queued.running = None;
+            }
+        }
+    }
+
+    fn run_piece(self: &Arc<Self>, lane: Background, piece: Piece, cancel: &CancelToken) {
+        // A piece that panics must not take the lane down with it: the pieces behind it belong
+        // to other files.
+        if panic::catch_unwind(AssertUnwindSafe(|| piece(cancel))).is_err() {
+            tracing::error!("A piece of background work stopped unexpectedly");
+        }
+        let mut state = self.lock();
+        state.lanes.entry(lane).or_default().running = None;
+        self.start_background(&mut state, lane);
+        // Only a shutdown waits for background work. The heartbeat waits on `changed` too, and
+        // must not tell the progress of the exports at the end of every thumbnail.
+        // INVARIANT: checked under the lock that `shutdown` sets `closed` under, so its wait
+        // cannot miss this.
+        if state.closed {
+            self.changed.notify_all();
+        }
     }
 
     /// Takes in a line that FFmpeg printed about job `id`, and tells the UI at the end of each
@@ -1302,5 +1460,621 @@ mod tests {
 
         harness.no_start();
         assert_eq!(harness.states(), ["1: failed", "2: running"]);
+    }
+
+    mod background {
+        //! The lanes of background work (issue #98). Scenarios and the attributes they check (the
+        //! pieces report to a channel and can be held at a gate until the test lets it go; every
+        //! wait for a report is limited to 5 seconds; a lane not named is `Thumbnails`):
+        //! 1. Pieces run first in, first out, one at a time, with their payloads: order of the
+        //!    reports, payloads, pieces running alongside, no second piece starting while the
+        //!    first is held.
+        //! 2. A key that is waiting or running is refused, and nothing is queued for it: return
+        //!    values of `submit`, pieces that ran and their payloads.
+        //! 3. After a piece finished, its key can be submitted again and runs again: return value
+        //!    of `submit`, reports.
+        //! 4. Cancelling a waiting key drops it: its work never runs, and the key can be
+        //!    submitted again: pieces that ran, return value of `submit`.
+        //! 5. Cancelling the running key cancels its token: the report of the held piece says it
+        //!    saw the cancel.
+        //! 6. Cancelling another key, waiting or unknown, leaves the running piece's token alone:
+        //!    the running piece's report, pieces that ran.
+        //! 7. A new run of a key that was cancelled gets a token that is not cancelled: its
+        //!    report.
+        //! 8. A piece that panics does not end the lane: the next piece still runs, and the key
+        //!    that panicked can be submitted again: reports, return value of `submit`.
+        //! 9. A running key that was cancelled but has not stopped yet can be submitted again;
+        //!    the new piece waits and runs once the cancelled one has ended, not alongside it,
+        //!    and a third submit while it waits is refused: return values of `submit`, no report
+        //!    while the cancelled piece is held, order of the reports, payloads, `alongside`.
+        //! 10. A running key that is not cancelled is still refused, also when it is the new run
+        //!     of a key that was cancelled: return value of `submit`, pieces that ran.
+        //!
+        //! Limits (issue #92)
+        //! 11. No more than `MAX_WAITING` pieces wait: of a flood the ones past it are refused,
+        //!     the running one does not count, and a cancelled one makes room: return values of
+        //!     `submit`.
+        //! 12. A whole flood that is submitted, submitted again and cancelled is handled in well
+        //!     under the time that comparing every key with every other takes: time, pieces that
+        //!     ran.
+        //!
+        //! `shutdown` (issue #92)
+        //! 13. It cancels the running piece and returns once that has ended; what waited never
+        //!     runs: return value, reports already there when it returns, no report after them.
+        //! 14. After it nothing is accepted: return value of `submit`, no report.
+        //! 15. A piece that does not stop is waited for no longer than the given time: return
+        //!     value, time it took.
+        //! 16. With nothing to do, and a second time, it returns at once: return values, time.
+        //! 17. It cancels a running export and a running piece alike, and returns once both have
+        //!     ended: return value, reports, state of the job.
+        //!
+        //! Lanes and exports (issue #98)
+        //! 18. The two lanes, and an export, run alongside each other, and a key is its lane's
+        //!     own: starts, `alongside`, return value of `submit`, cancelled tokens.
+        //! 19. Pieces are no jobs: the list, `is_busy` and the `Changed` events do not show them:
+        //!     list, return value, events.
+
+        use super::super::*;
+        use super::{acts, harness, Act, Harness};
+        use std::collections::HashSet;
+        use std::sync::mpsc::{self, Receiver, Sender};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+        use vc_core::export::Class;
+
+        /// How long a report is waited for at most.
+        const WAIT: Duration = Duration::from_secs(5);
+
+        /// What a piece of work tells the test.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum Report {
+            Started {
+                key: String,
+                payload: u32,
+                /// How many other pieces of its lane were running when this one started.
+                alongside: usize,
+            },
+            Finished {
+                key: String,
+                /// Whether its token was cancelled when it ended.
+                cancelled: bool,
+            },
+        }
+
+        fn started(key: &str, payload: u32) -> Report {
+            Report::Started {
+                key: key.to_owned(),
+                payload,
+                alongside: 0,
+            }
+        }
+
+        fn finished(key: &str, cancelled: bool) -> Report {
+            Report::Finished {
+                key: key.to_owned(),
+                cancelled,
+            }
+        }
+
+        /// Which keys are held at their gate.
+        #[derive(Default)]
+        struct Held {
+            keys: HashSet<String>,
+            /// Held keys whose work also ignores a cancel, as slow work does until it next looks.
+            past_cancel: HashSet<String>,
+        }
+
+        /// Keys whose work waits until the test lets it go, or until its token is cancelled.
+        #[derive(Clone, Default)]
+        struct Gates(Arc<(Mutex<Held>, Condvar)>);
+
+        impl Gates {
+            fn hold(&self, key: &str) {
+                self.0 .0.lock().unwrap().keys.insert(key.to_owned());
+            }
+
+            /// Holds `key` until it is released, cancelled or not.
+            fn hold_past_cancel(&self, key: &str) {
+                let mut held = self.0 .0.lock().unwrap();
+                held.keys.insert(key.to_owned());
+                held.past_cancel.insert(key.to_owned());
+            }
+
+            /// Keeps `key` held, but lets a cancelled piece of it through.
+            fn let_cancel_through(&self, key: &str) {
+                self.0 .0.lock().unwrap().past_cancel.remove(key);
+                self.0 .1.notify_all();
+            }
+
+            fn release(&self, key: &str) {
+                let mut held = self.0 .0.lock().unwrap();
+                held.keys.remove(key);
+                held.past_cancel.remove(key);
+                self.0 .1.notify_all();
+            }
+
+            /// Waits while `key` is held and `cancel` is not cancelled (or is, but the key is
+            /// held past a cancel). Says whether it is cancelled.
+            fn pass(&self, key: &str, cancel: &CancelToken) -> bool {
+                let (held, changed) = &*self.0;
+                let mut held = held.lock().unwrap();
+                while held.keys.contains(key)
+                    && (!cancel.is_cancelled() || held.past_cancel.contains(key))
+                {
+                    held = changed
+                        .wait_timeout(held, Duration::from_millis(5))
+                        .unwrap()
+                        .0;
+                }
+                cancel.is_cancelled()
+            }
+        }
+
+        /// The export queue of [`super::harness`], whose pieces report their start, wait at
+        /// their gate, and report their end.
+        struct Lanes {
+            jobs: Harness,
+            reports: Receiver<Report>,
+            sender: Sender<Report>,
+            gates: Gates,
+            /// How many pieces of each lane run.
+            running: Arc<Mutex<HashMap<Background, usize>>>,
+        }
+
+        fn lanes() -> Lanes {
+            lanes_with(HashMap::new())
+        }
+
+        /// Lanes beside exports that do as `acts` says.
+        fn lanes_with(acts: HashMap<JobId, Act>) -> Lanes {
+            let (sender, reports) = mpsc::channel();
+            Lanes {
+                jobs: harness(acts),
+                reports,
+                sender,
+                gates: Gates::default(),
+                running: Arc::default(),
+            }
+        }
+
+        impl Lanes {
+            fn exports(&self) -> &Exports {
+                &self.jobs.exports
+            }
+
+            fn piece(&self, lane: Background, key: &str, payload: u32) -> Piece {
+                let key = key.to_owned();
+                let sender = self.sender.clone();
+                let gates = self.gates.clone();
+                let running = Arc::clone(&self.running);
+                Box::new(move |cancel: &CancelToken| {
+                    let alongside = {
+                        let mut running = running.lock().unwrap();
+                        let count = running.entry(lane).or_default();
+                        *count += 1;
+                        *count - 1
+                    };
+                    let _ = sender.send(Report::Started {
+                        key: key.clone(),
+                        payload,
+                        alongside,
+                    });
+                    let cancelled = gates.pass(&key, cancel);
+                    *running.lock().unwrap().entry(lane).or_default() -= 1;
+                    let _ = sender.send(Report::Finished { key, cancelled });
+                })
+            }
+
+            fn submit_to(&self, lane: Background, key: &str, payload: u32) -> bool {
+                self.exports()
+                    .submit(lane, key, self.piece(lane, key, payload))
+            }
+
+            fn submit(&self, key: &str, payload: u32) -> bool {
+                self.submit_to(Background::Thumbnails, key, payload)
+            }
+
+            fn cancel(&self, key: &str) {
+                self.exports().cancel_key(Background::Thumbnails, key);
+            }
+
+            fn next(&self) -> Report {
+                self.reports
+                    .recv_timeout(WAIT)
+                    .expect("no report within 5 seconds")
+            }
+
+            /// Asserts that no report comes for a short while.
+            fn assert_quiet(&self) {
+                if let Ok(report) = self.reports.recv_timeout(Duration::from_millis(100)) {
+                    panic!("unexpected {report:?}");
+                }
+            }
+
+            /// The reports up to and including the end of `key`.
+            fn until_finished(&self, key: &str) -> Vec<Report> {
+                let mut seen = Vec::new();
+                loop {
+                    let report = self.next();
+                    let done = matches!(&report, Report::Finished { key: k, .. } if k == key);
+                    seen.push(report);
+                    if done {
+                        return seen;
+                    }
+                }
+            }
+
+            /// Runs a last piece under the new key `marker` and returns every report up to its
+            /// end. Once its start is reported, every piece before it has ended.
+            fn drain(&self, marker: &str) -> Vec<Report> {
+                assert!(self.submit(marker, 0), "{marker} refused");
+                let mut seen = self.until_finished(marker);
+                // The marker's own reports are not what the caller asked about.
+                seen.truncate(seen.len() - 2);
+                seen
+            }
+        }
+
+        #[test]
+        fn pieces_run_first_in_first_out_one_at_a_time_with_their_payloads() {
+            let l = lanes();
+            l.gates.hold("a");
+
+            assert!(l.submit("a", 1));
+            assert!(l.submit("b", 2));
+            assert!(l.submit("c", 3));
+
+            assert_eq!(l.next(), started("a", 1));
+            l.assert_quiet();
+            l.gates.release("a");
+            assert_eq!(
+                l.until_finished("c"),
+                [
+                    finished("a", false),
+                    started("b", 2),
+                    finished("b", false),
+                    started("c", 3),
+                    finished("c", false),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_key_that_is_waiting_or_running_is_refused_and_nothing_is_queued_for_it() {
+            let l = lanes();
+            l.gates.hold("a");
+            assert!(l.submit("a", 1));
+            assert_eq!(l.next(), started("a", 1));
+
+            let running_again = l.submit("a", 9);
+            let waiting = l.submit("b", 2);
+            let waiting_again = l.submit("b", 8);
+            l.gates.release("a");
+
+            assert!(!running_again, "a running key was accepted");
+            assert!(waiting);
+            assert!(!waiting_again, "a waiting key was accepted");
+            assert_eq!(
+                l.drain("end"),
+                [finished("a", false), started("b", 2), finished("b", false)]
+            );
+        }
+
+        #[test]
+        fn a_finished_key_can_be_submitted_again() {
+            let l = lanes();
+            assert!(l.submit("a", 1));
+            assert_eq!(
+                l.drain("first end"),
+                [started("a", 1), finished("a", false)]
+            );
+
+            let again = l.submit("a", 2);
+
+            assert!(again, "the key of a finished piece was refused");
+            assert_eq!(
+                l.drain("second end"),
+                [started("a", 2), finished("a", false)]
+            );
+        }
+
+        #[test]
+        fn cancelling_a_waiting_key_drops_it() {
+            let l = lanes();
+            l.gates.hold("a");
+            assert!(l.submit("a", 1));
+            assert!(l.submit("b", 2));
+            assert!(l.submit("c", 3));
+            assert_eq!(l.next(), started("a", 1));
+
+            l.cancel("b");
+            let again = l.submit("b", 4);
+            l.gates.release("a");
+
+            assert!(again, "a dropped key was still refused");
+            assert_eq!(
+                l.drain("end"),
+                [
+                    finished("a", false),
+                    started("c", 3),
+                    finished("c", false),
+                    started("b", 4),
+                    finished("b", false),
+                ]
+            );
+        }
+
+        #[test]
+        fn cancelling_the_running_key_cancels_its_token() {
+            let l = lanes();
+            l.gates.hold("a");
+            assert!(l.submit("a", 1));
+            assert_eq!(l.next(), started("a", 1));
+
+            l.cancel("a");
+
+            // The gate stays closed: only the cancel can end the piece.
+            assert_eq!(l.next(), finished("a", true));
+        }
+
+        #[test]
+        fn cancelling_another_key_leaves_the_running_piece_alone() {
+            let l = lanes();
+            l.gates.hold("a");
+            assert!(l.submit("a", 1));
+            assert!(l.submit("b", 2));
+            assert_eq!(l.next(), started("a", 1));
+
+            l.cancel("b");
+            l.cancel("never submitted");
+            l.gates.release("a");
+
+            assert_eq!(l.drain("end"), [finished("a", false)]);
+        }
+
+        #[test]
+        fn a_new_run_of_a_cancelled_key_gets_a_token_that_is_not_cancelled() {
+            let l = lanes();
+            l.gates.hold("a");
+            assert!(l.submit("a", 1));
+            assert_eq!(l.next(), started("a", 1));
+            l.cancel("a");
+            assert_eq!(l.next(), finished("a", true));
+            l.gates.release("a");
+            assert_eq!(l.drain("between"), Vec::<Report>::new());
+
+            assert!(l.submit("a", 2));
+
+            assert_eq!(l.drain("end"), [started("a", 2), finished("a", false)]);
+        }
+
+        #[test]
+        fn a_piece_that_panics_does_not_end_the_lane() {
+            let l = lanes();
+            let lane = Background::Thumbnails;
+            let boom = || -> Piece {
+                Box::new(|_: &CancelToken| panic!("a piece of work failed (on purpose, in a test)"))
+            };
+
+            assert!(l.exports().submit(lane, "boom", boom()));
+            assert!(l.submit("after", 2));
+            let after = l.until_finished("after");
+            let boom_again = l.exports().submit(lane, "boom", boom());
+            let last = l.drain("last");
+
+            assert_eq!(
+                after,
+                [started("after", 2), finished("after", false)],
+                "the lane ended"
+            );
+            assert!(boom_again, "the key that panicked is still taken");
+            assert_eq!(last, Vec::<Report>::new());
+        }
+
+        #[test]
+        fn a_cancelled_key_that_still_runs_can_be_submitted_again_and_runs_after_it() {
+            let l = lanes();
+            l.gates.hold_past_cancel("a");
+            assert!(l.submit("a", 1));
+            assert_eq!(l.next(), started("a", 1));
+
+            l.cancel("a");
+            let again = l.submit("a", 2);
+            let third = l.submit("a", 3);
+
+            assert!(again, "the key of a cancelled piece was refused");
+            assert!(!third, "a waiting key was accepted");
+            // The cancelled piece is still held: the new one must not start beside it.
+            l.assert_quiet();
+            l.gates.release("a");
+            assert_eq!(
+                l.drain("end"),
+                [finished("a", true), started("a", 2), finished("a", false)]
+            );
+        }
+
+        #[test]
+        fn a_running_key_that_is_not_cancelled_is_still_refused() {
+            let l = lanes();
+            l.gates.hold_past_cancel("a");
+            assert!(l.submit("a", 1));
+            assert_eq!(l.next(), started("a", 1));
+            l.cancel("a");
+            assert!(l.submit("a", 2));
+            // The cancelled piece ends; the new one starts and stays at the gate.
+            l.gates.let_cancel_through("a");
+            assert_eq!(l.next(), finished("a", true));
+            assert_eq!(l.next(), started("a", 2));
+
+            let while_running = l.submit("a", 3);
+            l.gates.release("a");
+
+            assert!(!while_running, "a running key was accepted");
+            assert_eq!(l.drain("end"), [finished("a", false)]);
+        }
+
+        /// Submits `count` pieces called `0`, `1`, … and says how many were accepted.
+        fn flood(l: &Lanes, count: usize) -> usize {
+            (0..count)
+                .filter(|number| l.submit(&number.to_string(), 0))
+                .count()
+        }
+
+        #[test]
+        fn only_so_many_pieces_wait() {
+            let l = lanes();
+            l.gates.hold("a");
+            assert!(l.submit("a", 1));
+            assert_eq!(l.next(), started("a", 1));
+
+            assert_eq!(flood(&l, MAX_WAITING + 5), MAX_WAITING);
+            assert!(!l.submit("one more", 1));
+
+            l.cancel("0");
+            assert!(l.submit("one more", 1));
+            assert!(!l.submit("and another", 1));
+            assert!(l.exports().shutdown(WAIT));
+        }
+
+        #[test]
+        fn a_flood_stays_cheap() {
+            let l = lanes();
+            l.gates.hold("a");
+            assert!(l.submit("a", 1));
+            assert_eq!(l.next(), started("a", 1));
+            let before = Instant::now();
+
+            assert_eq!(flood(&l, MAX_WAITING), MAX_WAITING);
+            assert_eq!(flood(&l, MAX_WAITING), 0);
+            for number in 0..MAX_WAITING {
+                l.cancel(&number.to_string());
+            }
+
+            let took = before.elapsed();
+            assert!(took < Duration::from_secs(1), "{took:?}");
+            l.gates.release("a");
+            assert_eq!(l.drain("end"), [finished("a", false)]);
+        }
+
+        #[test]
+        fn shutdown_cancels_the_running_piece_waits_for_it_and_drops_the_rest() {
+            let l = lanes();
+            l.gates.hold("a");
+            assert!(l.submit("a", 1));
+            assert!(l.submit("b", 2));
+            assert_eq!(l.next(), started("a", 1));
+
+            assert!(l.exports().shutdown(WAIT), "the piece did not end in time");
+
+            assert_eq!(l.reports.try_recv(), Ok(finished("a", true)));
+            l.assert_quiet();
+        }
+
+        #[test]
+        fn nothing_is_accepted_after_a_shutdown() {
+            let l = lanes();
+            assert!(l.exports().shutdown(WAIT));
+
+            assert!(!l.submit("a", 1));
+            assert!(!l.submit_to(Background::Proxies, "a", 1));
+            l.assert_quiet();
+        }
+
+        #[test]
+        fn a_piece_that_does_not_stop_is_not_waited_for_longer_than_told() {
+            let l = lanes();
+            l.gates.hold_past_cancel("a");
+            assert!(l.submit("a", 1));
+            assert_eq!(l.next(), started("a", 1));
+            let before = Instant::now();
+
+            let ended = l.exports().shutdown(Duration::from_millis(100));
+
+            let took = before.elapsed();
+            l.gates.release("a");
+            assert!(!ended);
+            assert!(took >= Duration::from_millis(100), "{took:?}");
+            assert!(took < Duration::from_secs(2), "{took:?}");
+        }
+
+        #[test]
+        fn a_shutdown_with_nothing_to_do_returns_at_once() {
+            let l = lanes();
+            assert!(l.submit("a", 1));
+            assert_eq!(l.drain("end"), [started("a", 1), finished("a", false)]);
+            let before = Instant::now();
+
+            assert!(l.exports().shutdown(WAIT));
+            assert!(l.exports().shutdown(WAIT));
+
+            let took = before.elapsed();
+            assert!(took < Duration::from_secs(1), "{took:?}");
+        }
+
+        #[test]
+        fn shutdown_stops_an_export_and_a_piece_alike_and_waits_for_both() {
+            let l = lanes_with(acts(&[(1, Act::Wait)]));
+            l.jobs.add("film", Class::Remux);
+            assert_eq!(l.jobs.next_start(), 1);
+            l.gates.hold("a");
+            assert!(l.submit_to(Background::Proxies, "a", 1));
+            assert_eq!(l.next(), started("a", 1));
+
+            assert!(l.exports().shutdown(WAIT));
+
+            assert_eq!(l.reports.try_recv(), Ok(finished("a", true)));
+            assert_eq!(l.jobs.states(), ["1: cancelled"]);
+        }
+
+        #[test]
+        fn the_lanes_and_an_export_run_alongside_each_other() {
+            let l = lanes_with(acts(&[(1, Act::Wait)]));
+            l.jobs.add("film", Class::FullTranscode);
+            assert_eq!(l.jobs.next_start(), 1);
+            l.gates.hold("thumbs");
+            l.gates.hold("proxy");
+
+            assert!(l.submit_to(Background::Thumbnails, "thumbs", 1));
+            assert!(l.submit_to(Background::Proxies, "proxy", 2));
+            let mut both = [l.next(), l.next()];
+            both.sort_by_key(|report| format!("{report:?}"));
+            // The same key in the other lane is not taken, and a cancel there leaves this one be.
+            let other_lane = l.submit_to(Background::Proxies, "thumbs", 3);
+            l.exports().cancel_key(Background::Proxies, "thumbs");
+            l.gates.release("thumbs");
+            l.gates.release("proxy");
+            l.jobs.finish(1);
+
+            assert_eq!(both, [started("proxy", 2), started("thumbs", 1)]);
+            assert!(other_lane, "a key of the other lane was refused");
+            let rest = [l.next(), l.next()];
+            assert!(rest.contains(&finished("thumbs", false)), "{rest:?}");
+            assert!(rest.contains(&finished("proxy", false)), "{rest:?}");
+            // The piece of the other lane was dropped before it ran.
+            l.assert_quiet();
+            assert!(
+                matches!(l.jobs.ended(1), JobState::Done { .. }),
+                "the export did not run on"
+            );
+        }
+
+        #[test]
+        fn pieces_are_no_jobs() {
+            let l = lanes();
+            l.gates.hold("a");
+            assert!(l.submit("a", 1));
+            assert!(l.submit_to(Background::Proxies, "b", 2));
+            l.next();
+            l.next();
+
+            let listed = l.exports().list();
+            let busy = l.exports().is_busy();
+            l.gates.release("a");
+            l.gates.release("b");
+
+            assert_eq!(listed, Vec::<Job>::new());
+            assert!(!busy, "background work made the queue busy");
+            assert_eq!(l.jobs.changes(), Vec::<Vec<String>>::new());
+        }
     }
 }
