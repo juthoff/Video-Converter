@@ -60,8 +60,8 @@
  * 61. The status line says "<file name> selected." after the summary while a file is selected,
  *     whichever it is, and nothing about it otherwise: text of role `status`.
  * 62. It says so after the notes, too: text of role `status`.
- * 63. Removing the selected file takes that away and Clear empties the line, while removing
- *     another file leaves it: text of role `status`.
+ * 63. Removing the selected file names its neighbour instead (#122), removing the last file and
+ *     Clear empty the line, while removing another file leaves it: text of role `status`.
  * 64. The status line is not read as a whole when a part of it changes (`aria-atomic` "false"),
  *     and selecting a file changes only the part about the selection: `aria-atomic`, the texts
  *     that came or changed inside role `status`.
@@ -104,8 +104,17 @@
  *     move further: return value of `dispatchEvent`.
  * 30. Other keys (a letter, Tab, Escape) on a row change nothing and are not prevented:
  *     `aria-selected`, return value of `dispatchEvent`.
- * 31. Removing the selected row makes the first row the tab stop again: `aria-selected` and
- *     `tabindex` of every body row.
+ * 31. Removing the selected row by a click on its Remove button selects the next row, which
+ *     becomes the tab stop and gets the focus (issue #122; it used to clear the selection and
+ *     make the first row the tab stop): `aria-selected` and `tabindex` of every body row, focus.
+ * 66. Enter on the selected row's Remove button selects the next row, which becomes the tab stop
+ *     and gets the focus (issue #122): rows, `aria-selected` and `tabindex` of every body row,
+ *     focus.
+ * 67. The same on the last row selects the row before it and focuses it: rows, `aria-selected`
+ *     and `tabindex` of every body row, focus.
+ * 68. Removing the only file by keyboard gives the focus to "Add files": role `grid`, focus.
+ * 69. Removing the selected row while the focus is outside it (on Clear) still selects the next
+ *     row but leaves the focus where it was: `aria-selected` of every body row, focus.
  * 32. A row selected while it is read stays selected, the tab stop and focused once its probe
  *     answers: `aria-selected`, `tabindex`, focus, cell texts.
  * 58. Of all Remove buttons only the one in the tab stop's row is in the tab order: the first
@@ -1075,15 +1084,71 @@ describe("Library selection", () => {
     expect(selection()).toEqual(["false", "true", "false"]);
   });
 
-  it("makes the first row the tab stop again once the selected row is removed", async () => {
+  it("selects and focuses the next row once the selected row is removed with a click", async () => {
     await renderThree();
     await clickRow(HOLIDAY);
     expect(tabIndexes()).toEqual(["-1", "0", "-1"]);
 
     await userEvent.click(screen.getByRole("button", { name: "Remove Holiday.mov" }));
 
-    expect(selection()).toEqual(["false", "false"]);
-    expect(tabIndexes()).toEqual(["0", "-1"]);
+    expect(rowPaths()).toEqual([FILM, NOTES]);
+    expect(selection()).toEqual(["false", "true"]);
+    expect(tabIndexes()).toEqual(["-1", "0"]);
+    expect(row(NOTES)).toHaveFocus();
+  });
+
+  it("selects and focuses the next row when Enter on its Remove button removes the selected row", async () => {
+    await renderThree();
+    await clickRow(HOLIDAY);
+    const remove = within(row(HOLIDAY)).getByRole("button", { name: "Remove Holiday.mov" });
+    act(() => remove.focus());
+
+    await userEvent.keyboard("{Enter}");
+
+    expect(rowPaths()).toEqual([FILM, NOTES]);
+    expect(selection()).toEqual(["false", "true"]);
+    expect(tabIndexes()).toEqual(["-1", "0"]);
+    expect(row(NOTES)).toHaveFocus();
+  });
+
+  it("selects and focuses the row before when Enter on its Remove button removes the selected last row", async () => {
+    await renderThree();
+    await clickRow(NOTES);
+    const remove = within(row(NOTES)).getByRole("button", { name: "Remove notes.txt" });
+    act(() => remove.focus());
+
+    await userEvent.keyboard("{Enter}");
+
+    expect(rowPaths()).toEqual([FILM, HOLIDAY]);
+    expect(selection()).toEqual(["false", "true"]);
+    expect(tabIndexes()).toEqual(["-1", "0"]);
+    expect(row(HOLIDAY)).toHaveFocus();
+  });
+
+  it("gives the focus to Add files when Enter on its Remove button removes the only file", async () => {
+    renderLibrary();
+    await addFiles([FILM]);
+    await clickRow(FILM);
+    const remove = within(row(FILM)).getByRole("button", { name: "Remove Film (2020).mkv" });
+    act(() => remove.focus());
+
+    await userEvent.keyboard("{Enter}");
+
+    expect(screen.queryByRole("grid")).toBeNull();
+    expect(toolbarButton("Add files")).toHaveFocus();
+  });
+
+  it("selects the next row but leaves the focus alone when the selected row is removed while the focus is elsewhere", async () => {
+    await renderThree();
+    await clickRow(HOLIDAY);
+    act(() => toolbarButton("Clear").focus());
+
+    // A click without the focus moving to the button, so that the focus stays on Clear.
+    fireEvent.click(screen.getByRole("button", { name: "Remove Holiday.mov" }));
+
+    expect(rowPaths()).toEqual([FILM, NOTES]);
+    expect(selection()).toEqual(["false", "true"]);
+    expect(toolbarButton("Clear")).toHaveFocus();
   });
 
   it("keeps a row selected, in the tab order and focused when its probe answers", async () => {
@@ -1173,9 +1238,14 @@ describe("Library selection", () => {
     await userEvent.click(screen.getByRole("button", { name: "Remove Film (2020).mkv" }));
     expect(statusText()).toBe("2 files in the library. Holiday.mov selected.");
 
+    // Since #122 the next file is selected in place of a removed selected one.
     await userEvent.click(screen.getByRole("button", { name: "Remove Holiday.mov" }));
-    expect(statusText()).toBe("1 file in the library.");
+    expect(statusText()).toBe("1 file in the library. notes.txt selected.");
 
+    await userEvent.click(screen.getByRole("button", { name: "Remove notes.txt" }));
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+
+    await addFiles([NOTES]);
     await clickRow(NOTES);
     expect(statusText()).toBe("1 file in the library. notes.txt selected.");
 
