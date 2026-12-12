@@ -3,6 +3,10 @@
 //! The content security policy (`src-tauri/tauri.conf.json`) says what a page may load, but not
 //! where the window may go. A webview that was taken over could put what it read into the address
 //! of a foreign page and send it out by going there.
+//!
+//! Neither covers every way out (issue #118): WebRTC reaches a foreign server without asking the
+//! policy, and a `dns-prefetch` hint or, on Windows, a download puts data into a host name that is
+//! looked up. [`browser_args`] and [`NO_EXITS_SCRIPT`] close those.
 
 use tauri::Url;
 
@@ -23,6 +27,49 @@ pub fn is_app_url(url: &Url, dev_url: Option<&Url>, windows: bool) -> bool {
     is_dev || is_app
 }
 
+/// What WebView2 (Windows) passes to its browser process. Setting them replaces the ones wry sets
+/// by itself, so those are repeated first: no mini menu, no PDF menu, no SmartScreen.
+///
+/// Then: WebRTC sends nothing past a proxy, so no UDP to a foreign TURN server; and host names
+/// resolve to nothing, apart from the app's own (`*.localhost`: Tauri serves the page, IPC and
+/// assets under `tauri.`, `ipc.` and `asset.localhost`) and the development server's (`dev_host`),
+/// so a download or a lookup carries nothing out.
+pub fn browser_args(dev_host: Option<&str>) -> String {
+    let mut exclude = vec!["*.localhost"];
+    exclude.extend(dev_host);
+    let excludes: String = exclude
+        .iter()
+        .map(|host| format!(", EXCLUDE {host}"))
+        .collect();
+    format!(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+         --force-webrtc-ip-handling-policy=disable_non_proxied_udp \
+         --host-resolver-rules=\"MAP * ~NOTFOUND{excludes}\""
+    )
+}
+
+/// Runs in every frame before the page's own scripts, on every system.
+///
+/// It takes WebRTC away (`RTCPeerConnection` and its old names), which the app does not use, and
+/// turns off DNS prefetching for the document, as `<meta http-equiv="x-dns-prefetch-control">`
+/// does: a hint added later then looks nothing up. Once off, a page cannot turn it on again.
+pub const NO_EXITS_SCRIPT: &str = r#"(() => {
+  for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel"]) {
+    try {
+      Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false });
+    } catch {}
+  }
+  const off = () => {
+    const meta = document.createElement("meta");
+    meta.httpEquiv = "x-dns-prefetch-control";
+    meta.content = "off";
+    (document.head ?? document.documentElement).prepend(meta);
+  };
+  if (document.documentElement) off();
+  else document.addEventListener("readystatechange", off, { once: true });
+})();
+"#;
+
 #[cfg(test)]
 mod tests {
     //! Scenarios and the attributes they check (the return value of `is_app_url` throughout):
@@ -38,6 +85,13 @@ mod tests {
     //! 6. Other sites, local files, inline documents, scripts, the asset and IPC protocols, blobs
     //!    of the app's own pages and look-alikes of the app's addresses are refused on every OS,
     //!    with and without a dev server.
+    //!
+    //! Ways out besides navigation (issue #118):
+    //! 7. `browser_args` keeps wry's own arguments, limits WebRTC to proxies and resolves only
+    //!    `*.localhost`: the arguments, split at spaces outside quotes.
+    //! 8. With a development server its host resolves too: the resolver rule.
+    //! 9. `NO_EXITS_SCRIPT` takes every WebRTC name away and turns DNS prefetching off: the
+    //!    names it holds.
 
     use super::*;
     use tauri::Url;
@@ -165,6 +219,56 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The arguments of a command line, split at spaces outside double quotes.
+    fn split(line: &str) -> Vec<String> {
+        let mut parts = vec![String::new()];
+        let mut quoted = false;
+        for c in line.chars() {
+            match c {
+                '"' => quoted = !quoted,
+                ' ' if !quoted => parts.push(String::new()),
+                _ => parts.last_mut().unwrap().push(c),
+            }
+        }
+        parts.retain(|part| !part.is_empty());
+        parts
+    }
+
+    #[test]
+    fn browser_args_keep_wrys_own_limit_webrtc_and_resolve_only_the_app() {
+        assert_eq!(
+            split(&browser_args(None)),
+            [
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE *.localhost",
+            ]
+        );
+    }
+
+    #[test]
+    fn browser_args_resolve_the_development_server_too() {
+        let args = split(&browser_args(Some("localhost")));
+
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE *.localhost, EXCLUDE localhost")
+        );
+    }
+
+    #[test]
+    fn the_script_takes_webrtc_away_and_turns_dns_prefetching_off() {
+        for name in [
+            "\"RTCPeerConnection\"",
+            "\"webkitRTCPeerConnection\"",
+            "\"RTCDataChannel\"",
+            "x-dns-prefetch-control",
+            "\"off\"",
+        ] {
+            assert!(NO_EXITS_SCRIPT.contains(name), "{name} is missing");
         }
     }
 }

@@ -61,7 +61,13 @@ name are limited too, see [Importing files](#importing-files)):
   therefore opens the window itself (`"create": false` in `tauri.conf.json`), refuses every
   address that is not the app's own (`src-tauri/src/guard.rs`) and opens no further window. It
   refuses downloads as well.
-- Not done yet: WebRTC and the like, which neither of the two covers (#118).
+- Neither of the two covers WebRTC, nor a host name that is looked up (`dns-prefetch`, or a
+  download on Windows). A script that runs in every frame before the page takes
+  `RTCPeerConnection` away and turns DNS prefetching off. On Windows, WebView2 also gets browser
+  arguments: WebRTC sends nothing past a proxy, and host names resolve to nothing apart from the
+  app's and the development server's (`guard.rs`). The script does not reach a new, empty frame
+  a page makes, which has its own `RTCPeerConnection`; and on macOS `preconnect` hints are not
+  covered. That no traffic leaves is still to be checked in a running app on each system (#118).
 
 ### `ui`: the interface
 
