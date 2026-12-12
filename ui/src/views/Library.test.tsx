@@ -24,8 +24,8 @@
  * The list
  * 7. An empty list shows the Library's summary and the drop hint, and no list: texts, role
  *    `grid`.
- * 8. The grid "Files" has the columns Name, Duration, Contents and an unnamed one for actions:
- *    role `grid` and its name, column header texts.
+ * 8. The grid "Files" has the columns Name, Duration, Contents, Status (issue #20) and an unnamed
+ *    one for actions: role `grid` and its name, column header texts.
  * 56. The list is a grid and no table: every body row starts with a row header, the file's name,
  *     has grid cells after it and says whether it is selected: roles `grid`, `table`,
  *     `columnheader`, `rowheader` and their names, the `td` elements and their explicit role,
@@ -131,8 +131,8 @@
  *     answers: `aria-selected`, `tabindex`, focus, cell texts.
  * 58. Of all Remove buttons only the one in the tab stop's row is in the tab order: the first
  *     row's while none is selected, then the selected row's: `tabIndex` of every Remove button.
- * 60. Tab goes from the toolbar to the one row, to its Remove button and then out of the grid,
- *     and Shift+Tab the same way back: focus.
+ * 60. Tab goes from the toolbar's last button to the one row, to its Remove button and then out
+ *     of the grid, and Shift+Tab the same way back: focus.
  *
  * Inspector
  * 26. There is no inspector while the list is empty; with files there is one after the grid,
@@ -179,13 +179,35 @@
  * 37. Space on such a row only selects it: `opened`, `aria-selected`.
  * 38. A row still being read or whose file failed is not opened by a double-click or by Enter;
  *     Enter still selects it: `opened`, `aria-selected`.
+ *
+ * Status badges (issue #20; `plan_export` answers per file what Media Player makes of it)
+ * 75. The Status cell shows a badge per assessment: "Plays as is", "Remux", "Audio convert",
+ *     "Full convert", "Cannot convert": the cell's text without its `aria-hidden` parts.
+ * 76. "Plays as is" has a ✓ and "Cannot convert" a ✕, both hidden from screen readers: text of
+ *     the cell's `aria-hidden` element.
+ * 77. The badge's `title` is the plan's reason, or why the file cannot be converted: `title`.
+ * 78. While a file is read, its plan has not answered, or it could not be read, the cell is
+ *     empty: the cell's text, elements with a `title` in it.
+ *
+ * Convert all (issue #20)
+ * 79. The toolbar's "Convert all (n)" counts the files with a class other than "nothing": not
+ *     those that play as they are, cannot be converted or are not assessed yet: accessible name.
+ * 80. With n = 0 it is marked disabled and pressing it adds nothing: `aria-disabled`, calls to
+ *     `add_export`.
+ * 81. Pressing it adds those files with no choices and no target, in list order, each only once
+ *     the one before answered: arguments of the `add_export` calls after each answer.
+ * 82. Afterwards one note says how many were added: "3 files were added to the queue.",
+ *     "1 file was added to the queue.": the note's text, inside a live region.
+ * 83. Refused adds are counted and the first refusal's message is given: "2 files were not added
+ *     to the queue: <message>", "1 file was not added to the queue: <message>": the note's text,
+ *     inside a live region.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import type { ExpandedPaths, MediaInfo, MediaStream } from "../backend";
+import type { ExpandedPaths, ExportClass, ExportPreview, MediaInfo, MediaStream } from "../backend";
 import { ErrorBanner, ErrorProvider } from "../errors";
 import { formatDuration, mainCodecs } from "../format";
 import { type Library as LibraryState, LibraryProvider, useLibrary } from "../library/LibraryProvider";
@@ -225,6 +247,14 @@ const backend = vi.hoisted(() => ({
   findCover: (() => Promise.resolve(null)) as (path: string) => Promise<unknown>,
   /** The small copy of that cover. */
   smallCover: () => Promise.resolve("/cache/thumbs/fedcba9876543210/cover.jpg") as Promise<unknown>,
+  /** The plan the library asks for to assess a read file: none comes unless a test answers. */
+  planExport: ((): Promise<unknown> => new Promise(() => undefined)) as (
+    path: string,
+  ) => Promise<unknown>,
+  /** What adding an export to the queue answers. */
+  addExport: ((): Promise<unknown> => Promise.reject(new Error("unexpected add_export"))) as (
+    args: Record<string, unknown>,
+  ) => Promise<unknown>,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -238,6 +268,8 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "small_cover") return backend.smallCover();
     // Thumbnails are asked for and cancelled without an answer; they arrive as events.
     if (command === "request_thumbnails" || command === "cancel_thumbnails") return null;
+    if (command === "plan_export") return backend.planExport(args.path as string);
+    if (command === "add_export") return backend.addExport(args);
     throw new Error(`unexpected command ${command}`);
   }),
   // What Tauri does on macOS and Linux.
@@ -447,6 +479,8 @@ beforeEach(() => {
     path in MEDIA ? Promise.resolve(MEDIA[path]) : Promise.reject(UNREADABLE);
   backend.findCover = () => Promise.resolve(null);
   backend.smallCover = () => Promise.resolve(SMALL_COVER);
+  backend.planExport = () => new Promise(() => undefined);
+  backend.addExport = () => Promise.reject(new Error("unexpected add_export"));
   vi.mocked(invoke).mockClear();
   vi.mocked(listen).mockClear();
   events.handlers.clear();
@@ -587,7 +621,7 @@ describe("Library list", () => {
     expect(screen.queryByRole("grid")).not.toBeInTheDocument();
   });
 
-  it("has the columns Name, Duration, Contents and an unnamed one for actions", async () => {
+  it("has the columns Name, Duration, Contents, Status and an unnamed one for actions", async () => {
     renderLibrary();
 
     await addFiles([FILM]);
@@ -597,6 +631,7 @@ describe("Library list", () => {
       "Name",
       "Duration",
       "Contents",
+      "Status",
       "",
     ]);
   });
@@ -608,14 +643,14 @@ describe("Library list", () => {
 
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     const [header, ...rows] = within(grid()).getAllByRole("row");
-    expect(within(header!).getAllByRole("columnheader")).toHaveLength(4);
+    expect(within(header!).getAllByRole("columnheader")).toHaveLength(5);
     expect(
       rows.map((each) => within(each).getByRole("rowheader").textContent?.trim()),
     ).toEqual(["Film (2020).mkv", "Holiday.mov"]);
     for (const each of rows) {
       expect(each).toHaveAttribute("aria-selected", "false");
       const others = Array.from(each.children).slice(1);
-      expect(others).toHaveLength(3);
+      expect(others).toHaveLength(4);
       for (const cell of others) {
         // Not asked by role: inside a grid a plain `td` is a grid cell, which the testing
         // library does not know. It calls every `td` without an explicit role a "cell".
@@ -1296,8 +1331,9 @@ describe("Library selection", () => {
   it("goes with Tab from the row to its Remove button and out of the grid, and back", async () => {
     await renderThree();
     const remove = screen.getByRole("button", { name: "Remove Film (2020).mkv" });
-    // The last button before the grid.
-    act(() => toolbarButton("Clear").focus());
+    // The last button before the grid: the toolbar's last one.
+    const lastInToolbar = toolbar().getAllByRole("button").at(-1)!;
+    act(() => lastInToolbar.focus());
 
     await userEvent.tab();
     expect(row(FILM)).toHaveFocus();
@@ -1313,7 +1349,7 @@ describe("Library selection", () => {
     expect(row(FILM)).toHaveFocus();
 
     await userEvent.tab({ shift: true });
-    expect(toolbarButton("Clear")).toHaveFocus();
+    expect(lastInToolbar).toHaveFocus();
   });
 
   it("says in the status line which file is selected, by mouse or keyboard", async () => {
@@ -1464,7 +1500,7 @@ describe("Library poster", () => {
       within(grid())
         .getAllByRole("columnheader")
         .map((header) => header.textContent?.trim()),
-    ).toEqual(["Name", "Duration", "Contents", ""]);
+    ).toEqual(["Name", "Duration", "Contents", "Status", ""]);
   });
 
   describe("with a cover", () => {
@@ -1700,4 +1736,283 @@ describe("Library inspector", () => {
 
     expect(inspector()).not.toBeInTheDocument();
   });
+});
+
+describe("Library status badges and Convert all", () => {
+  const DIR = "/Users/me/Batch";
+  const REMUXED = `${DIR}/Remux.mkv`;
+  const PLAYS = `${DIR}/Plays.mp4`;
+  const FULL = `${DIR}/Full.avi`;
+  const CANNOT = `${DIR}/Cannot.mp4`;
+  const AUDIO = `${DIR}/Audio.mkv`;
+  /** Read, but its plan never answers. */
+  const UNKNOWN = `${DIR}/Unknown.mkv`;
+  /** Neither in name order nor in the order of the classes, so that list order shows. */
+  const ALL = [REMUXED, PLAYS, FULL, CANNOT, AUDIO, UNKNOWN];
+
+  type Answer = { class: ExportClass; reason: string } | { cannot: string };
+
+  const ANSWERS: Record<string, Answer> = {
+    [REMUXED]: { class: "remux", reason: "Media Player does not play Matroska files." },
+    [PLAYS]: { class: "nothing", reason: "Media Player plays the file as it is." },
+    [FULL]: { class: "full_transcode", reason: "Media Player does not play MPEG-4 Part 2 video." },
+    [CANNOT]: { cannot: "The video is copy-protected (DRM) and cannot be converted." },
+    [AUDIO]: { class: "audio_transcode", reason: "Media Player does not play AC-3 audio." },
+  };
+
+  /** Answers `plan_export` for each path as `answers` say; a path without one never answers. */
+  function answerPlans(answers: Record<string, Answer>) {
+    backend.planExport = (path) => {
+      const answer = answers[path];
+      if (answer === undefined) return new Promise(() => undefined);
+      if ("cannot" in answer) {
+        return Promise.reject({ kind: "cannot_convert", message: answer.cannot, detail: null });
+      }
+      const preview: ExportPreview = {
+        plan: {
+          class: answer.class,
+          reason: answer.reason,
+          streams: [],
+          addSilence: false,
+          estimate: 1,
+          brokenBy: [],
+        },
+        target: path.replace(/\.\w+$/, ".mp4"),
+      };
+      return Promise.resolve(preview);
+    };
+  }
+
+  /** Renders the Library with `paths`, all read as Holiday is, and their plans answered. */
+  async function renderAssessed(paths: string[] = ALL, answers: Record<string, Answer> = ANSWERS) {
+    backend.probeFile = () => Promise.resolve(MEDIA[HOLIDAY]);
+    answerPlans(answers);
+    renderLibrary();
+    await addAssessed(paths);
+  }
+
+  /** Adds `paths` to the Library rendered, and waits until they are read and planned. */
+  async function addAssessed(paths: string[]) {
+    await addFiles(paths);
+    await waitFor(() =>
+      expect(paths.map((path) => cells(path)[1])).toEqual(paths.map(() => "4:31")),
+    );
+    // The plans answer right after the probes.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  /** The Status cell of the row of `path`: in the column headed "Status". */
+  function statusCell(path: string) {
+    const headers = within(grid())
+      .getAllByRole("columnheader")
+      .map((header) => header.textContent?.trim());
+    expect(headers, "the column headers").toContain("Status");
+    return row(path).children[headers.indexOf("Status")] as HTMLElement;
+  }
+
+  /** What a screen reader reads of `element`: its text without the `aria-hidden` parts. */
+  function spoken(element: Element) {
+    const copy = element.cloneNode(true) as Element;
+    for (const hidden of copy.querySelectorAll('[aria-hidden="true"]')) hidden.remove();
+    return (copy.textContent ?? "").replace(/\s+/g, " ").trim();
+  }
+
+  /** The text of the `aria-hidden` parts of `element`. */
+  function hiddenText(element: Element) {
+    return Array.from(element.querySelectorAll('[aria-hidden="true"]'), (hidden) =>
+      (hidden.textContent ?? "").trim(),
+    ).join("");
+  }
+
+  /** The `title` of the badge in the Status cell of `path`, if there is one. */
+  function badgeTitle(path: string) {
+    return statusCell(path).querySelector("[title]")?.getAttribute("title") ?? null;
+  }
+
+  function convertAll() {
+    return toolbar().getByRole("button", { name: /^Convert all/ });
+  }
+
+  function addCalls() {
+    return vi
+      .mocked(invoke)
+      .mock.calls.filter(([command]) => command === "add_export")
+      .map(([, args]) => args);
+  }
+
+  /** What the live regions of the page say, together. */
+  function said() {
+    return Array.from(document.querySelectorAll('[role="status"], [aria-live]'), (region) =>
+      (region.textContent ?? "").replace(/\s+/g, " "),
+    ).join(" | ");
+  }
+
+  /** An export job as `add_export` answers it for `args`. */
+  function job(args: Record<string, unknown>) {
+    return {
+      id: 1,
+      source: args.path,
+      target: String(args.path).replace(/\.\w+$/, ".mp4"),
+      replace: false,
+      class: "remux",
+      lane: "remux",
+      state: "waiting",
+    };
+  }
+
+  it("shows a badge per assessment in the Status cell", async () => {
+    await renderAssessed();
+
+    expect([REMUXED, PLAYS, FULL, CANNOT, AUDIO].map((path) => spoken(statusCell(path)))).toEqual([
+      "Remux",
+      "Plays as is",
+      "Full convert",
+      "Cannot convert",
+      "Audio convert",
+    ]);
+  });
+
+  it("marks a file that plays with a hidden ✓ and one that cannot be converted with a hidden ✕", async () => {
+    await renderAssessed();
+
+    expect(hiddenText(statusCell(PLAYS))).toBe("✓");
+    expect(statusCell(PLAYS).textContent).toContain("Plays as is");
+    expect(hiddenText(statusCell(CANNOT))).toBe("✕");
+    expect(statusCell(CANNOT).textContent).toContain("Cannot convert");
+  });
+
+  it("gives each badge the reason, or why the file cannot be converted, as its title", async () => {
+    await renderAssessed();
+
+    expect([REMUXED, PLAYS, FULL, CANNOT, AUDIO].map(badgeTitle)).toEqual([
+      "Media Player does not play Matroska files.",
+      "Media Player plays the file as it is.",
+      "Media Player does not play MPEG-4 Part 2 video.",
+      "The video is copy-protected (DRM) and cannot be converted.",
+      "Media Player does not play AC-3 audio.",
+    ]);
+  });
+
+  it("leaves the Status cell empty while a file is read, not assessed, or could not be read", async () => {
+    const reading = `${DIR}/Reading.mkv`;
+    backend.probeFile = (path) => {
+      if (path === reading) return pending().promise;
+      if (path === NOTES) return Promise.reject(UNREADABLE);
+      return Promise.resolve(MEDIA[HOLIDAY]);
+    };
+    answerPlans(ANSWERS);
+    renderLibrary();
+    await addFiles([REMUXED, UNKNOWN, reading, NOTES]);
+    await waitFor(() => expect(within(row(NOTES)).getByText(UNREADABLE.message)).toBeVisible());
+    await waitFor(() => expect(cells(UNKNOWN)[1]).toBe("4:31"));
+    // The premise: a file whose plan answered has its badge.
+    await waitFor(() => expect(spoken(statusCell(REMUXED))).toBe("Remux"));
+
+    for (const path of [UNKNOWN, reading, NOTES]) {
+      expect(statusCell(path).textContent?.trim(), path).toBe("");
+      expect(statusCell(path).querySelector("[title]"), path).toBeNull();
+    }
+  });
+
+  it("counts in Convert all the files with work to do, not those that play, cannot be converted or are not assessed", async () => {
+    await renderAssessed();
+
+    expect(convertAll()).toHaveAccessibleName("Convert all (3)");
+    expect(convertAll()).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("marks Convert all disabled with nothing to convert, and adds nothing when it is pressed", async () => {
+    backend.probeFile = () => Promise.resolve(MEDIA[HOLIDAY]);
+    answerPlans(ANSWERS);
+    renderLibrary();
+    expect(convertAll()).toHaveAccessibleName("Convert all (0)");
+    expect(convertAll()).toHaveAttribute("aria-disabled", "true");
+
+    await addAssessed([PLAYS, CANNOT, UNKNOWN]);
+    // The premise: the files are assessed.
+    expect(spoken(statusCell(PLAYS))).toBe("Plays as is");
+    expect(spoken(statusCell(CANNOT))).toBe("Cannot convert");
+
+    expect(convertAll()).toHaveAccessibleName("Convert all (0)");
+    expect(convertAll()).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(convertAll());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(addCalls()).toEqual([]);
+  });
+
+  it("adds the files with work to do in list order, each once the one before answered", async () => {
+    const adds: { args: Record<string, unknown>; answer: ReturnType<typeof pending> }[] = [];
+    await renderAssessed();
+    backend.addExport = (args) => {
+      const answer = pending();
+      adds.push({ args, answer });
+      return answer.promise;
+    };
+    const tick = () =>
+      act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+    await userEvent.click(convertAll());
+    await tick();
+
+    expect(addCalls()).toEqual([{ path: REMUXED, choices: {}, target: null }]);
+
+    await act(async () => adds[0]!.answer.resolve(job(adds[0]!.args)));
+    await tick();
+
+    expect(addCalls()).toEqual([
+      { path: REMUXED, choices: {}, target: null },
+      { path: FULL, choices: {}, target: null },
+    ]);
+
+    await act(async () => adds[1]!.answer.resolve(job(adds[1]!.args)));
+    await tick();
+
+    expect(addCalls()).toEqual([
+      { path: REMUXED, choices: {}, target: null },
+      { path: FULL, choices: {}, target: null },
+      { path: AUDIO, choices: {}, target: null },
+    ]);
+  });
+
+  const refused = (message: string) => ({ kind: "invalid_argument", message, detail: null });
+
+  it.each([
+    ["all three", ALL, {}, "3 files were added to the queue."],
+    ["the only one", [REMUXED, PLAYS], {}, "1 file was added to the queue."],
+    [
+      "two refused",
+      ALL,
+      { [FULL]: "The first refusal.", [AUDIO]: "The second refusal." },
+      "2 files were not added to the queue: The first refusal.",
+    ],
+    [
+      "one refused",
+      ALL,
+      { [AUDIO]: "The output folder is gone." },
+      "1 file was not added to the queue: The output folder is gone.",
+    ],
+  ] as [string, string[], Record<string, string>, string][])(
+    "says afterwards what became of the files: %s",
+    async (_name, paths, refusals, note) => {
+      await renderAssessed(paths);
+      backend.addExport = (args) => {
+        const message = refusals[args.path as string];
+        return message === undefined
+          ? Promise.resolve(job(args))
+          : Promise.reject(refused(message));
+      };
+      expect(said()).not.toContain(note);
+
+      await userEvent.click(convertAll());
+
+      await waitFor(() => expect(said()).toContain(note));
+    },
+  );
 });

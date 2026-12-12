@@ -55,6 +55,8 @@ vi.mock("@tauri-apps/api/core", () => ({
     // Reading the files is not this component's business; they stay "probing".
     if (command === "probe_file") return new Promise(() => undefined);
     if (command === "find_cover") return backend.findCover(args.path as string);
+    // The library's assessment of a read file (issue #20): not this component's business.
+    if (command === "plan_export") return new Promise(() => undefined);
     throw new Error(`unexpected command ${command}`);
   }),
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,

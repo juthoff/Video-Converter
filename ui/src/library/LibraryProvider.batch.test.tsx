@@ -32,9 +32,10 @@
  *    entry's `status`.
  * 9. Nor does any file after `clear`: `entries`.
  * 10. A file removed and added again is "probing" after the frame, without anything the first
- *     listing's answers held: the entry's `status`, `media`, `cover` and `thumbnails`.
+ *     listing's answers held: the entry's `status`, `media`, `cover`, `thumbnails` and
+ *     `assessment` (null, issue #20).
  * 11. When the second listing's answer also comes before the frame, only that one shows: the
- *     entry's `status`, `media`, `cover` and `thumbnails`.
+ *     entry's `status`, `media`, `cover`, `thumbnails` and `assessment`.
  *
  * Unmounting
  * 12. Unmounting while a frame is pending cancels it: frames pending.
@@ -83,6 +84,8 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "find_cover") return backend.findCover(args.path as string);
     // Thumbnails are asked for and cancelled without an answer; they arrive as events.
     if (command === "request_thumbnails" || command === "cancel_thumbnails") return null;
+    // The library's assessment of a read file (issue #20): never answered here.
+    if (command === "plan_export") return new Promise(() => undefined);
     throw new Error(`unexpected command ${command}`);
   }),
   // What Tauri does on macOS and Linux.
@@ -403,6 +406,8 @@ describe("LibraryProvider at an animation frame", () => {
       error: null,
       cover: { url: asset("/videos/cover.jpg"), name: "cover.jpg" },
       thumbnails: THUMBNAILS,
+      // This fake never answers `plan_export`.
+      assessment: null,
     });
     expect(lists).toHaveLength(2);
   });
@@ -540,7 +545,14 @@ describe("LibraryProvider files gone before the animation frame", () => {
     return probes;
   }
 
-  const NOTHING_FOUND = { status: "probing", media: null, error: null, cover: null, thumbnails: null };
+  const NOTHING_FOUND = {
+    status: "probing",
+    media: null,
+    error: null,
+    cover: null,
+    thumbnails: null,
+    assessment: null,
+  };
 
   it("shows a file that was removed and added again as being read, without its old answers", async () => {
     await listTwice();

@@ -86,6 +86,13 @@
  * 23. A file with 100,000 tags and one tag value of 1 MB shows 500 tags, the value cut off and
  *     "and 99,500 more": number of `dt` elements in the Tags group, length of the value, text of
  *     the paragraph.
+ *
+ * Media Player (issue #20; `plan_export` answers only when a test says so)
+ * 26. For a selected file whose plan answered, a part labelled "Media Player" (a group heading or
+ *     a row) shows the plan's reason; for one that cannot be converted, why: the label (`h3` or
+ *     `dt`) and the text that belongs to it.
+ * 27. While the file's plan has not answered, there is no such part: elements labelled "Media
+ *     Player".
  */
 import { act, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -117,6 +124,10 @@ const backend = vi.hoisted(() => ({
     Promise.reject(new Error(`unexpected probe of ${path}`)),
   /** The cover found beside the file at `path`: none. */
   findCover: (() => Promise.resolve(null)) as (path: string) => Promise<unknown>,
+  /** The plan the library asks for to assess a read file: none comes unless a test answers. */
+  planExport: ((): Promise<unknown> => new Promise(() => undefined)) as (
+    path: string,
+  ) => Promise<unknown>,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -136,6 +147,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "find_cover") return backend.findCover(args.path as string);
     // Thumbnails are asked for and cancelled without an answer; they arrive as events.
     if (command === "request_thumbnails" || command === "cancel_thumbnails") return null;
+    if (command === "plan_export") return backend.planExport(args.path as string);
     throw new Error(`unexpected command ${command}`);
   }),
   // What Tauri does on macOS and Linux.
@@ -492,6 +504,7 @@ beforeEach(() => {
   backend.probeFile = (path) =>
     path in media ? Promise.resolve(media[path]) : Promise.reject(UNREADABLE);
   backend.findCover = () => Promise.resolve(null);
+  backend.planExport = () => new Promise(() => undefined);
 });
 
 describe("Inspector with every field of the media model", () => {
@@ -1321,6 +1334,67 @@ describe("Inspector bounds", () => {
     expect(terms.length).toBe(500);
     expect(compact(valueOf(region, "lyrics"))).toBe("a×2000 …");
     expect(mores(region).map((more) => more.textContent)).toEqual(["and 99,500 more"]);
+  });
+});
+
+describe("Inspector Media Player", () => {
+  const REASON = "Media Player does not play Matroska files.";
+  const CANNOT = "The video is copy-protected (DRM) and cannot be converted.";
+
+  /**
+   * The text of the part labelled "Media Player": the `dd` of such a `dt`, or what follows such
+   * an `h3` up to the next one. `null` when there is no such label.
+   */
+  function mediaPlayerPart(region: HTMLElement): string | null {
+    const label = Array.from(region.querySelectorAll("h3, dt")).find(
+      (element) => textOf(element) === "Media Player",
+    );
+    if (label === undefined) return null;
+    if (label.tagName === "DT") return label.nextElementSibling ? textOf(label.nextElementSibling) : "";
+    const texts: string[] = [];
+    for (
+      let next = label.nextElementSibling;
+      next !== null && next.tagName !== "H3";
+      next = next.nextElementSibling
+    ) {
+      texts.push(textOf(next));
+    }
+    return texts.join(" ");
+  }
+
+  it("shows the plan's reason for a file that was planned, and why for one that cannot be converted", async () => {
+    backend.planExport = (path) =>
+      path === MOVIE
+        ? Promise.resolve({
+            plan: {
+              class: "remux",
+              reason: REASON,
+              streams: [],
+              addSilence: false,
+              estimate: 1,
+              brokenBy: [],
+            },
+            target: "/Users/me/Movies/Big Buck Bunny (2008) (2).mp4",
+          })
+        : Promise.reject({ kind: "cannot_convert", message: CANNOT, detail: null });
+
+    const region = await inspect(MOVIE, [MOVIE, CLIP]);
+
+    const none = "(no part labelled Media Player)";
+    expect(mediaPlayerPart(region) ?? none).toContain(REASON);
+
+    select(CLIP);
+
+    expect(mediaPlayerPart(inspector()) ?? none).toContain(CANNOT);
+    expect(mediaPlayerPart(inspector()) ?? none).not.toContain(REASON);
+  });
+
+  it("has no Media Player part while the file's plan has not answered", async () => {
+    const region = await inspect(MOVIE);
+
+    // The premise: the file was read.
+    expect(within(region).getByRole("heading", { level: 3, name: "File" })).toBeInTheDocument();
+    expect(mediaPlayerPart(region)).toBeNull();
   });
 });
 

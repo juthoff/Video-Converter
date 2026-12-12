@@ -20,6 +20,7 @@ const PLAN: ExportPlan = {
   addSilence: false,
   estimate: 3,
   brokenBy: [],
+  reason: "Media Player does not play files in this container.",
 };
 
 function stream(codec: string, kind: MediaStream["kind"] = "video"): MediaStream {
