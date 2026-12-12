@@ -11,6 +11,7 @@ use vc_core::preview::{poster_time, strip_times, POSTER_HEIGHT, STRIP_FRAMES, ST
 
 use crate::cache;
 use crate::error::FfmpegError;
+use crate::input::input_arguments;
 use crate::job::{self, CancelToken, JobEnd, Priority};
 
 /// The pictures of one file, as files in its cache folder.
@@ -43,20 +44,10 @@ fn is_strip_name(name: &str) -> bool {
         .is_some_and(|digits| digits.len() == 2 && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// `path` as FFmpeg is given it. See the invariant in [`crate::probe::probe_args`].
-pub(crate) fn file_argument(path: &Path) -> Result<String, FfmpegError> {
-    path.to_str()
-        .filter(|_| path.is_absolute())
-        .map(|text| format!("file:{text}"))
-        .ok_or_else(|| FfmpegError::InvalidPath {
-            path: path.to_owned(),
-        })
-}
-
 /// The arguments that print the first keyframe of `source` at or after `time` (in seconds) as a
 /// JPEG `height` pixels high. FFmpeg fails when there is no keyframe from `time` on.
 pub fn frame_args(source: &Path, time: f64, height: u32) -> Result<Vec<String>, FfmpegError> {
-    let source = file_argument(source)?;
+    let [whitelist, protocol, input, source] = input_arguments(source)?;
     let time = if time.is_finite() && time > 0.0 {
         time
     } else {
@@ -78,7 +69,9 @@ pub fn frame_args(source: &Path, time: f64, height: u32) -> Result<Vec<String>, 
         "nokey",
         "-ss",
         &format!("{time:.3}"),
-        "-i",
+        &whitelist,
+        &protocol,
+        &input,
         &source,
         // The first real video stream. `V` leaves out cover art.
         "-map",
@@ -432,6 +425,7 @@ mod tests {
             "-threads", "1",
             "-skip_frame", "nokey",
             "-ss", "7.000",
+            "-protocol_whitelist", "file",
             "-i", &input,
             "-map", "0:V:0",
             "-an",

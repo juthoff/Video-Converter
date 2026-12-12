@@ -130,7 +130,9 @@ fn search_failure(error: &FfmpegError) -> Option<FfmpegError> {
         | FfmpegError::InvalidJobId(_)
         | FfmpegError::InvalidPath { .. }
         | FfmpegError::MediaUnreadable { .. }
-        | FfmpegError::JobFailed { .. } => None,
+        | FfmpegError::ProbeTimedOut { .. }
+        | FfmpegError::JobFailed { .. }
+        | FfmpegError::ExportCheckFailed { .. } => None,
     }
 }
 

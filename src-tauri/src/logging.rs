@@ -88,6 +88,15 @@ pub fn init(log_dir: &Path) -> io::Result<WorkerGuard> {
     Ok(guard)
 }
 
+/// `text` with the user's home folder written as `~`, so that a log someone attaches to a bug
+/// report does not name their account.
+pub fn without_home(text: &str, home: Option<&Path>) -> String {
+    match home.map(|home| home.to_string_lossy()) {
+        Some(home) if home.len() > 1 => text.replace(home.as_ref(), "~"),
+        _ => text.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Scenarios and the attributes they check:
@@ -101,6 +110,8 @@ mod tests {
     //!    the dir for 6, 7, 8 and 9 dated files.
     //! 6. Directories named like log files are neither counted nor removed: names left in the dir.
     //! 7. Files with other names are neither counted nor removed: names left in the dir.
+    //! 8. The home folder becomes `~` in text for a log; without a home, or with `/` as home, the
+    //!    text stays as it is: returned text.
     //!
     //! Scenarios 5-7 call `remove_old_log_files` directly: through `appender` the rule would mix
     //! with today's file, whose name depends on the clock.
@@ -288,5 +299,18 @@ mod tests {
         expected.extend((12..=18).map(dated_log));
         expected.sort();
         assert_eq!(entries(dir.path()), expected);
+    }
+
+    #[test]
+    fn the_home_folder_becomes_a_tilde() {
+        let said = "/Users/ann/Films/a.mkv: Invalid data\n/Users/ann/Films/a.mp4";
+        let home = Path::new("/Users/ann");
+
+        assert_eq!(
+            without_home(said, Some(home)),
+            "~/Films/a.mkv: Invalid data\n~/Films/a.mp4"
+        );
+        assert_eq!(without_home(said, None), said);
+        assert_eq!(without_home(said, Some(Path::new("/"))), said);
     }
 }

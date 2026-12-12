@@ -83,8 +83,27 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    | Path | When | Cost |
    |---|---|---|
    | Remux | codecs are fine, only the container, faststart, tags or chapters change | disk speed |
-   | Audio transcode | video is fine, the default audio track is not AAC | minutes at most |
-   | Full transcode | the video codec is not H.264 or HEVC, or the user asks for it | encoder speed |
+   | Audio transcode | video is fine, an audio track that is kept is not AAC, or there is none | minutes at most |
+   | Full transcode | the video codec is not H.264 or HEVC, devices do not decode its pixels, or the user asks for it | encoder speed |
+
+   A file that plays well as it is needs no export at all. `vc_core::export::plan` makes the plan
+   from the media model and the user's choices; it is plain data that the UI shows and
+   `vc-ffmpeg` turns into arguments. Some rules:
+
+   - H.264 is copied as 8-bit 4:2:0 and HEVC as 8- or 10-bit 4:2:0, which is what devices decode.
+     Other H.264 and HEVC is encoded. Pixels of unknown format are copied.
+   - Encoded video becomes 8-bit H.264. HDR becomes 10-bit HEVC, or normal colours in H.264 where
+     no HEVC encoder works.
+   - Every audio track that is kept becomes AAC. A film without sound gets a silent track, since
+     Media Player refuses a file without one.
+   - Text subtitles become `mov_text`. Picture subtitles, data and attached files are left out,
+     each with a reason that the user sees.
+   - Tags, chapters, languages and dispositions are kept; HEVC is marked `hvc1`; the index goes
+     first.
+
+   `vc_ffmpeg::export` writes the file under a hidden part name beside the target and gives it
+   its name only when it is whole. A name that is taken gets a number (`Film (2).mp4`); a file is
+   replaced only when the user said so in the system's Save dialog, and the source never is.
 
    Cuts follow the same rule. A cut on a keyframe is a stream copy. A frame-accurate cut
    re-encodes only the group of pictures at each cut edge and copies everything between
@@ -104,7 +123,25 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
 
 6. **A bounded job queue.** One encode uses all cores already, so encodes run one at a time by
    default while remux jobs may run in parallel. Jobs report progress, speed and remaining time,
-   and can be paused, cancelled and reordered.
+   and can be cancelled, tried again and reordered (pausing comes later, #42).
+
+   `vc_core::queue` is the queue as plain state: lanes (encode 1, remux 2), order, and which job
+   may start. `src-tauri/src/exports.rs` runs each started job on a thread of its own and tells
+   the UI the whole list after every change (`export://changed`) and the progress of each
+   running job at least once a second (`export://progress`). `add_export` reads and plans the
+   file again: the queue never takes a plan from the UI. A failed job keeps what FFmpeg said, in
+   the job and in `<log folder>/jobs/export-<id>.log`.
+
+   "Done" means "will play" (ADR 0004). Before a finished file gets its name, ffprobe reads it
+   and `vc_core::export::check_export` checks it: Media Player's verdict, faststart, and its
+   length against the film's (within a second, or a thousandth of a long film, at most 5 s). A file that fails
+   is not kept, and the job fails with `export_check_failed` and the reason. A job that is done
+   carries what the verdict still warns about, such as a track without a language.
+
+   While exports wait or run, closing the window and Cmd+Q ask first. On macOS the app has its
+   own Quit item for that: Tauri's ends the app without a word. The Dock's Quit and logging out
+   cannot be asked about; they still stop every export and leave no part file, as every exit
+   does.
 
 7. **Nothing large crosses the bridge.** Video frames never pass through Tauri's command channel.
    The UI gets file URLs (asset protocol) for previews and thumbnails, and small JSON for
@@ -149,6 +186,26 @@ distributions such as Ubuntu 24.04, which ships 6.1, usable, and nothing older i
 `MIN_VERSION` in `vc_ffmpeg::version`; raise it there and here together. The UI
 asks for the result with the `ffmpeg_status` command.
 
+### Hardware encoders
+
+FFmpeg lists the hardware encoders it was built with, also where the chip or its driver is
+missing. So each candidate of the system is tested with a one-frame encode, at most ten seconds
+each, when the app starts, in the background (`vc_ffmpeg::encoders::working`). HEVC encoders
+are tested in 8 and in 10 bits. The answer is kept per FFmpeg while the app runs
+(`src-tauri/src/encoders.rs`), and `available_encoders` gives it to the UI.
+
+| System | Candidates, best first |
+|---|---|
+| macOS | VideoToolbox |
+| Windows | NVENC, Quick Sync, AMF |
+| Linux | NVENC, Quick Sync, VAAPI (`/dev/dri/renderD128`) |
+
+An export uses the encoder the user chose, else the one the settings name if it works here,
+else the first hardware encoder of the codec that passed its test, else `libx264` or `libx265`
+(ADR 0005). One quality value from 0 to 100 becomes each encoder's own rate control
+(`vc_ffmpeg::encoders::setup`). When FFmpeg fails with a hardware encoder, the export starts
+again in software, and the finished job says so in its `note`.
+
 ## Reading a file
 
 Every feature starts from knowing what a file holds. `vc_ffmpeg::probe::probe` answers that with
@@ -174,9 +231,22 @@ do not, and are worked out by the app:
 - **Cover art** is a video stream for ffprobe. The model marks it, and it is never taken for the
   video to play.
 
-The file is always handed to FFmpeg as `-i file:<absolute path>`, so that no file name can be
-read as an option or as a network address. A file ffprobe cannot read gives `media_unreadable`,
-with ffprobe's own words as the detail; a file that is not there gives `io`.
+A file can be made to hold any number of these, and the Library keeps the description of
+thousands of files. So only the first 500 streams, chapters and tags are kept, 2,000 tags of all
+streams together, and the first 2,000 characters of a text, 200,000 of all texts together;
+`leftOut` says what that cost. It is the description that is bounded: an export copies a file's
+tags and chapters from the file.
+
+The file is always handed to FFmpeg as `-protocol_whitelist file -i file:<absolute path>`, here
+and wherever else FFmpeg reads one (`vc_ffmpeg::input`). `file:` keeps a file name from being read
+as an option or as a network address. The whitelist does the same for what is in the file: a
+playlist named like a video lists addresses to open, and FFmpeg refuses any that needs the
+network. Its defaults refuse most of them too, but they are not the app's to rely on. What the
+playlist lists as files is still opened. A file ffprobe cannot read gives `media_unreadable`,
+with ffprobe's own words as the detail; a file that is not there gives `io`. ffprobe gets 30
+seconds, which a sleeping disk or a slow network share may use up. That gives `media_timed_out`
+and not `media_unreadable`, since it says nothing about the file. Adding a file again that could
+not be read reads it again.
 
 ## Importing files
 
@@ -228,6 +298,10 @@ once and keeps it (`ToolchainCache`); `ffmpeg_status` always searches again and 
 is kept, and saving the settings makes the next use search again. A search that fails is kept
 too, for five seconds (`FAILURE_MEMORY`): an import of many files without FFmpeg searches, and
 logs its warning, once and not once per file.
+
+When the app exits, an ffprobe that is still running is stopped (`vc_ffmpeg::run::Questions`):
+its time limit is kept by a thread of the app, so on a network drive that stalls it would outlive
+the app.
 
 A file that cannot be read is not an error of the app. It stays in the list with the reason.
 
@@ -365,12 +439,19 @@ ever appears in `detail`.
 | `internal` | a bug or an unexpected state; nothing the user can fix |
 | `ffmpeg_not_found`, `ffmpeg_unusable`, `ffmpeg_too_old`, `ffmpeg_missing_encoder` | see [The FFmpeg the app uses](#the-ffmpeg-the-app-uses) |
 | `media_unreadable` | the file is not media the app can read; see [Reading a file](#reading-a-file) |
+| `media_timed_out` | reading the file took too long; it may be a good file |
+| `cannot_convert` | no export makes the file play in Media Player: it holds no video, or is copy-protected |
 | `ffmpeg_failed` | FFmpeg started on a piece of work and ended with an error; the detail holds the end of what it printed |
+| `export_check_failed` | an export finished, but the file would not play as planned; the message says why, and the file is not kept |
 
 The app logs through `tracing`. The shell writes the events as JSON lines to
 `video-converter.<date>.log` in the OS log directory, starts a new file each day and keeps the
 newest seven. FFmpeg's stderr is not mixed into that log: each job gets its own file,
 `jobs/<job id>.log` in the same directory (`vc_ffmpeg::job_log`).
+
+Logs get attached to bug reports, and a path usually holds the account name. So the app log names
+no file and no folder: a failure is logged with its error kind, and an FFmpeg that was found with
+where it came from (bundled, settings or `PATH`) and its version.
 
 ## Settings
 

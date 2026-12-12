@@ -132,6 +132,11 @@
  * 56. An entry has its cover before the small copy is made; one whose copy is not made or is
  *     rejected keeps the cover without one, and no error banner shows: every entry's `cover`,
  *     role `alert`.
+ *
+ * Adding a file again that could not be read
+ * 57. It is read again, in its place in the list: entries after adding it again and after the
+ *     answer, number of `probe_file` calls. One that is being read again is not read a third
+ *     time.
  * Without a backend nothing is invoked because nothing can be added: pinned by
  * `Library.test.tsx` (6) and `App.test.tsx` (7).
  */
@@ -502,6 +507,32 @@ describe("LibraryProvider adding", () => {
     ]);
     expect(library().entries[0]?.media).toBe(kept?.media);
     expect(probedPaths().filter((path) => path === "/videos/a.mp4")).toHaveLength(1);
+  });
+
+  it("reads a file again that could not be read, in its place in the list", async () => {
+    const probes = holdProbes();
+    renderLibrary();
+    await add(["/videos/a.mp4", "/videos/b.mp4"]);
+    probes.held[0]?.answer.reject(UNREADABLE);
+    await probes.resolve("/videos/b.mp4", media(2));
+    expect(statuses()).toEqual([
+      ["/videos/a.mp4", "failed"],
+      ["/videos/b.mp4", "ready"],
+    ]);
+
+    await add(["/videos/a.mp4"]);
+    await add(["/videos/a.mp4"]);
+
+    expect(statuses()).toEqual([
+      ["/videos/a.mp4", "probing"],
+      ["/videos/b.mp4", "ready"],
+    ]);
+    expect(library().entries[0]?.error).toBeNull();
+
+    await probes.resolve("/videos/a.mp4", media(3));
+
+    expect(library().entries[0]).toMatchObject({ status: "ready", media: media(3), error: null });
+    expect(probedPaths().filter((path) => path === "/videos/a.mp4")).toHaveLength(2);
   });
 
   it("does nothing and runs no command for no paths", async () => {

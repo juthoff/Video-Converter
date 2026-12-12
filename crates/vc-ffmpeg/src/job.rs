@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::FfmpegError;
+use crate::process::{spawn, Printed};
 
 /// Tells a running job to stop. Clones share the state, so one can stay with whoever may
 /// cancel while the other goes with the job.
@@ -60,7 +61,7 @@ const MAX_REASON_CHARS: usize = 2000;
 /// The most of stderr that is held in memory while a job runs. A job that prints more keeps
 /// its beginning; with `-v error` FFmpeg stays far below this.
 // The reason of such a job is then the end of that beginning, not the end of all it printed.
-const MAX_STDERR_BYTES: u64 = 256 * 1024;
+const MAX_STDERR_BYTES: usize = 256 * 1024;
 
 /// Where Unix systems keep `nice`. It is not looked up in `PATH`, where a folder anybody can
 /// write to may come first.
@@ -193,10 +194,10 @@ fn run_until(
         context: format!("Could not run {}", program.display()),
         source,
     };
-    let mut child = command.spawn().map_err(failed)?;
+    let mut child = spawn(&mut command).map_err(failed)?;
 
     // Read while the job runs: one that fills the pipe would otherwise wait for ever.
-    let stderr = read_in_background(child.stderr.take(), MAX_STDERR_BYTES);
+    let stderr = Printed::read(child.stderr.take(), MAX_STDERR_BYTES);
     let (mut lines, printed) = match stdout {
         Stdout::Dropped => (None, None),
         Stdout::Lines(on_line) => (
@@ -205,8 +206,7 @@ fn run_until(
         ),
         Stdout::Kept(kept) => {
             // One more than allowed, which shows that there was more.
-            let limit = MAX_PRINTED_BYTES as u64 + 1;
-            let printed = read_in_background(child.stdout.take(), limit);
+            let printed = Printed::read(child.stdout.take(), MAX_PRINTED_BYTES + 1);
             (None, Some((printed, kept)))
         }
     };
@@ -215,7 +215,7 @@ fn run_until(
         // An FFmpeg that a launcher started is told to end but cannot be waited for. It has
         // ended when its pipe closes, and Windows lets nobody remove its file before.
         if cfg!(windows) {
-            let _ = stderr.recv_timeout(OUTPUT_GRACE);
+            stderr.wait(OUTPUT_GRACE);
         }
     };
     let status = loop {
@@ -266,12 +266,12 @@ fn run_until(
     }
     if status.success() {
         if let Some((printed, kept)) = printed {
-            let Ok(whole) = printed.recv_timeout(OUTPUT_GRACE) else {
+            if !printed.wait(OUTPUT_GRACE) {
                 return Err(FfmpegError::JobFailed {
                     reason: "What it printed could not be read to the end.".to_owned(),
                 });
-            };
-            *kept = whole;
+            }
+            *kept = printed.take();
             if kept.len() > MAX_PRINTED_BYTES {
                 return Err(FfmpegError::JobFailed {
                     reason: "It printed more than is kept.".to_owned(),
@@ -280,9 +280,10 @@ fn run_until(
         }
         return Ok(JobEnd::Finished);
     }
-    // The reader ends when the pipe closes, which the exit of the job did. A job that left a
-    // process of its own behind keeps the pipe open, so the wait is limited.
-    let complaints = stderr.recv_timeout(OUTPUT_GRACE).unwrap_or_default();
+    // The exit of the job normally closed the pipe. A process that it left behind keeps it open,
+    // and then what has arrived by now is all there is to say.
+    stderr.wait(OUTPUT_GRACE);
+    let complaints = stderr.take();
     let complaints = String::from_utf8_lossy(&complaints);
     Err(FfmpegError::JobFailed {
         reason: tail(complaints.trim(), MAX_REASON_CHARS).to_owned(),
@@ -329,7 +330,7 @@ fn end_tree(id: u32) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     configure_process(&mut command, Priority::Normal);
-    let Ok(mut taskkill) = command.spawn() else {
+    let Ok(mut taskkill) = spawn(&mut command) else {
         return;
     };
     // Not waited for longer: whoever cancels must get on, and end the process itself.
@@ -346,28 +347,6 @@ fn end_tree(id: u32) {
 /// Elsewhere FFmpeg is started directly, or through a program that becomes it.
 #[cfg(not(windows))]
 fn end_tree(_id: u32) {}
-
-/// Reads `pipe` to its end on a thread of its own and hands over the first `limit` bytes when
-/// done.
-fn read_in_background<R: Read + Send + 'static>(
-    pipe: Option<R>,
-    limit: u64,
-) -> mpsc::Receiver<Vec<u8>> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(pipe) = pipe {
-            let mut limited = pipe.take(limit);
-            let _ = limited.read_to_end(&mut bytes);
-            // Past the limit the rest is read and dropped, so the job is not left blocked on
-            // a full pipe.
-            let _ = io::copy(&mut limited.into_inner(), &mut io::sink());
-        }
-        // Nobody listens any more after a cancel; that is fine.
-        let _ = sender.send(bytes);
-    });
-    receiver
-}
 
 /// How many printed lines may wait to be handed over. A job that prints faster than its lines
 /// are taken waits on its pipe, which bounds the memory.
@@ -470,6 +449,9 @@ mod tests {
     //!     at either priority: `Ok(JobEnd::Cancelled)`, time from cancel to return, the process
     //!     id no longer exists (not even as a zombie).
     //! 15. A program that cannot be started is an I/O error: error variant, `kind()`.
+    //!
+    //! 39. The reason of a failed job is kept when a process it left behind keeps its error
+    //!     output open (issue #112): `reason`, time from start to return under 3 seconds.
     //!
     //! `run_within`
     //! 16. A program still running at the limit is killed and reaped, at either priority:
@@ -757,6 +739,21 @@ mod tests {
                 }
                 assert_eq!(reason_of(result), "oops", "{priority:?}");
             }
+        }
+
+        #[test]
+        fn the_reason_is_kept_when_something_else_keeps_the_error_output_open() {
+            let started = Instant::now();
+
+            let result = sh(
+                "echo oops >&2; /bin/sleep 5 & exit 1",
+                Priority::Normal,
+                &CancelToken::default(),
+            );
+
+            assert_eq!(reason_of(result), "oops");
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(3), "took {took:?}");
         }
 
         #[test]
@@ -1464,6 +1461,7 @@ mod tests {
             let started = Instant::now();
             thread::spawn(move || {
                 let mut lines = Vec::new();
+                let mut handling = Duration::ZERO;
                 let result = run_with_output(
                     Path::new("/bin/sh"),
                     &strings(&["-c", &script]),
@@ -1471,19 +1469,21 @@ mod tests {
                     &CancelToken::default(),
                     &mut |line: &str| {
                         // Slow: `yes` prints many lines in this time, so one is always waiting.
-                        // Not slower, as a batch of `WAITING_LINES` may be taken before the exit
-                        // is noticed, and that time counts against the bound below.
+                        let start = Instant::now();
                         thread::sleep(Duration::from_micros(200));
                         lines.push(line.to_owned());
+                        handling += start.elapsed();
                     },
                 );
-                let _ = sender.send((result, lines));
+                let _ = sender.send((result, lines, handling));
             });
 
-            let (result, lines) = receiver
+            let (result, lines, handling) = receiver
                 .recv_timeout(Duration::from_secs(10))
                 .expect("run_with_output did not return");
-            let took = started.elapsed();
+            // The time `on_line` took is the caller's: a slow machine sleeps far longer than
+            // asked (1268 lines took 2.4 s on a CI Mac). What is bounded is the waiting.
+            let took = started.elapsed().saturating_sub(handling);
 
             assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
             assert_eq!(lines.first().map(String::as_str), Some("first"));

@@ -9,17 +9,19 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::str::FromStr;
 use std::time::Duration;
 
-use serde::de::{MapAccess, Visitor};
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use vc_core::media::{
-    bit_depth_of_pixel_format, AudioProps, Chapter, MediaInfo, Mp4Layout, Rational, Stream,
-    StreamKind, Tag, VideoProps,
+    bit_depth_of_pixel_format, AudioProps, Chapter, LeftOut, MediaInfo, Mp4Layout, Rational,
+    Stream, StreamKind, Tag, VideoProps,
 };
 
 use crate::error::FfmpegError;
+use crate::input::input_arguments;
 use crate::run::Runner;
 
 /// How long ffprobe gets for one file. It answers in well under a second for a local file; a
@@ -33,12 +35,7 @@ const MAX_REASON_CHARS: usize = 2000;
 ///
 /// `path` must be absolute and valid UTF-8, or this is [`FfmpegError::InvalidPath`].
 pub fn probe_args(path: &Path) -> Result<Vec<String>, FfmpegError> {
-    let text = path
-        .to_str()
-        .filter(|_| path.is_absolute())
-        .ok_or_else(|| FfmpegError::InvalidPath {
-            path: path.to_owned(),
-        })?;
+    let source = input_arguments(path)?;
     let mut args: Vec<String> = [
         "-v",
         "error",
@@ -47,19 +44,15 @@ pub fn probe_args(path: &Path) -> Result<Vec<String>, FfmpegError> {
         "-show_format",
         "-show_streams",
         "-show_chapters",
-        "-i",
     ]
     .map(str::to_owned)
     .into();
-    // INVARIANT: the file is always named as `-i file:<absolute path>`. FFmpeg reads a bare
-    // argument as an option when it starts with `-` and as a protocol when it has a scheme
-    // (`concat:`, `http://`), and file names come from outside the app.
-    args.push(format!("file:{text}"));
+    args.extend(source);
     Ok(args)
 }
 
 /// Sample entry types that mark a track as encrypted. ffprobe prints them as the codec tag for
-/// some files; [`mp4_encrypted_tracks`] reads them from the file for the rest.
+/// some files; [`scan_mp4`] reads them from the file for the rest.
 const ENCRYPTED_SAMPLE_ENTRIES: [&str; 5] = ["encv", "enca", "drms", "drmi", "p608"];
 
 /// An object's members in the order the document has them. `serde_json`'s own map sorts its
@@ -116,18 +109,45 @@ fn tag_text(value: Option<&Value>) -> Option<String> {
     }
 }
 
+/// A part of ffprobe's output that should have the shape of `T`, whatever it really is.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Part<T> {
+    AsExpected(T),
+    Odd(IgnoredAny),
+}
+
+impl<T> Part<T> {
+    fn expected(self) -> Option<T> {
+        match self {
+            Part::AsExpected(part) => Some(part),
+            Part::Odd(_) => None,
+        }
+    }
+}
+
+/// Reads a part of ffprobe's output, and takes one of another shape for left out.
+fn or_left_out<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(Part::deserialize(deserializer)?
+        .expected()
+        .unwrap_or_default())
+}
+
 /// ffprobe's output. Every value is optional and loosely typed: ffprobe writes most numbers as
 /// strings, leaves out what it does not know and prints `N/A` for the rest.
 #[derive(Debug, Deserialize)]
 struct RawProbe {
-    #[serde(default)]
-    streams: Vec<RawStream>,
-    format: Option<RawFormat>,
-    #[serde(default)]
-    chapters: Vec<RawChapter>,
+    #[serde(default, deserialize_with = "or_left_out")]
+    streams: Vec<Part<RawStream>>,
+    #[serde(default, deserialize_with = "or_left_out")]
+    format: RawFormat,
+    #[serde(default, deserialize_with = "or_left_out")]
+    chapters: Vec<Part<RawChapter>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct RawFormat {
     format_name: Option<Value>,
     format_long_name: Option<Value>,
@@ -135,7 +155,7 @@ struct RawFormat {
     duration: Option<Value>,
     size: Option<Value>,
     bit_rate: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_left_out")]
     tags: Members,
 }
 
@@ -160,9 +180,9 @@ struct RawStream {
     channels: Option<Value>,
     channel_layout: Option<Value>,
     sample_rate: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_left_out")]
     disposition: Members,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_left_out")]
     tags: Members,
 }
 
@@ -170,7 +190,7 @@ struct RawStream {
 struct RawChapter {
     start_time: Option<Value>,
     end_time: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_left_out")]
     tags: Members,
 }
 
@@ -184,27 +204,20 @@ fn text(value: Option<&Value>) -> Option<String> {
 }
 
 /// A value as a whole number, whether ffprobe wrote `2` or `"2"`.
-fn whole<T: TryFrom<u64>>(value: Option<&Value>) -> Option<T> {
-    let number = match value? {
-        Value::Number(number) => number.as_u64()?,
-        Value::String(text) => text.parse().ok()?,
-        _ => return None,
-    };
-    T::try_from(number).ok()
+fn whole<T: FromStr>(value: Option<&Value>) -> Option<T> {
+    text(value)?.parse().ok()
 }
 
 /// A value as a point in time, in seconds. It may lie before zero.
 fn time(value: Option<&Value>) -> Option<f64> {
-    let number = match value? {
-        Value::Number(number) => number.as_f64()?,
-        Value::String(text) => text.parse().ok()?,
-        _ => return None,
-    };
-    number.is_finite().then_some(number)
+    text(value)?
+        .parse()
+        .ok()
+        .filter(|number: &f64| number.is_finite())
 }
 
-/// A value as seconds or another finite, non-negative measure.
-fn measure(value: Option<&Value>) -> Option<f64> {
+/// A value as a length of time, in seconds. Unlike a point in [`time`], it is never below zero.
+fn non_negative(value: Option<&Value>) -> Option<f64> {
     time(value).filter(|number| *number >= 0.0)
 }
 
@@ -258,7 +271,7 @@ fn stream_kind(codec_type: Option<&Value>) -> StreamKind {
     }
 }
 
-fn stream(raw: RawStream, position: usize) -> Stream {
+fn stream_from_raw(raw: RawStream, position: usize) -> Stream {
     let kind = stream_kind(raw.codec_type.as_ref());
     // ffprobe lists every disposition it knows with 0 or 1; only the ones set to 1 are kept.
     let dispositions: Vec<String> = raw
@@ -311,10 +324,12 @@ fn stream(raw: RawStream, position: usize) -> Stream {
             .as_deref()
             .is_some_and(|tag| ENCRYPTED_SAMPLE_ENTRIES.contains(&tag)),
         codec_tag,
+        // `und` is how a file says that it does not know. `N/A` is no language either, so here
+        // it is not kept as it is in a title.
         language: text(raw.tags.get("language")).filter(|language| language != "und"),
         title: tag_text(raw.tags.get("title")),
         start_time: time(raw.start_time.as_ref()),
-        duration: measure(raw.duration.as_ref()),
+        duration: non_negative(raw.duration.as_ref()),
         bit_rate: whole(raw.bit_rate.as_ref()),
         dispositions,
         tags: raw.tags.into_tags(),
@@ -323,51 +338,132 @@ fn stream(raw: RawStream, position: usize) -> Stream {
     }
 }
 
+/// The error for a file that is not media the app can read.
+fn unreadable(path: &Path, reason: String) -> FfmpegError {
+    FfmpegError::MediaUnreadable {
+        path: path.to_owned(),
+        reason,
+    }
+}
+
+/// The most streams, chapters and tags of the container that are kept, and the most tags of one
+/// stream. No real file comes near it.
+const MAX_ITEMS: usize = 500;
+
+/// The most tags that are kept of all streams together: each of them could have [`MAX_ITEMS`].
+const MAX_STREAM_TAGS: usize = 2000;
+
+/// The most of a text from the file that is kept, in characters.
+const MAX_TEXT_CHARS: usize = 2000;
+
+/// The most that is kept of all texts of a file together, in characters: each of its thousands
+/// of tags and chapters could have [`MAX_TEXT_CHARS`].
+const MAX_TOTAL_CHARS: usize = 200_000;
+
+/// Shortens `info` to what the app keeps of a file, and notes in it what that left out.
+fn bound(info: &mut MediaInfo) {
+    let mut left_out = LeftOut {
+        streams: truncate(&mut info.streams, MAX_ITEMS),
+        chapters: truncate(&mut info.chapters, MAX_ITEMS),
+        tags: truncate(&mut info.tags, MAX_ITEMS),
+        texts: 0,
+    };
+    let mut room = MAX_TOTAL_CHARS;
+    let tags_per_stream = MAX_ITEMS.min(MAX_STREAM_TAGS / info.streams.len().max(1));
+    for stream in &mut info.streams {
+        left_out.tags += truncate(&mut stream.tags, tags_per_stream);
+        // Not counted: both are also among the stream's tags.
+        for text in [&mut stream.language, &mut stream.title]
+            .into_iter()
+            .flatten()
+        {
+            cut(text, &mut room);
+        }
+        left_out.texts += cut_tags(&mut stream.tags, &mut room);
+    }
+    left_out.texts += cut_tags(&mut info.tags, &mut room);
+    for title in info.chapters.iter_mut().filter_map(|c| c.title.as_mut()) {
+        left_out.texts += u32::from(cut(title, &mut room));
+    }
+    info.left_out = (left_out != LeftOut::default()).then_some(left_out);
+}
+
+/// Drops what is past the first `max` items, and says how many that were.
+fn truncate<T>(items: &mut Vec<T>, max: usize) -> u32 {
+    let dropped = items.len().saturating_sub(max);
+    items.truncate(max);
+    u32::try_from(dropped).unwrap_or(u32::MAX)
+}
+
+/// Cuts the texts of `tags`, and says how many were too long.
+fn cut_tags(tags: &mut [Tag], room: &mut usize) -> u32 {
+    tags.iter_mut()
+        .map(|tag| u32::from(cut(&mut tag.key, room)) + u32::from(cut(&mut tag.value, room)))
+        .sum()
+}
+
+/// Cuts `text` when it is longer than [`MAX_TEXT_CHARS`] or than the `room` left, and says
+/// whether it was. What is kept of it is taken from `room`.
+fn cut(text: &mut String, room: &mut usize) -> bool {
+    let max = MAX_TEXT_CHARS.min(*room);
+    let Some((end, _)) = text.char_indices().nth(max) else {
+        *room -= text.chars().count();
+        return false;
+    };
+    *room -= max;
+    text.truncate(end);
+    text.push('…');
+    // What was cut off would otherwise stay in memory, unused.
+    text.shrink_to_fit();
+    true
+}
+
 /// Turns ffprobe's JSON for `path` into the media model. `mp4_layout` is left empty; [`probe`]
 /// fills it from the file.
 ///
 /// Output that does not describe at least one stream is [`FfmpegError::MediaUnreadable`]. A
-/// single odd or missing value never is: it becomes an empty value.
+/// single odd or missing value never is: it becomes an empty value. The same goes for a part that
+/// is not of the shape ffprobe gives it, such as `"tags": null`. A chapter that starts before
+/// zero starts at zero; one without a start or an end is left out. Nothing is left out for being
+/// too much; [`probe`] does that too.
 pub fn parse_probe(path: &Path, json: &str) -> Result<MediaInfo, FfmpegError> {
-    let unreadable = |reason: String| FfmpegError::MediaUnreadable {
-        path: path.to_owned(),
-        reason,
-    };
-    let raw: RawProbe = serde_json::from_str(json)
-        .map_err(|error| unreadable(format!("ffprobe's answer could not be read: {error}")))?;
-    if raw.streams.is_empty() {
-        return Err(unreadable("ffprobe found no streams.".to_owned()));
+    let raw: RawProbe = serde_json::from_str(json).map_err(|error| {
+        unreadable(path, format!("ffprobe's answer could not be read: {error}"))
+    })?;
+    let streams: Vec<Stream> = raw
+        .streams
+        .into_iter()
+        .enumerate()
+        .filter_map(|(position, raw)| Some(stream_from_raw(raw.expected()?, position)))
+        .collect();
+    if streams.is_empty() {
+        return Err(unreadable(path, "ffprobe found no streams.".to_owned()));
     }
-
     let format = raw.format;
-    let value =
-        |pick: fn(&RawFormat) -> &Option<Value>| format.as_ref().and_then(|f| pick(f).as_ref());
     Ok(MediaInfo {
-        container: text(value(|f| &f.format_name)).unwrap_or_default(),
-        container_name: text(value(|f| &f.format_long_name)),
-        start_time: time(value(|f| &f.start_time)),
-        duration: measure(value(|f| &f.duration)),
-        size: whole(value(|f| &f.size)),
-        bit_rate: whole(value(|f| &f.bit_rate)),
-        streams: raw
-            .streams
-            .into_iter()
-            .enumerate()
-            .map(|(position, raw)| stream(raw, position))
-            .collect(),
+        container: text(format.format_name.as_ref()).unwrap_or_default(),
+        container_name: text(format.format_long_name.as_ref()),
+        start_time: time(format.start_time.as_ref()),
+        duration: non_negative(format.duration.as_ref()),
+        size: whole(format.size.as_ref()),
+        bit_rate: whole(format.bit_rate.as_ref()),
+        streams,
         chapters: raw
             .chapters
             .into_iter()
             .filter_map(|chapter| {
+                let chapter = chapter.expected()?;
                 Some(Chapter {
-                    start: measure(chapter.start_time.as_ref())?,
-                    end: measure(chapter.end_time.as_ref())?,
+                    // A file whose timeline starts before zero may have a chapter there.
+                    start: time(chapter.start_time.as_ref())?.max(0.0),
+                    end: non_negative(chapter.end_time.as_ref())?,
                     title: tag_text(chapter.tags.get("title")),
                 })
             })
             .collect(),
-        tags: format.map(|f| f.tags.into_tags()).unwrap_or_default(),
+        tags: format.tags.into_tags(),
         mp4_layout: None,
+        left_out: None,
     })
 }
 
@@ -396,93 +492,94 @@ struct BoxReader<R> {
     headers_left: usize,
 }
 
-/// Reads the box header at `at`. `limit` is where the enclosing box (or the file) ends.
-///
-/// `None` means there is no further box: the data ends, or the header makes no sense. A box
-/// that claims to run past `limit` is cut off there, because a file that was not written to its
-/// end still has a readable start.
-fn read_box<R: Read + Seek>(
-    reader: &mut BoxReader<R>,
-    at: u64,
-    limit: u64,
-) -> io::Result<Option<BoxHeader>> {
-    let Some(mut contents) = at.checked_add(8).filter(|end| *end <= limit) else {
-        return Ok(None);
-    };
-    // INVARIANT: this is the only place a header is read, so it is the only place the budget is
-    // charged. Every nested walk passes the same `reader` on and so draws on the same budget.
-    if reader.headers_left == 0 {
-        return Ok(None);
-    }
-    reader.headers_left -= 1;
-    let source = &mut reader.source;
-    let mut header = [0u8; 8];
-    source.seek(SeekFrom::Start(at))?;
-    source.read_exact(&mut header)?;
-    let kind = [header[4], header[5], header[6], header[7]];
-    let size = match u32::from_be_bytes([header[0], header[1], header[2], header[3]]) {
-        // The box runs to the end of what encloses it.
-        0 => limit - at,
-        // The real size follows the type as a 64-bit number.
-        1 => {
-            let Some(after) = contents.checked_add(8).filter(|end| *end <= limit) else {
-                return Ok(None);
-            };
-            let mut large = [0u8; 8];
-            source.read_exact(&mut large)?;
-            contents = after;
-            u64::from_be_bytes(large)
+impl<R: Read + Seek> BoxReader<R> {
+    fn new(source: R) -> Self {
+        Self {
+            source,
+            headers_left: MAX_BOX_HEADERS,
         }
-        size => u64::from(size),
-    };
-    // INVARIANT: a box is never shorter than its own header. Without this check a size of 0..8
-    // would make the walk stand still or go backwards.
-    if size < contents - at {
-        return Ok(None);
     }
-    let end = at.checked_add(size).map_or(limit, |end| end.min(limit));
-    Ok(Some(BoxHeader {
-        kind,
-        contents,
-        end,
-    }))
-}
 
-/// Calls `visit` for the boxes between `from` and `limit`, at most [`MAX_BOXES_PER_LEVEL`] of
-/// them, until it returns `false`.
-fn each_box<R: Read + Seek>(
-    reader: &mut BoxReader<R>,
-    from: u64,
-    limit: u64,
-    mut visit: impl FnMut(&mut BoxReader<R>, BoxHeader) -> io::Result<bool>,
-) -> io::Result<()> {
-    let mut at = from;
-    for _ in 0..MAX_BOXES_PER_LEVEL {
-        let Some(header) = read_box(reader, at, limit)? else {
-            break;
+    /// Reads the box header at `at`. `limit` is where the enclosing box (or the file) ends.
+    ///
+    /// `None` means there is no further box: the data ends, or the header makes no sense. A box
+    /// that claims to run past `limit` is cut off there, because a file that was not written to
+    /// its end still has a readable start.
+    fn read_box(&mut self, at: u64, limit: u64) -> io::Result<Option<BoxHeader>> {
+        let Some(mut contents) = at.checked_add(8).filter(|end| *end <= limit) else {
+            return Ok(None);
         };
-        if !visit(reader, header)? {
-            break;
+        // INVARIANT: this is the only place a header is read, so it is the only place the budget
+        // is charged. Every nested walk goes through the same reader and so draws on the same
+        // budget.
+        if self.headers_left == 0 {
+            return Ok(None);
         }
-        at = header.end;
+        self.headers_left -= 1;
+        let mut header = [0u8; 8];
+        self.source.seek(SeekFrom::Start(at))?;
+        self.source.read_exact(&mut header)?;
+        let kind = [header[4], header[5], header[6], header[7]];
+        let size = match u32::from_be_bytes([header[0], header[1], header[2], header[3]]) {
+            // The box runs to the end of what encloses it.
+            0 => limit - at,
+            // The real size follows the type as a 64-bit number.
+            1 => {
+                let Some(after) = contents.checked_add(8).filter(|end| *end <= limit) else {
+                    return Ok(None);
+                };
+                let mut large = [0u8; 8];
+                self.source.read_exact(&mut large)?;
+                contents = after;
+                u64::from_be_bytes(large)
+            }
+            size => u64::from(size),
+        };
+        // INVARIANT: a box is never shorter than its own header. Without this check a size of
+        // 0..8 would make the walk stand still or go backwards.
+        if size < contents - at {
+            return Ok(None);
+        }
+        let end = at.checked_add(size).map_or(limit, |end| end.min(limit));
+        Ok(Some(BoxHeader {
+            kind,
+            contents,
+            end,
+        }))
     }
-    Ok(())
-}
 
-/// The first box of type `kind` directly inside `parent`.
-fn child<R: Read + Seek>(
-    reader: &mut BoxReader<R>,
-    parent: BoxHeader,
-    kind: &[u8; 4],
-) -> io::Result<Option<BoxHeader>> {
-    let mut found = None;
-    each_box(reader, parent.contents, parent.end, |_, header| {
-        if header.kind == *kind {
-            found = Some(header);
+    /// Calls `visit` for the boxes between `from` and `limit`, at most [`MAX_BOXES_PER_LEVEL`]
+    /// of them, until it returns `false`.
+    fn each_box(
+        &mut self,
+        from: u64,
+        limit: u64,
+        mut visit: impl FnMut(&mut Self, BoxHeader) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let mut at = from;
+        for _ in 0..MAX_BOXES_PER_LEVEL {
+            let Some(header) = self.read_box(at, limit)? else {
+                break;
+            };
+            if !visit(self, header)? {
+                break;
+            }
+            at = header.end;
         }
-        Ok(found.is_none())
-    })?;
-    Ok(found)
+        Ok(())
+    }
+
+    /// The first box of type `kind` directly inside `parent`.
+    fn child(&mut self, parent: BoxHeader, kind: &[u8; 4]) -> io::Result<Option<BoxHeader>> {
+        let mut found = None;
+        self.each_box(parent.contents, parent.end, |_, header| {
+            if header.kind == *kind {
+                found = Some(header);
+            }
+            Ok(found.is_none())
+        })?;
+        Ok(found)
+    }
 }
 
 /// Box types a file of the MP4 family can start with.
@@ -507,21 +604,18 @@ fn track_is_encrypted<R: Read + Seek>(
 ) -> io::Result<bool> {
     let mut parent = trak;
     for kind in [b"mdia", b"minf", b"stbl", b"stsd"] {
-        match child(reader, parent, kind)? {
-            Some(found) => parent = found,
-            None => return Ok(false),
-        }
+        let Some(found) = reader.child(parent, kind)? else {
+            return Ok(false);
+        };
+        parent = found;
     }
     // stsd: version and flags (4 bytes), entry count (4), then the first entry's header.
+    let Some(at) = parent.contents.checked_add(8) else {
+        return Ok(false);
+    };
     // A sample entry starts as a box does (size, then type), so `read_box` reads it and its
     // `kind` is the sample entry type.
-    let Some(entry) = parent
-        .contents
-        .checked_add(8)
-        .map(|at| read_box(reader, at, parent.end))
-        .transpose()?
-        .flatten()
-    else {
+    let Some(entry) = reader.read_box(at, parent.end)? else {
         return Ok(false);
     };
     Ok(ENCRYPTED_SAMPLE_ENTRIES
@@ -529,15 +623,44 @@ fn track_is_encrypted<R: Read + Seek>(
         .any(|name| name.as_bytes() == entry.kind))
 }
 
+/// Adds what the index `moov` says to `scan`: whether the file is fragmented, and its tracks.
+fn scan_moov<R: Read + Seek>(
+    reader: &mut BoxReader<R>,
+    moov: BoxHeader,
+    scan: &mut Mp4Scan,
+) -> io::Result<()> {
+    // INVARIANT: every `trak` is listed before any is walked into. The walks spend the header
+    // budget; listing first keeps one flag per track (which `apply_mp4_scan` counts on) and still
+    // sees an `mvex` that follows the tracks.
+    let mut tracks = Vec::new();
+    reader.each_box(moov.contents, moov.end, |_, inner| {
+        match &inner.kind {
+            b"mvex" => scan.layout.fragmented = true,
+            b"trak" => tracks.push(inner),
+            _ => {}
+        }
+        Ok(true)
+    })?;
+    for trak in tracks {
+        let encrypted = track_is_encrypted(reader, trak)?;
+        scan.encrypted_tracks.push(encrypted);
+    }
+    Ok(())
+}
+
 /// Walks the top-level boxes, and the first `moov` down to each track's first sample entry
-/// (`trak/mdia/minf/stbl/stsd`). `None` when the data is not ISO BMFF.
-fn scan_mp4<R: Read + Seek>(source: &mut R) -> io::Result<Option<Mp4Scan>> {
+/// (`trak/mdia/minf/stbl/stsd`). `None` when the data does not start like an ISO BMFF file.
+///
+/// ffprobe reports none of this: not where the index is (faststart means a `moov` comes before
+/// the first `mdat`), not whether the file is fragmented (a top-level `moof`, or an `mvex` in
+/// `moov`), and it names the codec inside an encrypted track as if it were not encrypted.
+///
+/// Damaged or cut-off data ends the walk, and so does the budget of [`MAX_BOX_HEADERS`]. What was
+/// seen until then is reported, and the caller is not told: no normal file comes near that.
+fn scan_mp4<R: Read + Seek>(mut source: R) -> io::Result<Option<Mp4Scan>> {
     let length = source.seek(SeekFrom::End(0))?;
-    let reader = &mut BoxReader {
-        source,
-        headers_left: MAX_BOX_HEADERS,
-    };
-    match read_box(reader, 0, length)? {
+    let mut reader = BoxReader::new(source);
+    match reader.read_box(0, length)? {
         Some(first) if FIRST_BOXES.contains(&&first.kind) => {}
         _ => return Ok(None),
     }
@@ -551,7 +674,7 @@ fn scan_mp4<R: Read + Seek>(source: &mut R) -> io::Result<Option<Mp4Scan>> {
     };
     let mut media_data_seen = false;
     let mut index_seen = false;
-    each_box(reader, 0, length, |reader, header| {
+    reader.each_box(0, length, |reader, header| {
         match &header.kind {
             b"mdat" => media_data_seen = true,
             b"moof" => scan.layout.fragmented = true,
@@ -560,50 +683,13 @@ fn scan_mp4<R: Read + Seek>(source: &mut R) -> io::Result<Option<Mp4Scan>> {
             b"moov" if !index_seen => {
                 index_seen = true;
                 scan.layout.faststart = !media_data_seen;
-                // INVARIANT: every `trak` is listed before any is walked into. The walks spend
-                // the header budget; listing first keeps one flag per track (which
-                // `apply_mp4_scan` counts on) and still sees an `mvex` that follows the tracks.
-                let mut tracks = Vec::new();
-                each_box(reader, header.contents, header.end, |_, inner| {
-                    match &inner.kind {
-                        b"mvex" => scan.layout.fragmented = true,
-                        b"trak" => tracks.push(inner),
-                        _ => {}
-                    }
-                    Ok(true)
-                })?;
-                for trak in tracks {
-                    let encrypted = track_is_encrypted(reader, trak)?;
-                    scan.encrypted_tracks.push(encrypted);
-                }
+                scan_moov(reader, header, &mut scan)?;
             }
             _ => {}
         }
         Ok(true)
     })?;
     Ok(Some(scan))
-}
-
-/// Where the index of an MP4-family file is and whether the file is fragmented, from its box
-/// headers. ffprobe reports neither.
-///
-/// `faststart` means a `moov` box comes before the first `mdat`. `fragmented` means there is a
-/// top-level `moof` box or an `mvex` box in `moov`. `Ok(None)` means the data does not start
-/// like an ISO BMFF file. Damaged or cut-off data ends the walk, and what was seen until then
-/// is reported.
-pub fn mp4_layout<R: Read + Seek>(reader: &mut R) -> io::Result<Option<Mp4Layout>> {
-    Ok(scan_mp4(reader)?.map(|scan| scan.layout))
-}
-
-/// For each track of an MP4-family file, in the file's order, whether it is encrypted. Empty
-/// when the data is not ISO BMFF or has no tracks.
-///
-/// ffprobe names the codec inside an encrypted track as if it were not encrypted, so the
-/// sample entry type in the file is the only sign.
-pub fn mp4_encrypted_tracks<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<bool>> {
-    Ok(scan_mp4(reader)?
-        .map(|scan| scan.encrypted_tracks)
-        .unwrap_or_default())
 }
 
 /// Whether ffprobe's format name is the demuxer for MP4, M4V, M4A, MOV and 3GP.
@@ -633,7 +719,9 @@ fn apply_mp4_scan(info: &mut MediaInfo, scan: Mp4Scan) {
 /// Reads what `path` holds, with the ffprobe at `ffprobe`.
 ///
 /// `runner` should allow [`PROBE_TIMEOUT`]. A file that is not there is an I/O error; a file
-/// ffprobe cannot make sense of is [`FfmpegError::MediaUnreadable`].
+/// ffprobe cannot make sense of is [`FfmpegError::MediaUnreadable`], and one it did not answer
+/// for in time [`FfmpegError::ProbeTimedOut`]. Of a file made to hold very much only a part is
+/// kept, and [`MediaInfo::left_out`] says so.
 pub fn probe(ffprobe: &Path, runner: &dyn Runner, path: &Path) -> Result<MediaInfo, FfmpegError> {
     let args = probe_args(path)?;
     let not_readable = |source: io::Error| FfmpegError::Io {
@@ -649,16 +737,14 @@ pub fn probe(ffprobe: &Path, runner: &dyn Runner, path: &Path) -> Result<MediaIn
         )));
     }
 
-    let unreadable = |reason: String| FfmpegError::MediaUnreadable {
-        path: path.to_owned(),
-        reason,
-    };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = runner.run(ffprobe, &args).map_err(|error| {
         // INVARIANT: `TimedOut` is the kind a `Runner` reports for a process it killed for
         // running too long (see `run.rs`). Any other error means ffprobe itself did not run.
         if error.kind() == io::ErrorKind::TimedOut {
-            unreadable(format!("ffprobe ran out of time: {error}"))
+            FfmpegError::ProbeTimedOut {
+                path: path.to_owned(),
+            }
         } else {
             FfmpegError::Unusable {
                 path: ffprobe.to_owned(),
@@ -670,18 +756,20 @@ pub fn probe(ffprobe: &Path, runner: &dyn Runner, path: &Path) -> Result<MediaIn
         // The start of what ffprobe printed says why; a damaged file can make it print the
         // same complaint thousands of times, and this text goes to the UI and the log.
         let reason = output.stderr.trim().chars().take(MAX_REASON_CHARS);
-        return Err(unreadable(reason.collect()));
+        return Err(unreadable(path, reason.collect()));
     }
     let mut info = parse_probe(path, &output.stdout)?;
 
     if is_mp4_family(&info.container) {
         // The layout is extra knowledge. A file that cannot be opened for it (moved away,
         // locked) is still described by what ffprobe said.
-        let scan = File::open(path).and_then(|mut file| scan_mp4(&mut file));
+        let scan = File::open(path).and_then(scan_mp4);
         if let Ok(Some(scan)) = scan {
             apply_mp4_scan(&mut info, scan);
         }
     }
+    // INVARIANT: last, since the scan matches the file's tracks with all of the streams.
+    bound(&mut info);
     Ok(info)
 }
 
@@ -690,7 +778,7 @@ mod tests {
     //! Scenarios and the attributes they check (no real ffprobe; `FakeRunner` answers instead,
     //! and the ffprobe output comes from `tests/fixtures/ffprobe/`):
     //! 1. ffprobe is asked for JSON with format, streams and chapters, reading the path through
-    //!    `file:`: the whole `probe_args()` list.
+    //!    `file:` and nothing but files: the whole `probe_args()` list.
     //! 2. No absolute path can be read as an option or a protocol, and a relative or empty path
     //!    is refused: the last two arguments, error variant and `path`.
     //! 3. A path that is not UTF-8 is refused (Unix only): error variant, `path`.
@@ -722,8 +810,8 @@ mod tests {
     //! 16. Durations, sizes, bit rates and chapter times written as JSON numbers read like
     //!     strings: container `duration`, `size`, `bit_rate`, stream `duration`, `bit_rate`,
     //!     `chapters`.
-    //! 17. A chapter without a usable start or end (missing, `N/A`, negative, infinite) is
-    //!     dropped: `chapters`.
+    //! 17. A chapter without a usable start or end (missing, `N/A`, infinite, a negative end) is
+    //!     dropped, and one that starts before zero starts at zero: `chapters`.
     //! 18. An unknown, missing or non-text `codec_type` is data: `kind`, `video`, `audio`.
     //! 19. A missing or unreadable `index` falls back to the stream's position: `index` of every
     //!     stream.
@@ -769,13 +857,27 @@ mod tests {
     //!     variant, `path`, `reason`.
     //! 41. ffprobe's stderr is cut to 2000 characters, at a character boundary: `reason`, its
     //!     number of characters.
-    //! 42. ffprobe running out of time is unreadable media whose reason says so: error variant,
-    //!     `path`, `reason`.
+    //! 42. ffprobe running out of time is an error of its own, not unreadable media: error
+    //!     variant, `path`, `kind()`.
     //! 43. ffprobe that cannot be started is unusable, naming ffprobe: error variant, `path`.
     //! 44. ffprobe succeeding with output that is not media is unreadable media: error variant,
     //!     `path`.
     //! 45. The start times of the file and of a stream are read, also before zero, and are absent
     //!     when ffprobe says none: `start_time`.
+    //! 47. A part that is not of the shape ffprobe gives it (`null`, a text, a number, a list)
+    //!     counts as left out, and the rest of the file is read: `tags`, `dispositions`,
+    //!     `chapters`, container values, `index` of the streams.
+    //! 48. A language that says `N/A` is no language, and its tag stays: `language`, `tags`.
+    //! 49. 500 streams, chapters and tags of the file are kept whole, and of more the first 500:
+    //!     what is kept, `left_out`.
+    //! 50. A stream keeps at most 500 tags, and all together keep 2,000, shared out evenly:
+    //!     `tags` of the streams, `left_out`.
+    //! 51. A tag, a language, a stream's and a chapter's title of 2,000 characters is kept whole,
+    //!     and of a longer one the first 2,000 and `…`: the texts, `left_out`.
+    //! 52. All texts of a file together keep at most 200,000 characters; past that each is cut to
+    //!     nothing but `…`: characters of all texts, `left_out`.
+    //! 53. The encrypted tracks of a file with more streams than are kept still flag theirs:
+    //!     number of streams, `encrypted` of the first two.
     //! 46. Transfer and primaries of a video are read by ffprobe's names: `color_transfer`,
     //!     `color_primaries`.
 
@@ -790,7 +892,8 @@ mod tests {
     use tempfile::TempDir;
     use vc_core::error::ErrorKind;
     use vc_core::media::{
-        AudioProps, Chapter, MediaInfo, Mp4Layout, Rational, Stream, StreamKind, Tag, VideoProps,
+        AudioProps, Chapter, LeftOut, MediaInfo, Mp4Layout, Rational, Stream, StreamKind, Tag,
+        VideoProps,
     };
 
     const MP4_H264_AAC: &str = include_str!("../../../tests/fixtures/ffprobe/mp4-h264-aac.json");
@@ -814,6 +917,18 @@ mod tests {
         Some(text.to_owned())
     }
 
+    /// The layout [`scan_mp4`] finds.
+    fn mp4_layout<R: Read + Seek>(source: &mut R) -> io::Result<Option<Mp4Layout>> {
+        Ok(scan_mp4(source)?.map(|scan| scan.layout))
+    }
+
+    /// The flags [`scan_mp4`] finds, one per track; none when it finds no MP4.
+    fn mp4_encrypted_tracks<R: Read + Seek>(source: &mut R) -> io::Result<Vec<bool>> {
+        Ok(scan_mp4(source)?
+            .map(|scan| scan.encrypted_tracks)
+            .unwrap_or_default())
+    }
+
     fn strings(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|text| (*text).to_owned()).collect()
     }
@@ -835,6 +950,13 @@ mod tests {
 
     fn parsed(json: &str) -> MediaInfo {
         parse_probe(&source(), json).unwrap_or_else(|error| panic!("{error}: {:?}", error.detail()))
+    }
+
+    /// [`parsed`], and shortened as [`probe`] does.
+    fn bounded(json: &str) -> MediaInfo {
+        let mut info = parsed(json);
+        bound(&mut info);
+        info
     }
 
     fn stream(info: &MediaInfo, index: usize) -> &Stream {
@@ -922,6 +1044,7 @@ mod tests {
             ]),
             chapters: Vec::new(),
             mp4_layout: None,
+            left_out: None,
         }
     }
 
@@ -942,6 +1065,8 @@ mod tests {
             "-show_format",
             "-show_streams",
             "-show_chapters",
+            "-protocol_whitelist",
+            "file",
             "-i",
             &file,
         ];
@@ -1570,7 +1695,8 @@ mod tests {
                 {"start_time": "N/A", "end_time": "1.000000", "tags": {"title": "N/A start"}},
                 {"start_time": "0.000000", "tags": {"title": "no end"}},
                 {"start_time": "0.000000", "end_time": "N/A", "tags": {"title": "N/A end"}},
-                {"start_time": "-1.000000", "end_time": "1.000000", "tags": {"title": "negative"}},
+                {"start_time": "-1.000000", "end_time": "1.000000", "tags": {"title": "early"}},
+                {"start_time": "-2.000000", "end_time": "-1.000000", "tags": {"title": "before"}},
                 {"start_time": "0.000000", "end_time": "inf", "tags": {"title": "infinite"}},
                 {"start_time": "1.000000", "end_time": "2.000000", "tags": {"title": "kept"}}
             ],
@@ -1581,12 +1707,217 @@ mod tests {
 
         assert_eq!(
             info.chapters,
-            [Chapter {
-                start: 1.0,
-                end: 2.0,
-                title: some("kept"),
-            }]
+            [
+                Chapter {
+                    start: 0.0,
+                    end: 1.0,
+                    title: some("early"),
+                },
+                Chapter {
+                    start: 1.0,
+                    end: 2.0,
+                    title: some("kept"),
+                }
+            ]
         );
+    }
+
+    #[test]
+    fn a_part_of_an_unexpected_shape_counts_as_left_out() {
+        for odd in ["null", "\"x\"", "7", "[1]", "true"] {
+            let info = parsed(&format!(
+                r#"{{
+                    "streams": [
+                        {odd},
+                        {{"codec_type": "video", "codec_name": "h264", "tags": {odd},
+                          "disposition": {odd}}},
+                        {{"index": 2, "codec_type": "audio", "tags": {{"title": "Sound"}}}}
+                    ],
+                    "chapters": [
+                        {odd},
+                        {{"start_time": "0", "end_time": "1", "tags": {odd}}}
+                    ],
+                    "format": {{"format_name": "matroska,webm", "duration": "2.0", "tags": {odd}}}
+                }}"#
+            ));
+
+            let indexes: Vec<u32> = info.streams.iter().map(|stream| stream.index).collect();
+            assert_eq!(indexes, [1, 2], "{odd}");
+            assert_eq!(stream(&info, 0).codec, some("h264"), "{odd}");
+            assert_eq!(stream(&info, 0).tags, [], "{odd}");
+            assert_eq!(stream(&info, 0).dispositions, strings(&[]), "{odd}");
+            assert_eq!(stream(&info, 1).title, some("Sound"), "{odd}");
+            assert_eq!(
+                info.chapters,
+                [Chapter {
+                    start: 0.0,
+                    end: 1.0,
+                    title: None
+                }],
+                "{odd}"
+            );
+            assert_eq!((info.duration, &info.tags[..]), (Some(2.0), &[][..]));
+        }
+    }
+
+    #[test]
+    fn a_whole_section_of_an_unexpected_shape_counts_as_left_out() {
+        for odd in ["null", "\"x\"", "7", "{\"a\": 1}"] {
+            let info = parsed(&format!(
+                r#"{{"streams": [{{"index": 0, "codec_type": "audio"}}],
+                    "chapters": {odd}, "format": {odd}}}"#
+            ));
+
+            assert_eq!(info.streams.len(), 1, "{odd}");
+            assert_eq!(info.chapters, [], "{odd}");
+            assert_eq!((&info.container[..], info.duration), ("", None), "{odd}");
+
+            // Without streams there is nothing left to read.
+            let error = parse_probe(&source(), &format!(r#"{{"streams": {odd}}}"#))
+                .expect_err("no streams");
+            assert_eq!(error.kind(), ErrorKind::MediaUnreadable, "{odd}");
+        }
+    }
+
+    /// `count` members of a JSON object: `"t0": "0", "t1": "1"` and so on.
+    fn many_tags(count: usize) -> String {
+        let members: Vec<String> = (0..count).map(|n| format!(r#""t{n}": "{n}""#)).collect();
+        format!("{{{}}}", members.join(","))
+    }
+
+    /// ffprobe's JSON for a file with so many streams, each with so many tags, so many chapters
+    /// and so many tags of its own.
+    fn large(streams: usize, stream_tags: usize, chapters: usize, tags: usize) -> String {
+        let stream = format!(
+            r#"{{"codec_type": "audio", "tags": {}}}"#,
+            many_tags(stream_tags)
+        );
+        let chapter = r#"{"start_time": "0", "end_time": "1"}"#;
+        format!(
+            r#"{{"streams": [{}], "chapters": [{}], "format": {{"tags": {}}}}}"#,
+            vec![stream; streams].join(","),
+            vec![chapter; chapters].join(","),
+            many_tags(tags)
+        )
+    }
+
+    #[test]
+    fn the_first_500_streams_chapters_and_tags_are_kept() {
+        let whole = bounded(&large(500, 0, 500, 500));
+        let counts = |info: &MediaInfo| (info.streams.len(), info.chapters.len(), info.tags.len());
+        assert_eq!(counts(&whole), (500, 500, 500));
+        assert_eq!(whole.left_out, None);
+
+        let part = bounded(&large(501, 0, 502, 503));
+
+        assert_eq!(counts(&part), (500, 500, 500));
+        assert_eq!(part.streams, whole.streams);
+        assert_eq!(part.tags, whole.tags);
+        assert_eq!(
+            part.left_out,
+            Some(LeftOut {
+                streams: 1,
+                chapters: 2,
+                tags: 3,
+                texts: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn the_tags_of_the_streams_share_2000_places() {
+        for (streams, tags, kept) in [(1, 501, 500), (4, 500, 500), (5, 500, 400), (500, 12, 4)] {
+            let info = bounded(&large(streams, tags, 0, 0));
+
+            for stream in &info.streams {
+                assert_eq!(stream.tags.len(), kept, "{streams} streams");
+                assert_eq!(stream.tags[kept - 1].key, format!("t{}", kept - 1));
+            }
+            let left_out = u32::try_from(streams * (tags - kept)).unwrap();
+            assert_eq!(
+                info.left_out.map_or(0, |left_out| left_out.tags),
+                left_out,
+                "{streams} streams"
+            );
+        }
+    }
+
+    #[test]
+    fn of_a_very_long_text_the_start_is_kept() {
+        // Two bytes each, so that the cut is counted in characters.
+        let long = "ü".repeat(2001);
+        let whole = "ü".repeat(2000);
+        let cut = format!("{whole}…");
+        let info = bounded(&format!(
+            r#"{{
+                "streams": [{{"codec_type": "audio",
+                             "tags": {{"language": "{long}", "title": "{long}", "{long}": "a"}}}}],
+                "chapters": [{{"start_time": "0", "end_time": "1", "tags": {{"title": "{long}"}}}}],
+                "format": {{"tags": {{"a": "{long}", "b": "{whole}"}}}}
+            }}"#
+        ));
+
+        let audio = stream(&info, 0);
+        assert_eq!(audio.language.as_deref(), Some(&cut[..]));
+        assert_eq!(audio.title.as_deref(), Some(&cut[..]));
+        assert_eq!(
+            audio.tags,
+            tags(&[("language", &cut), ("title", &cut), (&cut, "a")])
+        );
+        assert_eq!(info.chapters[0].title.as_deref(), Some(&cut[..]));
+        assert_eq!(info.tags, tags(&[("a", &cut), ("b", &whole)]));
+        // Language and title count once, as the tags they come from.
+        assert_eq!(info.left_out.map(|left_out| left_out.texts), Some(5));
+    }
+
+    #[test]
+    fn all_texts_of_a_file_together_keep_200000_characters() {
+        let long = "x".repeat(2000);
+        let members: Vec<String> = (0..500).map(|_| format!(r#""{long}": "{long}""#)).collect();
+        let tags = format!("{{{}}}", members.join(","));
+        let chapter =
+            format!(r#"{{"start_time": "0", "end_time": "1", "tags": {{"title": "{long}"}}}}"#);
+        let info = bounded(&format!(
+            r#"{{
+                "streams": [{{"codec_type": "audio",
+                             "tags": {{"language": "{long}", "title": "{long}"}}}}],
+                "chapters": [{}],
+                "format": {{"tags": {tags}}}
+            }}"#,
+            vec![chapter; 500].join(",")
+        ));
+
+        let stream = stream(&info, 0);
+        let all_tags = || info.tags.iter().chain(&stream.tags);
+        let texts: Vec<&str> = all_tags()
+            .flat_map(|tag| [&tag.key[..], &tag.value[..]])
+            .chain(info.chapters.iter().filter_map(|c| c.title.as_deref()))
+            .chain([&stream.language, &stream.title].map(|text| text.as_deref().unwrap()))
+            .collect();
+        let kept: usize = texts
+            .iter()
+            .map(|text| text.trim_end_matches('…').chars().count())
+            .sum();
+
+        assert_eq!(kept, 200_000);
+        // The streams come first, the chapters last.
+        assert_eq!(stream.title.as_deref(), Some(&long[..]));
+        assert_eq!(info.chapters[499].title.as_deref(), Some("…"));
+        let cut = texts.iter().filter(|text| text.ends_with('…')).count();
+        assert_eq!(
+            info.left_out.map(|left_out| left_out.texts),
+            Some(u32::try_from(cut).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_language_that_says_n_a_is_no_language() {
+        let info = parsed(
+            r#"{"streams": [{"index": 0, "codec_type": "audio", "tags": {"language": "N/A"}}]}"#,
+        );
+
+        assert_eq!(stream(&info, 0).language, None);
+        assert_eq!(stream(&info, 0).tags, tags(&[("language", "N/A")]));
     }
 
     #[test]
@@ -2176,6 +2507,7 @@ mod tests {
         );
         let expected = MediaInfo {
             mp4_layout: layout_of(true, false),
+            left_out: None,
             ..mp4_h264_aac()
         };
         assert_eq!(info, expected);
@@ -2262,6 +2594,25 @@ mod tests {
         for case in cases {
             assert_encrypted_flags(case);
         }
+    }
+
+    #[test]
+    fn encrypted_tracks_flag_their_streams_also_when_there_are_more_than_are_kept() {
+        let stream = r#"{"codec_type": "audio", "codec_name": "aac"}"#;
+        let output = format!(
+            r#"{{"streams": [{}], "format": {{"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}}}}"#,
+            vec![stream; 501].join(",")
+        );
+        let mut traks = vec![trak(b"mp4a"); 501];
+        traks[1] = trak(b"enca");
+        let (_dir, path) = source_file(&movie(&traks));
+        let runner = FakeRunner::new(Reply::Prints(output.leak()));
+
+        let info = probed(&runner, &path);
+
+        assert_eq!(info.streams.len(), 500);
+        let flags = info.streams[..2].iter().map(|stream| stream.encrypted);
+        assert_eq!(flags.collect::<Vec<_>>(), [false, true]);
     }
 
     /// ffprobe output with the cover art between a video and an audio stream.
@@ -2419,20 +2770,17 @@ mod tests {
     }
 
     #[test]
-    fn ffprobe_running_out_of_time_is_unreadable_media_saying_so() {
+    fn ffprobe_running_out_of_time_says_so_and_not_that_the_file_is_unreadable() {
         let (_dir, path) = source_file(b"slow");
         let runner = FakeRunner::new(Reply::Error(io::ErrorKind::TimedOut));
 
         let error = probe(&ffprobe(), &runner, &path).expect_err("ffprobe timed out");
 
         assert!(
-            matches!(
-                &error,
-                FfmpegError::MediaUnreadable { path: at, reason }
-                    if *at == path && reason.to_lowercase().contains("time")
-            ),
+            matches!(&error, FfmpegError::ProbeTimedOut { path: at } if *at == path),
             "{error:?}"
         );
+        assert_eq!(error.kind(), ErrorKind::MediaTimedOut);
     }
 
     #[test]

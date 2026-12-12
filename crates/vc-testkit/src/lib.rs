@@ -53,6 +53,16 @@ pub enum Clip {
     /// MP4, H.264 + AAC, written as fragments (`frag_keyframe+empty_moov+default_base_moof`):
     /// an empty `moov` with `mvex` up front, then `moof`/`mdat` pairs and an `mfra` at the end.
     Mp4Fragmented,
+    /// MP4, HEVC marked `hvc1` + AAC, faststart: plays as is.
+    Mp4Hvc1Aac,
+    /// MP4, HEVC marked `hev1` + AAC, faststart: needs a remux, or Safari shows no picture.
+    Mp4Hev1Aac,
+    /// MP4, H.264 + AC-3 (the default) and AAC, faststart: needs an audio conversion.
+    Mp4Ac3ThenAac,
+    /// Matroska, H.264 with 10 bits + AAC: needs a video conversion.
+    MkvH264TenBit,
+    /// Matroska, H.264 + AC-3 in 5.1: needs an audio conversion that keeps the channels.
+    MkvH264Surround,
 }
 
 /// The streams [`Clip::Mp4Rich`] has besides its main video and audio.
@@ -121,7 +131,7 @@ pub struct ClipSpec {
 }
 
 impl Clip {
-    pub const ALL: [Clip; 10] = [
+    pub const ALL: [Clip; 15] = [
         Clip::Mp4H264Aac,
         Clip::Mp4H264AacNoFaststart,
         Clip::M4vH264Aac,
@@ -132,6 +142,11 @@ impl Clip {
         Clip::Mp4H264NoAudio,
         Clip::Mp4Rich,
         Clip::Mp4Fragmented,
+        Clip::Mp4Hvc1Aac,
+        Clip::Mp4Hev1Aac,
+        Clip::Mp4Ac3ThenAac,
+        Clip::MkvH264TenBit,
+        Clip::MkvH264Surround,
     ];
 
     pub fn spec(self) -> ClipSpec {
@@ -146,9 +161,14 @@ impl Clip {
             Clip::Mp4H264NoAudio => ("mp4", Some("h264"), None, Some(true)),
             Clip::Mp4Rich => ("mp4", Some("h264"), Some("aac"), Some(true)),
             Clip::Mp4Fragmented => ("mp4", Some("h264"), Some("aac"), Some(true)),
+            Clip::Mp4Hvc1Aac | Clip::Mp4Hev1Aac => ("mp4", Some("hevc"), Some("aac"), Some(true)),
+            Clip::Mp4Ac3ThenAac => ("mp4", Some("h264"), Some("ac3"), Some(true)),
+            Clip::MkvH264TenBit => ("mkv", Some("h264"), Some("aac"), None),
+            Clip::MkvH264Surround => ("mkv", Some("h264"), Some("ac3"), None),
         };
         let other_streams: &'static [(&'static str, &'static str)] = match self {
             Clip::Mp4Rich => &RICH_OTHER_STREAMS,
+            Clip::Mp4Ac3ThenAac => &[("audio", "aac")],
             _ => &[],
         };
         ClipSpec {
@@ -174,6 +194,11 @@ impl Clip {
             Clip::Mp4H264NoAudio => "mp4-h264-no-audio",
             Clip::Mp4Rich => "mp4-rich",
             Clip::Mp4Fragmented => "mp4-fragmented",
+            Clip::Mp4Hvc1Aac => "mp4-hvc1-aac",
+            Clip::Mp4Hev1Aac => "mp4-hev1-aac",
+            Clip::Mp4Ac3ThenAac => "mp4-ac3-then-aac",
+            Clip::MkvH264TenBit => "mkv-h264-ten-bit",
+            Clip::MkvH264Surround => "mkv-h264-surround",
         };
         format!("{name}.v{RECIPE_VERSION}.{}", self.spec().extension)
     }
@@ -220,14 +245,37 @@ impl Clip {
         // only where the two match (mpeg4, aac, ac3, mp2, pcm_s16le); any other codec needs its
         // own arm.
         match spec.video {
-            Some("h264") => add(&[
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-pix_fmt",
-                "yuv420p",
-            ]),
+            Some("h264") => {
+                let pixels = if self == Clip::MkvH264TenBit {
+                    "yuv420p10le"
+                } else {
+                    "yuv420p"
+                };
+                add(&[
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    pixels,
+                ]);
+            }
+            Some("hevc") => {
+                let tag = if self == Clip::Mp4Hev1Aac {
+                    "hev1"
+                } else {
+                    "hvc1"
+                };
+                add(&[
+                    "-c:v",
+                    "libx265",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+                add(&["-x265-params", "log-level=error", "-tag:v", tag]);
+            }
             Some("prores") => add(&[
                 "-c:v",
                 "prores_ks",
@@ -241,6 +289,15 @@ impl Clip {
         }
         if let Some(codec) = spec.audio {
             add(&["-c:a", codec]);
+        }
+        match self {
+            // The same sound twice: AC-3, the default, and AAC.
+            Clip::Mp4Ac3ThenAac => {
+                add(&["-map", "0:v", "-map", "1:a", "-map", "1:a", "-c:a:1", "aac"]);
+                add(&["-disposition:a:0", "default", "-disposition:a:1", "0"]);
+            }
+            Clip::MkvH264Surround => add(&["-ac", "6"]),
+            _ => {}
         }
         if spec.fragmented {
             add(&["-movflags", "frag_keyframe+empty_moov+default_base_moof"]);
@@ -423,22 +480,34 @@ fn run_recipe(
         })?;
 
     let finished = if output.status.success() {
-        fs::rename(&part, path).or_else(|error| {
-            // Another test may have put the same clip in place first; on Windows the rename
-            // then fails while that file is open. The clip is there, which is all that counts.
-            if path.is_file() {
-                Ok(())
-            } else {
-                Err(ClipError::Io(error))
-            }
-        })
+        // A link and not a rename: a rename would replace a clip that another test made first
+        // and is looking at, and change its time of modification under it.
+        fs::hard_link(&part, path)
+            .or_else(|error| {
+                // The same clip was put in place first; where links cannot be made at all, the
+                // rename does, and on Windows fails while that file is open.
+                if path.is_file() {
+                    Ok(())
+                } else if error.kind() == io::ErrorKind::AlreadyExists {
+                    Err(error)
+                } else {
+                    fs::rename(&part, path)
+                }
+            })
+            .or_else(|error| {
+                if path.is_file() {
+                    Ok(())
+                } else {
+                    Err(ClipError::Io(error))
+                }
+            })
     } else {
         Err(ClipError::FfmpegFailed {
             clip: file_name,
             stderr: last_lines(&String::from_utf8_lossy(&output.stderr), 20),
         })
     };
-    // After a successful rename there is nothing left to remove, so the result does not matter.
+    // After a link the part file goes; after a rename it is gone already, which is fine.
     let _ = fs::remove_file(&part);
     finished.map(|()| path.to_owned())
 }
@@ -471,8 +540,9 @@ mod tests {
     //!    `to_string()`, entries in the target dir.
     //! 5. A clip that is already there is returned untouched, without starting FFmpeg: returned
     //!    path, file contents.
-    //! 6. Only the fragmented clip is fragmented, and only the rich clip has streams besides its
-    //!    main video and audio: `spec()` fragmented and other_streams over `Clip::ALL`.
+    //! 6. Only the fragmented clip is fragmented, and only the rich clip and the one with two
+    //!    audio tracks have streams besides their main video and audio: `spec()` fragmented and
+    //!    other_streams over `Clip::ALL`.
     //! 7. A clip whose recipe reads side files leaves none of them behind when FFmpeg is
     //!    missing: error variant, entries in the target dir.
 
@@ -536,6 +606,11 @@ mod tests {
             (Clip::Mp4H264NoAudio, "mp4", Some("h264"), None, Some(true)),
             (Clip::Mp4Rich, "mp4", Some("h264"), Some("aac"), Some(true)),
             (Clip::Mp4Fragmented, "mp4", Some("h264"), Some("aac"), Some(true)),
+            (Clip::Mp4Hvc1Aac, "mp4", Some("hevc"), Some("aac"), Some(true)),
+            (Clip::Mp4Hev1Aac, "mp4", Some("hevc"), Some("aac"), Some(true)),
+            (Clip::Mp4Ac3ThenAac, "mp4", Some("h264"), Some("ac3"), Some(true)),
+            (Clip::MkvH264TenBit, "mkv", Some("h264"), Some("aac"), None),
+            (Clip::MkvH264Surround, "mkv", Some("h264"), Some("ac3"), None),
         ];
         for (clip, extension, video, audio, faststart) in recipes {
             let spec = clip.spec();
@@ -606,20 +681,20 @@ mod tests {
     }
 
     #[test]
-    fn only_the_fragmented_clip_is_fragmented_and_only_the_rich_clip_has_other_streams() {
+    fn only_the_fragmented_clip_is_fragmented_and_two_clips_have_other_streams() {
         for clip in Clip::ALL {
             let spec = clip.spec();
 
             assert_eq!(spec.fragmented, clip == Clip::Mp4Fragmented, "{clip:?}");
-            let expected: &[(&str, &str)] = if clip == Clip::Mp4Rich {
-                &[
+            let expected: &[(&str, &str)] = match clip {
+                Clip::Mp4Rich => &[
                     ("video", "mjpeg"),
                     ("audio", "aac"),
                     ("subtitle", "mov_text"),
                     ("data", "bin_data"),
-                ]
-            } else {
-                &[]
+                ],
+                Clip::Mp4Ac3ThenAac => &[("audio", "aac")],
+                _ => &[],
             };
             assert_eq!(spec.other_streams, expected, "{clip:?}");
         }

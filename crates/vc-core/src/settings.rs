@@ -128,17 +128,16 @@ impl Settings {
 
         // A value in the file is held to the same rules as one the UI sends, so the rest of the
         // app can rely on them whichever way the settings came in.
+        // Its warnings do not say what the value is: it may be a folder, which usually holds the
+        // account name, and warnings go to the log.
         let mut text_field = |key: &str, check: &dyn Fn(&str) -> Checked| match fields.get(key) {
             None | Some(Value::Null) => None,
-            Some(Value::String(text)) => check(text).unwrap_or_else(|problem| {
-                warnings.push(format!("`{key}`: {problem} Using the default."));
+            Some(Value::String(text)) => check(text).unwrap_or_else(|_| {
+                warnings.push(format!("`{key}` cannot be used; using the default."));
                 None
             }),
-            Some(other) => {
-                warnings.push(format!(
-                    "`{key}` is {}, not text; using the default.",
-                    quoted(other)
-                ));
+            Some(_) => {
+                warnings.push(format!("`{key}` is not text; using the default."));
                 None
             }
         };
@@ -356,6 +355,8 @@ mod tests {
     //! 32. A `version` of `u64::MAX` is read as a newer file: `settings`, the one warning says
     //!     "newer".
     //! 33. Text values from a file are trimmed: `settings`, `warnings`.
+    //! 34. A folder from the file is not repeated in a warning (issue #113): the one warning
+    //!     names the field and not the value.
 
     use super::*;
     use serde_json::json;
@@ -1014,6 +1015,24 @@ mod tests {
 
             assert!(message.contains(&quoted_as), "{message}");
             assert_eq!(message.contains('…'), quoted_as.contains('…'), "{message}");
+        }
+    }
+
+    #[test]
+    fn no_warning_repeats_a_folder_from_the_file() {
+        // Warnings go to the log, and a folder usually holds the account name.
+        for key in ["ffmpegDir", "outputDir"] {
+            for bad in [json!("alice/Videos"), json!(["/Users/alice/Videos"])] {
+                let mut file = full_json();
+                file[key] = bad;
+
+                let loaded = Settings::from_json(&file.to_string());
+
+                assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+                let warning = &loaded.warnings[0];
+                assert!(warning.contains(key), "{warning}");
+                assert!(!warning.contains("alice"), "{warning}");
+            }
         }
     }
 

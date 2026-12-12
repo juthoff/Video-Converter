@@ -54,7 +54,7 @@
  *
  * Cover (`find_cover` answers a picture beside the file; the cover belongs to the library
  * entry, not to the media model, so the completeness guard of 2 does not see it)
- * 16. For a file with a cover, the File group has a "Cover" row, besides its other six, whose
+ * 16. For a file with a cover, the File group has a "Cover" row, besides its other seven, whose
  *     value is the cover's file name (not its path) followed by "beside the file", and whose
  *     `<dd>` holds an `<img class="inspector-cover" alt="">` with the cover's asset URL, decoded
  *     off the main thread; selecting a file without a cover shows no Cover row and no such
@@ -80,6 +80,9 @@
  *     either, and of a chapter's title.
  * 22. The cut never leaves half of an emoji: one across it is left out whole, one that ends at
  *     it is kept: exact text of a tag's value.
+ * 25. The File group says what the backend left out of the file, each kind only when there is
+ *     some, in the singular for one, and has no such row when nothing was left out: value of
+ *     the "Left out" row.
  * 23. A file with 100,000 tags and one tag value of 1 MB shows 500 tags, the value cut off and
  *     "and 99,500 more": number of `dt` elements in the Tags group, length of the value, text of
  *     the paragraph.
@@ -309,6 +312,7 @@ const FULL: MediaInfo = {
   ],
   chapters: [OPENING, { start: 300, end: 6730.48, title: null }],
   mp4Layout: { faststart: true, fragmented: false },
+  leftOut: { streams: 1, chapters: 2, tags: 99_500, texts: 3 },
 } satisfies Filled<MediaInfo>;
 
 function bareStream(index: number, kind: StreamKind, codec: string | null): MediaStream {
@@ -499,6 +503,7 @@ describe("Inspector with every field of the media model", () => {
         ["Bit rate", "5.7 Mbit/s"],
         ["Fast start", "Yes"],
         ["Fragmented", "No"],
+        ["Left out", "1 stream, 2 chapters, 99,500 tags, part of 3 texts"],
       ]),
       group("Stream 0: Video", [
         ["Codec", "hevc (H.265, plays in Media Player when tagged hvc1)"],
@@ -650,6 +655,8 @@ describe("Inspector with every field of the media model", () => {
       : `${media.containerName} (${media.container})`;
   };
 
+  const leftOut = () => "1 stream, 2 chapters, 99,500 tags, part of 3 texts";
+
   const pictureSize = (_value: unknown, owner: object) => {
     const video = owner as VideoProps;
     return `${video.width} × ${video.height}`;
@@ -687,6 +694,10 @@ describe("Inspector with every field of the media model", () => {
     ["bitRate", fileRow("Bit rate", (value) => formatBitRate(value as number))],
     ["mp4Layout.faststart", fileRow("Fast start", yesNo)],
     ["mp4Layout.fragmented", fileRow("Fragmented", yesNo)],
+    ["leftOut.streams", fileRow("Left out", leftOut)],
+    ["leftOut.chapters", fileRow("Left out", leftOut)],
+    ["leftOut.tags", fileRow("Left out", leftOut)],
+    ["leftOut.texts", fileRow("Left out", leftOut)],
     ["streams[].index", heading],
     ["streams[].kind", heading],
     ["streams[].codec", streamRow("Codec", raw)],
@@ -841,6 +852,18 @@ describe("Inspector states", () => {
 });
 
 describe("Inspector leaving out", () => {
+  it.each([
+    [{ streams: 0, chapters: 0, tags: 1, texts: 0 }, "1 tag"],
+    [{ streams: 2, chapters: 1, tags: 0, texts: 1 }, "2 streams, 1 chapter, part of 1 text"],
+    [{ streams: 0, chapters: 0, tags: 1000, texts: 0 }, "1,000 tags"],
+  ])("says what was left out of a file: %j", async (leftOut, text) => {
+    backend.probeFile = () => Promise.resolve({ ...MINIMAL, leftOut });
+
+    const rows = groups(await inspect(CLIP))[0]?.rows ?? [];
+
+    expect(rows.find(([label]) => label === "Left out")?.[1]).toBe(text);
+  });
+
   it("leaves out unknown values, Tags, Chapters and the MP4 layout, but never a yes or no", async () => {
     const region = await inspect(CLIP);
 
@@ -1007,7 +1030,7 @@ describe("Inspector cover", () => {
 
     const rows = fileGroup(region).rows;
     expect(rows.map(([label]) => label).sort()).toEqual(
-      ["Container", "Duration", "Size", "Bit rate", "Fast start", "Fragmented", "Cover"].sort(),
+      ["Container", "Duration", "Size", "Bit rate", "Fast start", "Fragmented", "Left out", "Cover"].sort(),
     );
     const value = rows.find(([label]) => label === "Cover")?.[1];
     expect(value).toMatch(/cover\.webp.*beside the file/);

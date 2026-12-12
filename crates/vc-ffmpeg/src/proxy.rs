@@ -11,10 +11,11 @@ use vc_core::preview::{proxy_height, proxy_max_bytes, proxy_max_duration};
 
 use crate::cache;
 use crate::error::FfmpegError;
+use crate::input::{file_argument, input_arguments};
 use crate::job::{self, CancelToken, JobEnd, Priority};
 use crate::locate::Toolchain;
 use crate::progress;
-use crate::thumbnail::file_argument;
+use crate::run::Questions;
 
 /// The most memory, in bytes, that FFmpeg may ask for at once. The picture of an 8K video fits.
 const MAX_ALLOC: u32 = 256 * 1024 * 1024;
@@ -23,8 +24,8 @@ const MAX_ALLOC: u32 = 256 * 1024 * 1024;
 const PROXY_MAX_WIDTH: u32 = 2160;
 
 /// The filters that turn HDR or wide-gamut video into normal video (BT.709), if it needs any:
-/// the 8 bits of a proxy hold neither, and not every webview shows them right.
-fn to_normal_colors(video: Option<&VideoProps>, tone_mapping: bool) -> Option<String> {
+/// 8 bits hold neither, and not every webview shows them right.
+pub(crate) fn to_normal_colors(video: Option<&VideoProps>, tone_mapping: bool) -> Option<String> {
     let video = video?;
     match video.color_transfer.as_deref() {
         // `tonemap` works on light and not on its encoded form, hence a step before it and one
@@ -70,7 +71,7 @@ pub fn proxy_args(
     out: &Path,
     tone_mapping: bool,
 ) -> Result<Vec<String>, FfmpegError> {
-    let source = file_argument(source)?;
+    let source = input_arguments(source)?;
     let out = file_argument(out)?;
     let video = media.main_video();
     let audio = media.main_audio();
@@ -84,7 +85,7 @@ pub fn proxy_args(
     // `aresample` below makes the silence for a whole gap at once, which takes gigabytes for an
     // hour. With this much it fills about ten minutes of one, and the sound then comes too early.
     args.extend(["-max_alloc".to_owned(), MAX_ALLOC.to_string()]);
-    args.extend(["-i".to_owned(), source]);
+    args.extend(source);
     for stream in [video, audio].into_iter().flatten() {
         args.extend(["-map".to_owned(), format!("0:{}", stream.index)]);
     }
@@ -154,12 +155,18 @@ pub fn proxy_args(
     Ok(args)
 }
 
-/// The FFmpeg that makes a proxy.
+/// The FFmpeg that makes a proxy or an export.
 #[derive(Debug, Clone, Copy)]
 pub struct Ffmpeg<'a> {
     pub path: &'a Path,
     /// See [`crate::locate::Toolchain::tone_mapping`].
     pub tone_mapping: bool,
+    /// The ffprobe that checks a finished export. `None` checks nothing: only for tests whose
+    /// FFmpeg writes no real film. Taken from the [`Toolchain`], it is always there.
+    pub ffprobe: Option<&'a Path>,
+    /// Where the app keeps the short questions it asks, so that they end when it exits. `None`:
+    /// a list of their own.
+    pub questions: Option<&'a Questions>,
 }
 
 impl<'a> From<&'a Toolchain> for Ffmpeg<'a> {
@@ -167,6 +174,8 @@ impl<'a> From<&'a Toolchain> for Ffmpeg<'a> {
         Self {
             path: &toolchain.ffmpeg.path,
             tone_mapping: toolchain.tone_mapping,
+            ffprobe: Some(&toolchain.ffprobe.path),
+            questions: None,
         }
     }
 }
@@ -443,6 +452,7 @@ mod tests {
             tags: Vec::new(),
             chapters: Vec::new(),
             mp4_layout: None,
+            left_out: None,
         }
     }
 
@@ -501,6 +511,7 @@ mod tests {
             "-v", "error",
             "-y",
             "-max_alloc", "268435456",
+            "-protocol_whitelist", "file",
             "-i", &input,
             "-map", "0:0",
             "-map", "0:1",
@@ -567,6 +578,7 @@ mod tests {
             "-v", "error",
             "-y",
             "-max_alloc", "268435456",
+            "-protocol_whitelist", "file",
             "-i", &input,
             "-map", "0:0",
             "-sn",
@@ -612,6 +624,7 @@ mod tests {
             "-v", "error",
             "-y",
             "-max_alloc", "268435456",
+            "-protocol_whitelist", "file",
             "-i", &input,
             "-map", "0:0",
             "-sn",
@@ -958,6 +971,8 @@ echo '--end--' >> "$log"
             Ffmpeg {
                 path: program,
                 tone_mapping: false,
+                ffprobe: None,
+                questions: None,
             }
         }
 

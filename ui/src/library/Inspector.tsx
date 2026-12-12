@@ -1,5 +1,5 @@
 import { memo, type ReactElement, type ReactNode } from "react";
-import type { MediaInfo, MediaStream } from "../backend";
+import type { LeftOut, MediaInfo, MediaStream } from "../backend";
 import {
   formatBitRate,
   formatDuration,
@@ -52,6 +52,20 @@ function More({ count, max = MAX_ITEMS }: { count: number; max?: number }) {
   return <p className="inspector-more">and {rest} more</p>;
 }
 
+/** What the backend did not keep of a file that holds very much, as in "2 streams, 1,000 tags". */
+function leftOutText({ streams, chapters, tags, texts }: LeftOut): string {
+  const count = (number: number, noun: string, before = "") =>
+    number === 0
+      ? []
+      : [`${before}${number.toLocaleString("en-US")} ${noun}${number === 1 ? "" : "s"}`];
+  return [
+    ...count(streams, "stream"),
+    ...count(chapters, "chapter"),
+    ...count(tags, "tag"),
+    ...count(texts, "text", "part of "),
+  ].join(", ");
+}
+
 /** A label and its value. `null` is a value the file does not give: the row is left out. */
 type Property = [label: string, value: string | ReactElement | null];
 
@@ -95,6 +109,7 @@ function fileRows(media: MediaInfo): Property[] {
     ["Bit rate", media.bitRate === null ? null : formatBitRate(media.bitRate)],
     ["Fast start", media.mp4Layout === null ? null : yesNo(media.mp4Layout.faststart)],
     ["Fragmented", media.mp4Layout === null ? null : yesNo(media.mp4Layout.fragmented)],
+    ["Left out", media.leftOut === undefined ? null : leftOutText(media.leftOut)],
   ];
 }
 

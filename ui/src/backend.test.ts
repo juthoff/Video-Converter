@@ -101,12 +101,24 @@
  * 48. A Tauri function that throws instead of rejecting still makes the call reject (not throw)
  *     with a `BackendError`, for a command (`getAppInfo`), both pickers and `onFilesDropped`:
  *     whether the call throws, rejection value.
+ *
+ * Exports
+ * 49. `addExport` sends the path and the choices (none by default) to `add_export` and resolves
+ *     with the job; the other export commands send the job's id, and `moveExport` its place;
+ *     `availableEncoders` sends nothing and resolves with the names: arguments passed to
+ *     `invoke`, resolved value.
+ * 50. `onExports` hands on the list after a change and the progress of a job, and resolves with
+ *     one function that ends both subscriptions: events the handler receives, unlisten calls.
+ * 51. When the second subscription fails, the first is ended and the promise rejects with a
+ *     `BackendError`: unlisten calls, rejection value.
  */
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type DropEvent,
+  type ExportEvent,
+  type ExportJob,
   type ErrorKind,
   type ExpandedPaths,
   type FfmpegStatus,
@@ -116,7 +128,15 @@ import {
   type Settings,
   type ThumbnailEvent,
   assetUrl,
+  addExport,
+  availableEncoders,
+  cancelExport,
   cancelPreview,
+  listExports,
+  moveExport,
+  onExports,
+  removeExport,
+  retryExport,
   cancelThumbnails,
   expandPaths,
   findCover,
@@ -511,6 +531,14 @@ describe("ErrorKind", () => {
     expect(
       toBackendError({ kind, message: "FFmpeg could not finish the work.", detail: "x" }).kind,
     ).toBe("ffmpeg_failed");
+  });
+
+  it("includes media_timed_out, and a backend error of that kind passes through", () => {
+    const kind: ErrorKind = "media_timed_out";
+
+    expect(toBackendError({ kind, message: "Reading took too long.", detail: null }).kind).toBe(
+      "media_timed_out",
+    );
   });
 });
 
@@ -941,5 +969,93 @@ describe("a Tauri function that throws at once", () => {
       message: "window.__TAURI_INTERNALS__ is undefined",
       detail: null,
     });
+  });
+});
+
+describe("export commands", () => {
+  const JOB: ExportJob = {
+    id: 7,
+    source: FILM,
+    target: "/videos/film.mp4",
+    replace: false,
+    class: "remux",
+    lane: "remux",
+    state: "waiting",
+  };
+
+  it("sends the path and the choices to add_export and resolves with the job", async () => {
+    vi.mocked(invoke).mockResolvedValue(JOB);
+
+    await expect(addExport(FILM)).resolves.toEqual(JOB);
+    await addExport(FILM, { quality: 80, streams: { 1: "drop" } });
+
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ["add_export", { path: FILM, choices: {} }],
+      ["add_export", { path: FILM, choices: { quality: 80, streams: { 1: "drop" } } }],
+    ]);
+  });
+
+  it("sends the id of the job to the other commands", async () => {
+    vi.mocked(invoke).mockResolvedValue(undefined);
+
+    await cancelExport(7);
+    await retryExport(7);
+    await moveExport(7, 0);
+    await removeExport(7);
+    vi.mocked(invoke).mockResolvedValue([JOB]);
+    await expect(listExports()).resolves.toEqual([JOB]);
+    vi.mocked(invoke).mockResolvedValue(["libx264", "h264_videotoolbox"]);
+    await expect(availableEncoders()).resolves.toEqual(["libx264", "h264_videotoolbox"]);
+
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ["cancel_export", { id: 7 }],
+      ["retry_export", { id: 7 }],
+      ["move_export", { id: 7, to: 0 }],
+      ["remove_export", { id: 7 }],
+      ["list_exports", undefined],
+      ["available_encoders", undefined],
+    ]);
+  });
+});
+
+describe("onExports", () => {
+  type TauriHandler = (event: { event: string; id: number; payload: unknown }) => void;
+
+  beforeEach(() => {
+    vi.mocked(listen).mockReset();
+  });
+
+  it("hands on the list and the progress, and ends both subscriptions", async () => {
+    const handlers = new Map<string, TauriHandler>();
+    const unlisten = vi.fn();
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      handlers.set(String(event), handler as unknown as TauriHandler);
+      return unlisten;
+    });
+    const received: ExportEvent[] = [];
+
+    const stop = await onExports((event) => received.push(event));
+    const progress = { id: 7, fraction: 0.5, speed: 2, secondsLeft: 30 };
+    handlers.get("export://changed")?.({ event: "export://changed", id: 1, payload: [] });
+    handlers.get("export://progress")?.({ event: "export://progress", id: 2, payload: progress });
+    stop();
+
+    expect(received).toEqual([
+      { kind: "changed", jobs: [] },
+      { kind: "progress", progress },
+    ]);
+    expect(unlisten).toHaveBeenCalledTimes(2);
+  });
+
+  it("ends the first subscription and rejects when the second fails", async () => {
+    const unlisten = vi.fn();
+    vi.mocked(listen).mockResolvedValueOnce(unlisten).mockRejectedValueOnce("no events");
+
+    await expect(onExports(() => undefined)).rejects.toEqual({
+      kind: "internal",
+      message: "no events",
+      detail: null,
+    });
+    expect(unlisten).toHaveBeenCalledTimes(1);
   });
 });

@@ -62,6 +62,7 @@ const STAMP: &str = "12 34 \"/videos/film.mkv\"";
 fn probed(path: &Path) -> MediaInfo {
     let runner = SystemRunner {
         timeout: PROBE_TIMEOUT,
+        ..SystemRunner::default()
     };
     probe(Path::new(FFPROBE), &runner, path)
         .unwrap_or_else(|error| panic!("{path:?}: {error} ({:?})", error.detail()))
@@ -109,6 +110,8 @@ fn ffmpeg(tone_mapping: bool) -> Ffmpeg<'static> {
     Ffmpeg {
         path: Path::new(FFMPEG),
         tone_mapping,
+        ffprobe: None,
+        questions: None,
     }
 }
 

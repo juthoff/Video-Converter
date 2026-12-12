@@ -16,7 +16,10 @@ export type ErrorKind =
   | "ffmpeg_missing_encoder"
   | "ffmpeg_unusable"
   | "media_unreadable"
-  | "ffmpeg_failed";
+  | "media_timed_out"
+  | "cannot_convert"
+  | "ffmpeg_failed"
+  | "export_check_failed";
 
 /**
  * What every function of this module rejects with. Mirrors `CommandError` in
@@ -236,6 +239,18 @@ export interface MediaInfo {
   chapters: Chapter[];
   /** For MP4-family files only. */
   mp4Layout: Mp4Layout | null;
+  /** What the file holds beyond what is here. Not there for a normal file. */
+  leftOut?: LeftOut;
+}
+
+/** How much of a file is not in its `MediaInfo`. Mirrors `LeftOut` in `crates/vc-core/src/media.rs`. */
+export interface LeftOut {
+  streams: number;
+  chapters: number;
+  /** Of the container and of the streams that are kept. */
+  tags: number;
+  /** The texts that are kept in part. */
+  texts: number;
 }
 
 /** Mirrors `Expanded` in `src-tauri/src/import.rs`. */
@@ -478,6 +493,128 @@ export async function onProxy(handler: (event: ProxyEvent) => void): Promise<() 
     return () => stops.forEach((stop) => stop());
   } catch (error) {
     // Part of a subscription is none: nobody would ever end what was started.
+    stops.forEach((stop) => stop());
+    throw toBackendError(error);
+  }
+}
+
+/** What to do with one stream. Mirrors `StreamChoice` in `crates/vc-core/src/export.rs`. */
+export type StreamChoice = "copy" | "encode" | "drop";
+
+/**
+ * What the user wants other than the planner; everything left out is the planner's choice.
+ * Mirrors `Choices` in `crates/vc-core/src/export.rs`. Keys are stream numbers.
+ */
+export interface Choices {
+  streams?: Record<number, StreamChoice>;
+  defaultAudio?: number | null;
+  languages?: Record<number, string>;
+  videoCodec?: "h264" | "hevc" | null;
+  encoder?: string | null;
+  /** From 0 to 100. */
+  quality?: number | null;
+  maxHeight?: number | null;
+  audioKbps?: number | null;
+}
+
+/** How much work an export is. Mirrors `Class` in `crates/vc-core/src/export.rs`. */
+export type ExportClass = "nothing" | "remux" | "audio_transcode" | "full_transcode";
+
+/** Where an export is. Mirrors `JobState` in `crates/vc-core/src/queue.rs`. */
+export type JobState =
+  | { state: "waiting" }
+  | { state: "running" }
+  /** Done means the file passed its check: Media Player plays it. `warnings` is what it still says. */
+  | { state: "done"; path: string; note: string | null; warnings: string[] }
+  | { state: "failed"; kind: ErrorKind; message: string; detail: string | null }
+  | { state: "cancelled" };
+
+/** One export. Mirrors `Job` in `crates/vc-core/src/queue.rs`. */
+export type ExportJob = {
+  id: number;
+  source: string;
+  target: string;
+  replace: boolean;
+  class: ExportClass;
+  lane: "encode" | "remux";
+} & JobState;
+
+/** How far a running export is. Mirrors `ExportProgress` in `src-tauri/src/exports.rs`. */
+export interface ExportProgress {
+  id: number;
+  /** From 0 to 1, while it is known. */
+  fraction: number | null;
+  /** How many times as fast as the film plays. */
+  speed: number | null;
+  secondsLeft: number | null;
+}
+
+/**
+ * Adds the export of the file at `path` to the queue. The backend reads and plans the file
+ * again, and puts the export beside it as `<name>.mp4`, or with a number when that is taken.
+ */
+export function addExport(path: string, choices: Choices = {}): Promise<ExportJob> {
+  return call<ExportJob>("add_export", { path, choices });
+}
+
+/**
+ * The FFmpeg names of the video encoders that work on this computer: `libx264` always, `libx265`
+ * when FFmpeg has it, and the hardware encoders that passed a test encode. The first call after
+ * the start may wait for that test.
+ */
+export function availableEncoders(): Promise<string[]> {
+  return call<string[]>("available_encoders");
+}
+
+export function listExports(): Promise<ExportJob[]> {
+  return call<ExportJob[]>("list_exports");
+}
+
+/** Stops an export; one that runs leaves nothing behind. */
+export function cancelExport(id: number): Promise<void> {
+  return call<void>("cancel_export", { id });
+}
+
+/** Lets an export that failed or was cancelled wait again, at the end. */
+export function retryExport(id: number): Promise<void> {
+  return call<void>("retry_export", { id });
+}
+
+/** Moves an export to place `to` of the queue, counted from 0. */
+export function moveExport(id: number, to: number): Promise<void> {
+  return call<void>("move_export", { id, to });
+}
+
+/** Takes an export off the list, unless it runs. */
+export function removeExport(id: number): Promise<void> {
+  return call<void>("remove_export", { id });
+}
+
+/** News about the exports: the whole list after a change, or how far one is. */
+export type ExportEvent =
+  | { kind: "changed"; jobs: ExportJob[] }
+  | { kind: "progress"; progress: ExportProgress };
+
+/**
+ * Calls `handler` with the list of exports after every change, and with the progress of each
+ * running one at least once a second. Resolves with the function that ends the subscription.
+ */
+export async function onExports(handler: (event: ExportEvent) => void): Promise<() => void> {
+  const stops: (() => void)[] = [];
+  try {
+    // The event names are `CHANGED_EVENT` and `PROGRESS_EVENT` in `src-tauri/src/exports.rs`.
+    stops.push(
+      await listen<ExportJob[]>("export://changed", ({ payload }) => {
+        handler({ kind: "changed", jobs: payload });
+      }),
+    );
+    stops.push(
+      await listen<ExportProgress>("export://progress", ({ payload }) => {
+        handler({ kind: "progress", progress: payload });
+      }),
+    );
+    return () => stops.forEach((stop) => stop());
+  } catch (error) {
     stops.forEach((stop) => stop());
     throw toBackendError(error);
   }

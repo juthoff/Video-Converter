@@ -81,7 +81,10 @@ export interface Library {
   opened: string | null;
   /** Opens the entry with this path in the Editor and selects it. Not listed: nothing changes. */
   open(path: string): void;
-  /** Adds files, and the video files in folders. Resolves when they are listed, not when read. */
+  /**
+   * Adds files, and the video files in folders. Resolves when they are listed, not when read. A
+   * file that is listed already stays as it is, unless it could not be read: then it is read again.
+   */
   add(paths: string[]): Promise<void>;
   remove(path: string): void;
   clear(): void;
@@ -117,6 +120,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const waiting = useRef<string[]>([]);
   const running = useRef(0);
   const nextTicket = useRef(0);
+  // The listed paths that could not be read. Adding one of them again reads it again.
+  const failed = useRef(new Set<string>());
 
   // The paths whose thumbnails were asked for and have neither arrived nor failed: the ones
   // there is still something to cancel for.
@@ -183,6 +188,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     (path: string, ticket: number, result: Pick<LibraryEntry, "status" | "media" | "error">) => {
       if (listed.current.get(path) !== ticket) return;
       change(path, result);
+      if (result.status === "failed") failed.current.add(path);
       if (result.media === null) return;
       // Every file that was read may have a cover beside it, music included.
       const { full, small } = coverBeside(path);
@@ -281,9 +287,14 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       }
       const added: LibraryEntry[] = [];
       for (const path of expanded.files) {
-        if (listed.current.has(path)) continue;
+        const again = failed.current.delete(path);
+        if (listed.current.has(path) && !again) continue;
         listed.current.set(path, nextTicket.current++);
         waiting.current.push(path);
+        if (again) {
+          change(path, { status: "probing", error: null });
+          continue;
+        }
         added.push({
           path,
           name: fileName(path),
@@ -311,11 +322,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       }
       readNext();
     },
-    [readNext, reportError],
+    [change, readNext, reportError],
   );
 
   const remove = useCallback((path: string) => {
     listed.current.delete(path);
+    failed.current.delete(path);
     covers.current.delete(folderOf(path));
     // Added again before the frame, the path would get the old answer.
     changes.current.delete(path);
@@ -341,6 +353,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const clear = useCallback(() => {
     listed.current.clear();
+    failed.current.clear();
     covers.current.clear();
     changes.current.clear();
     waiting.current = [];
