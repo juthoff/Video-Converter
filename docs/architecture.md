@@ -132,6 +132,14 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    file again: the queue never takes a plan from the UI. A failed job keeps what FFmpeg said, in
    the job and in `<log folder>/jobs/export-<id>.log`.
 
+   The Export view asks `plan_export` for the plan and the suggested target whenever a choice
+   changes; that adds nothing. An export goes to the suggested target (numbered when the name is
+   taken) unless the user names another in the Save dialog, which `pick_output` opens from Rust.
+   That name is kept for that file in `src-tauri/src/picked.rs`, and `add_export` takes it once
+   under the lock, replacing a file there because the dialog asked. A target the webview makes
+   up, or one picked for another file, is refused. The export checks once more that it does not
+   replace its source, by file identity.
+
    "Done" means "will play" (ADR 0004). Before a finished file gets its name, ffprobe reads it
    and `vc_core::export::check_export` checks it: Media Player's verdict, faststart, and its
    length against the film's (within a second, or a thousandth of a long film, at most 5 s). A file that fails
@@ -481,6 +489,10 @@ Two rules keep a bad file from costing the user their settings:
   limit is out of range. Nothing is stored then. A value in the file that breaks one of these
   rules is treated like a field of the wrong kind, so the rest of the app can rely on them
   however the settings came in.
+- **The webview cannot name the folder for exports.** `update_settings` keeps or clears
+  `outputDir` but rejects another one with `invalid_argument`; only `pick_output_folder`, which
+  opens the folder dialog from Rust, sets it (#59). Otherwise a taken-over webview could make
+  the app write wherever it likes. The FFmpeg folder is still taken from the settings (#59).
 
 On Windows the FFmpeg folder must be on a drive letter (`C:\…`). A network path
 (`\\server\share`) is refused there, because the app starts programs from that folder and such a

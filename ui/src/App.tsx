@@ -9,6 +9,7 @@ import {
   toBackendError,
 } from "./backend";
 import { ErrorBanner, ErrorProvider, useReportError } from "./errors";
+import { ExportProvider } from "./export/ExportProvider";
 import { FfmpegNotice } from "./FfmpegNotice";
 import { DropZone } from "./library/DropZone";
 import { LibraryProvider } from "./library/LibraryProvider";
@@ -200,9 +201,11 @@ function Shell() {
 export function App() {
   return (
     <ErrorProvider>
-      {/* Above the views, so that the list outlives a switch between them. */}
+      {/* Above the views, so that the list and the export choices outlive a switch between them. */}
       <LibraryProvider>
-        <Shell />
+        <ExportProvider>
+          <Shell />
+        </ExportProvider>
       </LibraryProvider>
     </ErrorProvider>
   );

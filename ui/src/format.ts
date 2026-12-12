@@ -36,6 +36,7 @@ const CODEC_LABELS: Record<string, string> = {
   opus: "Opus",
   flac: "FLAC",
   truehd: "TrueHD",
+  subrip: "SubRip",
 };
 
 /** A codec as people write it. A name not known here is shown in capitals. */

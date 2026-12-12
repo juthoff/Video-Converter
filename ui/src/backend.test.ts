@@ -103,8 +103,10 @@
  *     whether the call throws, rejection value.
  *
  * Exports
- * 49. `addExport` sends the path and the choices (none by default) to `add_export` and resolves
- *     with the job; the other export commands send the job's id, and `moveExport` its place;
+ * 49. `addExport` sends the path, the choices (none by default) and the picked target (`null`
+ *     by default) to `add_export` and resolves with the job; `planExport` sends the path and the
+ *     choices and resolves with the preview; `pickOutput` sends the path and `pickOutputFolder`
+ *     nothing, and both resolve with the answer or `null`; the other export commands send the job's id, and `moveExport` its place;
  *     `availableEncoders` sends nothing and resolves with the names: arguments passed to
  *     `invoke`, resolved value.
  * 50. `onExports` hands on the list after a change and the progress of a job, and resolves with
@@ -119,6 +121,7 @@ import {
   type DropEvent,
   type ExportEvent,
   type ExportJob,
+  type ExportPreview,
   type ErrorKind,
   type ExpandedPaths,
   type FfmpegStatus,
@@ -135,6 +138,9 @@ import {
   listExports,
   moveExport,
   onExports,
+  pickOutput,
+  pickOutputFolder,
+  planExport,
   removeExport,
   retryExport,
   cancelThumbnails,
@@ -988,10 +994,41 @@ describe("export commands", () => {
 
     await expect(addExport(FILM)).resolves.toEqual(JOB);
     await addExport(FILM, { quality: 80, streams: { 1: "drop" } });
+    await addExport(FILM, {}, "/videos/Picked.mp4");
 
     expect(vi.mocked(invoke).mock.calls).toEqual([
-      ["add_export", { path: FILM, choices: {} }],
-      ["add_export", { path: FILM, choices: { quality: 80, streams: { 1: "drop" } } }],
+      ["add_export", { path: FILM, choices: {}, target: null }],
+      ["add_export", { path: FILM, choices: { quality: 80, streams: { 1: "drop" } }, target: null }],
+      ["add_export", { path: FILM, choices: {}, target: "/videos/Picked.mp4" }],
+    ]);
+  });
+
+  it("plans without adding, and picks a name or the folder in Rust's dialogs", async () => {
+    const preview: ExportPreview = {
+      plan: {
+        class: "remux",
+        streams: [{ stream: 0, action: { type: "copy" }, isDefault: true, language: null }],
+        addSilence: false,
+        estimate: 3,
+        brokenBy: [],
+      },
+      target: "/videos/film.mp4",
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(preview);
+    vi.mocked(invoke).mockResolvedValueOnce("/videos/Picked.mp4");
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+
+    await expect(planExport(FILM, { quality: 80 })).resolves.toEqual(preview);
+    await expect(pickOutput(FILM)).resolves.toBe("/videos/Picked.mp4");
+    await expect(pickOutput(FILM)).resolves.toBeNull();
+    await expect(pickOutputFolder()).resolves.toBeNull();
+
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ["plan_export", { path: FILM, choices: { quality: 80 } }],
+      ["pick_output", { path: FILM }],
+      ["pick_output", { path: FILM }],
+      ["pick_output_folder", undefined],
     ]);
   });
 

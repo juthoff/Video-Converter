@@ -504,15 +504,11 @@ fn failed(reason: &str) -> FfmpegError {
 }
 
 /// Refuses a target that would replace the source.
-// INVARIANT: a source is never written to (ADR 0006), also not under another name that leads to
-// it. A rename replaces the entry and never writes into what it led to, so only the target
-// itself counts.
+// INVARIANT: a source is never written to or replaced (ADR 0006), also not under another name
+// that leads to it: a link, another letter case on a file system that ignores case, or a hard
+// link, whose entry the user would not expect to lose either.
 fn check_not_source(source: &Path, target: &Target) -> io::Result<()> {
-    let same = match (fs::canonicalize(source), fs::canonicalize(&target.path)) {
-        (Ok(one), Ok(other)) => one == other,
-        // One that is not there is not the other.
-        _ => false,
-    };
+    let same = same_file(source, &target.path);
     if target.replace && same {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -520,6 +516,27 @@ fn check_not_source(source: &Path, target: &Target) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Whether `one` and `other` are the same file. One that is not there is not the other.
+#[cfg(unix)]
+fn same_file(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(one), fs::metadata(other)) {
+        (Ok(one), Ok(other)) => (one.dev(), one.ino()) == (other.dev(), other.ino()),
+        _ => false,
+    }
+}
+
+/// Whether `one` and `other` are the same file. One that is not there is not the other.
+// EXTERNAL: Windows' canonical form is the name on disk (GetFinalPathNameByHandle), in its own
+// letter case; a hard link there keeps its own name and is not caught.
+#[cfg(not(unix))]
+fn same_file(one: &Path, other: &Path) -> bool {
+    match (fs::canonicalize(one), fs::canonicalize(other)) {
+        (Ok(one), Ok(other)) => one == other,
+        _ => false,
+    }
 }
 
 /// How many names are tried before giving up.
@@ -622,7 +639,8 @@ mod tests {
     //! 13. It is replaced when the user said so: returned path, contents.
     //! 14. A failing FFmpeg, one that writes nothing, and a cancelled one leave nothing, and what
     //!     was there stays: result, files.
-    //! 15. A source is never replaced, also not through a link to it: error variant, contents.
+    //! 15. A source is never replaced, also not through a link to it, nor under another letter
+    //!     case or a hard link: error variant, contents.
     //! 16. A cancelled token runs nothing: result, files.
     //! 17. Four exports to the same name at once all get one of their own: files.
     //! 18. An FFmpeg that goes on well past the length of the film is stopped and has failed,
@@ -1406,6 +1424,30 @@ mod tests {
             assert!(matches!(error, FfmpegError::Io { .. }), "{error:?}");
             assert_eq!(fs::read_to_string(fake.source()).unwrap(), "source");
             assert_eq!(fake.files(), ["film.mp4: source"]);
+        }
+
+        #[test]
+        fn a_source_is_never_replaced_under_another_spelling_or_name() {
+            let fake = Fake::new(WRITES);
+            let source = fake.out("Film.mp4");
+            fs::write(&source, "source").unwrap();
+            let alias = fake.out("film.MP4");
+            // A folder that tells letter cases apart has no second spelling: a hard link stands
+            // in for one (also a name that leads to the source).
+            if !alias.exists() {
+                fs::hard_link(&source, &alias).unwrap();
+            }
+            let target = Target {
+                path: alias,
+                replace: true,
+            };
+
+            let error = fake
+                .export_from(&source, &target, &CancelToken::default(), &mut |_| {})
+                .unwrap_err();
+
+            assert!(matches!(error, FfmpegError::Io { .. }), "{error:?}");
+            assert_eq!(fs::read_to_string(&source).unwrap(), "source");
         }
 
         #[test]

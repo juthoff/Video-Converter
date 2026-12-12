@@ -120,7 +120,10 @@ export interface Settings {
    * carries its own FFmpeg ignores it; `FfmpegStatus.source` says which copy is in use.
    */
   ffmpegDir: string | null;
-  /** The default folder for exports. Not set: next to the source file. */
+  /**
+   * The default folder for exports. Not set: next to the source file. `updateSettings` keeps or
+   * clears it but cannot name another; `pickOutputFolder` does that.
+   */
   outputDir: string | null;
   /** An FFmpeg encoder name such as `h264_videotoolbox`. Not set: the app chooses. */
   preferredVideoEncoder: string | null;
@@ -520,6 +523,92 @@ export interface Choices {
 /** How much work an export is. Mirrors `Class` in `crates/vc-core/src/export.rs`. */
 export type ExportClass = "nothing" | "remux" | "audio_transcode" | "full_transcode";
 
+/** How a video stream is encoded. Mirrors `VideoEncode` in `crates/vc-core/src/export.rs`. */
+export interface VideoEncode {
+  codec: "h264" | "hevc";
+  /** The FFmpeg name of the encoder. */
+  encoder: string;
+  /** From 0 to 100. */
+  quality: number;
+  tenBit: boolean;
+  /** HDR is tone-mapped to normal colours. */
+  normalColors: boolean;
+  /** Scaled down to this height, if set. */
+  height: number | null;
+}
+
+/** What an export does with one stream. Mirrors `Action` in `crates/vc-core/src/export.rs`. */
+export type ExportAction =
+  | { type: "copy" }
+  | ({ type: "encode_video" } & VideoEncode)
+  | { type: "encode_audio"; kbps: number; channels: number }
+  | { type: "encode_subtitle" }
+  | { type: "drop"; reason: string };
+
+/** Mirrors `StreamPlan` in `crates/vc-core/src/export.rs`. */
+export interface StreamPlan {
+  /** The stream's number in the file. */
+  stream: number;
+  action: ExportAction;
+  isDefault: boolean;
+  language: string | null;
+}
+
+/** A choice of the user that keeps the result from playing. Mirrors `Broken`. */
+export interface Broken {
+  /** The stream the choice is about. */
+  stream: number;
+  /**
+   * The rule of Media Player's `verdict.go` it breaks. `null` when Media Player lists the file
+   * but the devices it plays on cannot decode it.
+   */
+  rule: string | null;
+  /** A sentence for the user that names the choice. */
+  message: string;
+}
+
+/** Mirrors `ExportPlan` in `crates/vc-core/src/export.rs`. */
+export interface ExportPlan {
+  class: ExportClass;
+  /** One for each stream of the file, in its order. */
+  streams: StreamPlan[];
+  /** A silent audio track is added, because Media Player plays no file without one. */
+  addSilence: boolean;
+  /** Roughly how long it takes, in seconds. `null` when the length of the file is not known. */
+  estimate: number | null;
+  /** Empty when Media Player will play the result. */
+  brokenBy: Broken[];
+}
+
+/** What the export of a file would do. Mirrors `ExportPreview` in `src-tauri/src/lib.rs`. */
+export interface ExportPreview {
+  plan: ExportPlan;
+  /** Where it goes unless a name is picked. A number is added when the name is taken. */
+  target: string;
+}
+
+/** Plans the export of the file at `path` as `choices` say, without adding it to the queue. */
+export function planExport(path: string, choices: Choices): Promise<ExportPreview> {
+  return call<ExportPreview>("plan_export", { path, choices });
+}
+
+/**
+ * Lets the user name the export of the file at `path` in the system's Save dialog, which asks
+ * before it replaces a file. Resolves with the name, which `addExport` then takes once, or with
+ * `null` when the user cancelled.
+ */
+export function pickOutput(path: string): Promise<string | null> {
+  return call<string | null>("pick_output", { path });
+}
+
+/**
+ * Lets the user choose the folder exports go to in the system's dialog. Resolves with the
+ * stored settings, or `null` when the user cancelled. `updateSettings` cannot set that folder.
+ */
+export function pickOutputFolder(): Promise<Settings | null> {
+  return call<Settings | null>("pick_output_folder");
+}
+
 /** Where an export is. Mirrors `JobState` in `crates/vc-core/src/queue.rs`. */
 export type JobState =
   | { state: "waiting" }
@@ -551,10 +640,15 @@ export interface ExportProgress {
 
 /**
  * Adds the export of the file at `path` to the queue. The backend reads and plans the file
- * again, and puts the export beside it as `<name>.mp4`, or with a number when that is taken.
+ * again. The export goes to `target`, a name from `pickOutput`, or else beside the file (or into
+ * the folder from the settings) as `<name>.mp4`, with a number when that is taken.
  */
-export function addExport(path: string, choices: Choices = {}): Promise<ExportJob> {
-  return call<ExportJob>("add_export", { path, choices });
+export function addExport(
+  path: string,
+  choices: Choices = {},
+  target: string | null = null,
+): Promise<ExportJob> {
+  return call<ExportJob>("add_export", { path, choices, target });
 }
 
 /**
