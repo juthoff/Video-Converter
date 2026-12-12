@@ -587,6 +587,8 @@ export interface ExportPlan {
   estimate: number | null;
   /** Empty when Media Player will play the result. */
   brokenBy: Broken[];
+  /** One sentence on why the export has its class. */
+  reason: string;
 }
 
 /** What the export of a file would do. Mirrors `ExportPreview` in `src-tauri/src/lib.rs`. */

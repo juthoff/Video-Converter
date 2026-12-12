@@ -11,10 +11,18 @@ import {
 import { flushSync } from "react-dom";
 import { showView } from "../route";
 import { Inspector } from "../library/Inspector";
-import { hasBackend, type ImportLimits, pickFiles, pickFolders } from "../backend";
+import {
+  addExport,
+  type ExportClass,
+  hasBackend,
+  type ImportLimits,
+  pickFiles,
+  pickFolders,
+  toBackendError,
+} from "../backend";
 import { useReportError } from "../errors";
 import { formatDuration, mainCodecs } from "../format";
-import { type LibraryEntry, useLibrary } from "../library/LibraryProvider";
+import { type Assessment, type LibraryEntry, useLibrary } from "../library/LibraryProvider";
 import { useRowWindow } from "../library/rowWindow";
 import { Placeholder } from "./Placeholder";
 
@@ -54,6 +62,50 @@ export function limitNotes(limits: ImportLimits | null): string[] {
     notes.push(`${count(limits.unreadable)} folders could not be read to their end.`);
   }
   return notes;
+}
+
+/** The words of each badge, and the sign before it, which a screen reader does not read. */
+// As in `docs/design/ui.md`, "Library".
+const BADGES: Record<ExportClass, { words: string; sign: string }> = {
+  nothing: { words: "Plays as is", sign: "✓" },
+  remux: { words: "Remux", sign: "●" },
+  audio_transcode: { words: "Audio convert", sign: "●" },
+  full_transcode: { words: "Full convert", sign: "●" },
+};
+
+/** What Media Player makes of a file, as a badge. Nothing while that is not known. */
+function Badge({ assessment }: { assessment: Assessment | null }) {
+  if (assessment === null) return null;
+  const { words, sign, why, tone } =
+    "cannot" in assessment
+      ? { words: "Cannot convert", sign: "✕", why: assessment.cannot, tone: "cannot" }
+      : { ...BADGES[assessment.class], why: assessment.reason, tone: assessment.class };
+  return (
+    <span className={`badge badge-${tone}`} title={why}>
+      <span aria-hidden="true">{`${sign} `}</span>
+      {words}
+    </span>
+  );
+}
+
+/** The paths of the entries an export would change: known to need work, and to be able to. */
+export function toConvert(entries: LibraryEntry[]): string[] {
+  return entries
+    .filter(
+      ({ assessment }) =>
+        assessment !== null && "class" in assessment && assessment.class !== "nothing",
+    )
+    .map((entry) => entry.path);
+}
+
+/** What "Convert all" did, in one sentence. */
+function queuedNote(added: number, refused: string[]): string {
+  const files = (count: number) => `${count} file${count === 1 ? "" : "s"}`;
+  if (refused.length === 0) {
+    return `${files(added)} ${added === 1 ? "was" : "were"} added to the queue.`;
+  }
+  const verb = refused.length === 1 ? "was" : "were";
+  return `${files(refused.length)} ${verb} not added to the queue: ${refused[0]}`;
 }
 
 /**
@@ -143,6 +195,9 @@ const Row = memo(function Row({
       <td>{formatDuration(entry.media?.duration ?? null)}</td>
       <td title={text}>{text}</td>
       <td>
+        <Badge assessment={entry.assessment} />
+      </td>
+      <td>
         {/* Every row has this button; the label says which file it removes. */}
         <button
           type="button"
@@ -161,7 +216,7 @@ const Row = memo(function Row({
 function Gap({ rows }: { rows: number }) {
   return (
     <tr className="library-gap" aria-hidden="true" style={{ height: rows * ROW_HEIGHT }}>
-      <td colSpan={4} />
+      <td colSpan={5} />
     </tr>
   );
 }
@@ -184,6 +239,11 @@ export function Library() {
   const empty = entries.length === 0;
   // A search that stopped early may have found nothing: its note can be cleared all the same.
   const clearable = backend && (!empty || notes.length > 0);
+  const convertible = toConvert(entries);
+  // What the last "Convert all" did, while it is news; and whether one is under way.
+  const [queued, setQueued] = useState<string | null>(null);
+  const [converting, setConverting] = useState(false);
+  const canConvert = backend && !converting && convertible.length > 0;
 
   const addFiles = useRef<HTMLButtonElement>(null);
   // What `removeRow` needs of the latest render, read when it runs, so that it keeps its
@@ -192,6 +252,28 @@ export function Library() {
   useLayoutEffect(() => {
     latest.current = { entries, selected };
   });
+
+  /** Puts every file that needs work in the queue, one after the other, as the list has them. */
+  const convertAll = async () => {
+    if (!canConvert) return;
+    setConverting(true);
+    setQueued(null);
+    let added = 0;
+    const refused: string[] = [];
+    // One at a time: the queue refuses past its limit, and the refusals are counted.
+    for (const path of convertible) {
+      // Removed, or cleared, while the files before it were added.
+      if (!latest.current.entries.some((entry) => entry.path === path)) continue;
+      try {
+        await addExport(path);
+        added += 1;
+      } catch (error) {
+        refused.push(toBackendError(error).message);
+      }
+    }
+    setQueued(queuedNote(added, refused));
+    setConverting(false);
+  };
 
   /**
    * Removes the file at `path`. In place of a removed selected file its neighbour is selected,
@@ -332,10 +414,15 @@ export function Library() {
           type="button"
           aria-disabled={!clearable}
           onClick={() => {
-            if (clearable) clear();
+            if (!clearable) return;
+            setQueued(null);
+            clear();
           }}
         >
           Clear
+        </button>
+        <button type="button" aria-disabled={!canConvert} onClick={() => void convertAll()}>
+          {`Convert all (${convertible.length})`}
         </button>
         {searching && (
           <button
@@ -356,10 +443,11 @@ export function Library() {
           part, and only what changed is read out. */}
       <p className="visually-hidden" role="status" aria-atomic="false">
         {status !== "" && <span>{status}</span>}
+        {queued !== null && <span>{` ${queued}`}</span>}
         {/* A new element for each file: a change of text alone is not read out everywhere. */}
         {current !== undefined && <span key={current.path}>{` ${current.name} selected.`}</span>}
       </p>
-      {notes.map((note) => (
+      {[...notes, ...(queued === null ? [] : [queued])].map((note) => (
         <p className="library-note" key={note}>
           {note}
         </p>
@@ -385,6 +473,7 @@ export function Library() {
                   <th scope="col">Name</th>
                   <th scope="col">Duration</th>
                   <th scope="col">Contents</th>
+                  <th scope="col">Status</th>
                   <th scope="col" />
                 </tr>
               </thead>

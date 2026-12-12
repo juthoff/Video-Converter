@@ -2,9 +2,10 @@
  * Scenarios and the attributes they check (the Export view inside ErrorProvider,
  * LibraryProvider and ExportProvider, with the backend and Tauri's `listen` faked; files are
  * added and selected through `useLibrary()`; `plan_export` answers with `nextPlan`, or with
- * `brokenPlan` when the AC-3 track is to be copied):
+ * `brokenPlan` when the AC-3 track is to be copied; the library plans each file it read once for
+ * its badge (issue #20), so the view's own calls are those after the file was read):
  * 1. With no file selected or opened the view keeps its placeholder and plans nothing: summary
- *    text, calls to `plan_export`.
+ *    text, the view's calls to `plan_export`, and no more than the library's one in all.
  * 2. With a file selected it plans it with no choices and shows its name, a row per stream with
  *    what happens to it, where it goes, what is done, the estimate and that it will play:
  *    level-2 heading, arguments of `plan_export`, list items of "Streams", value of the
@@ -181,6 +182,7 @@ const REMUX: ExportPlan = {
   addSilence: false,
   estimate: 40,
   brokenBy: [],
+  reason: "Media Player does not play AC-3 audio.",
 };
 
 const FULL: ExportPlan = {
@@ -237,6 +239,9 @@ async function renderExport({ select = true }: { select?: boolean } = {}) {
     await library().add([FILM]);
   });
   await waitFor(() => expect(library().entries.map((entry) => entry.status)).toEqual(["ready"]));
+  // The library plans each file it read once, for its badge (issue #20); what the view plans
+  // comes after.
+  libraryPlans = calls("plan_export").length;
   if (select) act(() => library().select(FILM));
   return { show: (shown: boolean) => rendered.rerender(view(shown)) };
 }
@@ -246,6 +251,14 @@ function calls(command: string) {
     .mocked(invoke)
     .mock.calls.filter(([name]) => name === command)
     .map(([, args]) => args);
+}
+
+/** How many `plan_export` calls the library made before the file was selected. */
+let libraryPlans = 0;
+
+/** The arguments of the `plan_export` calls made since the file was read: the view's own. */
+function viewPlans() {
+  return calls("plan_export").slice(libraryPlans);
 }
 
 /** The text of the summary line once the plan is in. */
@@ -267,6 +280,7 @@ function saveTo() {
 
 beforeEach(() => {
   latest = null;
+  libraryPlans = 0;
   backend.nextPlan = REMUX;
   backend.planError = null;
   backend.addError = null;
@@ -279,7 +293,9 @@ describe("Export", () => {
     await renderExport({ select: false });
 
     expect(screen.getByText(SUMMARY)).toBeInTheDocument();
-    expect(calls("plan_export")).toEqual([]);
+    expect(viewPlans()).toEqual([]);
+    // At most the library's one plan of the file it read, never one of the view's.
+    expect(calls("plan_export").length).toBeLessThanOrEqual(1);
   });
 
   it("plans the selected file with no choices and shows what the export does", async () => {
@@ -287,7 +303,7 @@ describe("Export", () => {
 
     expect(await screen.findByText("Media Player will play this file.")).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 2, name: "Film.mkv" })).toBeInTheDocument();
-    expect(calls("plan_export")).toEqual([{ path: FILM, choices: {} }]);
+    expect(viewPlans()).toEqual([{ path: FILM, choices: {} }]);
     const rows = within(screen.getByRole("list", { name: "Streams" })).getAllByRole("listitem");
     expect(rows.map((row) => row.textContent)).toEqual([
       expect.stringContaining("H.264, copied without loss"),

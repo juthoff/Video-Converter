@@ -5,7 +5,7 @@
  * 1. `add` expands the given paths (with a search id), lists every file as "probing" in the
  *    order the backend returned, and each becomes "ready" with its media: arguments of
  *    `expand_paths`, each entry's `path`, `name`, `status`, `media`, `error`, `thumbnails`,
- *    `cover`.
+ *    `cover`, `assessment`.
  * 2. A path already in the list is ignored and its entry left as it was: entries, the kept
  *    entry's `media` (same object), number of `probe_file` calls for it.
  * 3. `add([])` does nothing and runs no command: calls to `invoke`, entries.
@@ -164,6 +164,25 @@
  *     entries' paths, paths of the `probe_file` calls, `limits`.
  * 63. `clear()` stops the searches still running: arguments of the `stop_search` calls.
  *
+ * Assessment: what Media Player makes of a file (issue #20; `plan_export` answers only when a
+ * test says so)
+ * 64. A new entry has no assessment, and keeps none while its plan has not answered: `assessment`
+ *     is null (pinned by the whole entries of 1, 4, 14 and 15 too).
+ * 65. Once a file was read, and not before, it is planned once with no choices, each file for
+ *     itself: arguments of the `plan_export` calls, in order.
+ * 66. The plan's class and reason become the entry's assessment; the other entries keep none:
+ *     every entry's `assessment`.
+ * 67. A plan refused with "cannot_convert" makes the assessment say why, and raises no alert:
+ *     `assessment`, role `alert`.
+ * 68. Any other refusal goes to the error banner and leaves the assessment null: role `alert` and
+ *     its text, `assessment`.
+ * 69. A file that could not be read is never planned: calls to `plan_export`, `assessment`.
+ * 70. A plan that answers for a file removed meanwhile changes nothing; for a file removed and
+ *     added again, the old answer is dropped and only its own counts: entries, the entry's
+ *     `assessment` after each answer.
+ * 71. No more than PROBE_CONCURRENCY plans run at once, and the next starts when one answers,
+ *     while every file is read all the same: the paths of the `plan_export` calls.
+ *
  * Without a backend nothing is invoked because nothing can be added: pinned by
  * `Library.test.tsx` (6) and `App.test.tsx` (7).
  */
@@ -172,7 +191,13 @@ import { listen } from "@tauri-apps/api/event";
 import { act, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExpandedPaths, MediaInfo, MediaStream } from "../backend";
+import type {
+  ExpandedPaths,
+  ExportClass,
+  ExportPreview,
+  MediaInfo,
+  MediaStream,
+} from "../backend";
 import { ErrorBanner, ErrorProvider } from "../errors";
 import { type Library, LibraryProvider, PROBE_CONCURRENCY, useLibrary } from "./LibraryProvider";
 
@@ -227,6 +252,10 @@ const backend = vi.hoisted(() => {
     findCover: accept as (path: string) => Promise<unknown>,
     /** No small copy of the cover. */
     smallCover: accept as (path: string) => Promise<unknown>,
+    /** The plan the library asks for to assess a file: none comes unless a test answers it. */
+    planExport: ((): Promise<unknown> => new Promise(() => undefined)) as (
+      args: Record<string, unknown>,
+    ) => Promise<unknown>,
   };
 });
 
@@ -241,6 +270,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "cancel_thumbnails") return backend.cancelThumbnails(args);
     if (command === "find_cover") return backend.findCover(args.path as string);
     if (command === "small_cover") return backend.smallCover(args.path as string);
+    if (command === "plan_export") return backend.planExport(args);
     throw new Error(`unexpected command ${command}`);
   }),
   // What Tauri does on macOS and Linux.
@@ -473,6 +503,7 @@ beforeEach(() => {
   backend.cancelThumbnails = () => Promise.resolve(null);
   backend.findCover = () => Promise.resolve(null);
   backend.smallCover = () => Promise.resolve(null);
+  backend.planExport = () => new Promise(() => undefined);
   vi.mocked(invoke).mockClear();
   subscribed = new Map();
   vi.mocked(listen).mockReset();
@@ -502,6 +533,7 @@ describe("LibraryProvider adding", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
       {
         path: "/videos/a.mp4",
@@ -511,6 +543,7 @@ describe("LibraryProvider adding", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
     ]);
 
@@ -526,6 +559,7 @@ describe("LibraryProvider adding", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
       {
         path: "/videos/a.mp4",
@@ -535,6 +569,7 @@ describe("LibraryProvider adding", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
     ]);
   });
@@ -606,6 +641,7 @@ describe("LibraryProvider adding", () => {
         error: UNREADABLE,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
     ]);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -992,6 +1028,7 @@ describe("LibraryProvider removing and clearing", () => {
       error: null,
       thumbnails: null,
       cover: null,
+      assessment: null,
     });
   });
 
@@ -1018,6 +1055,7 @@ describe("LibraryProvider removing and clearing", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
     ]);
 
@@ -1032,6 +1070,7 @@ describe("LibraryProvider removing and clearing", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
     ]);
   });
@@ -1898,6 +1937,199 @@ describe("LibraryProvider cover", () => {
     expect(entry(FILM).thumbnails).toEqual(THUMBNAILS);
     expect(entry(HOLIDAY).cover).toEqual({ url: asset(HOLIDAY_COVER), name: "cover.webp" });
     expect(entry(HOLIDAY).thumbnails).toEqual(THUMBNAILS);
+  });
+});
+
+describe("LibraryProvider assessment", () => {
+  const FILM = "/videos/Film (2020).mkv";
+  const HOLIDAY = "/holiday/Holiday.mov";
+  const NOTES = "/videos/notes.txt";
+
+  /** What `plan_export` answers for a plan of `kind` that says `reason`. */
+  function preview(kind: ExportClass, reason: string): ExportPreview {
+    return {
+      plan: { class: kind, reason, streams: [], addSilence: false, estimate: 1, brokenBy: [] },
+      target: "/videos/Film (2020).mp4",
+    };
+  }
+
+  function assessmentOf(path: string) {
+    const found = library().entries.find((candidate) => candidate.path === path);
+    if (found === undefined) throw new Error(`${path} is not listed`);
+    return found.assessment;
+  }
+
+  function plannedPaths() {
+    return calls("plan_export").map(([, args]) => (args as { path: string }).path);
+  }
+
+  /** Answers `plan_export` with a promise per call that the test settles; records them in order. */
+  function holdPlans() {
+    const held: { path: string; answer: Pending }[] = [];
+    backend.planExport = (args) => {
+      const answer = pending();
+      held.push({ path: args.path as string, answer });
+      return answer.promise;
+    };
+    /** The oldest unsettled plan of `path`. A path removed and added again can have two. */
+    const oldest = (path: string) => {
+      const plan = held.find((candidate) => candidate.path === path && !candidate.answer.settled);
+      if (plan === undefined) throw new Error(`no unsettled plan of ${path}`);
+      return plan;
+    };
+    return {
+      async resolve(path: string, value: ExportPreview) {
+        oldest(path).answer.resolve(value);
+        await settle();
+      },
+      async reject(path: string, error: unknown) {
+        oldest(path).answer.reject(error);
+        await settle();
+      },
+    };
+  }
+
+  it("plans at most PROBE_CONCURRENCY files at once, and the next when one answers", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const plans = holdPlans();
+    const paths = Array.from({ length: PROBE_CONCURRENCY + 2 }, (_, index) => `/v/${index}.mp4`);
+    renderLibrary();
+    await add(paths);
+    await settle();
+    // The premise: every file is read; the plans wait their turn.
+    expect(statuses().every(([, status]) => status === "ready")).toBe(true);
+
+    expect(plannedPaths()).toEqual(paths.slice(0, PROBE_CONCURRENCY));
+
+    await plans.resolve(paths[0] ?? "", preview("remux", "Why."));
+
+    expect(plannedPaths()).toEqual(paths.slice(0, PROBE_CONCURRENCY + 1));
+  });
+
+  it("has no assessment at first, nor once the file is read while its plan has not answered", async () => {
+    const probes = holdProbes();
+    holdPlans();
+    renderLibrary();
+    await add([FILM]);
+
+    expect(assessmentOf(FILM)).toBeNull();
+
+    await probes.resolve(FILM, film(60));
+
+    expect(statuses()).toEqual([[FILM, "ready"]]);
+    expect(assessmentOf(FILM)).toBeNull();
+  });
+
+  it("plans each file once with no choices once it is read, and not before", async () => {
+    const probes = holdProbes();
+    holdPlans();
+    renderLibrary();
+    await add([FILM, HOLIDAY]);
+
+    expect(calls("plan_export")).toEqual([]);
+
+    await probes.resolve(FILM, film(60));
+
+    expect(calls("plan_export")).toEqual([["plan_export", { path: FILM, choices: {} }]]);
+
+    await probes.resolve(HOLIDAY, AUDIO_ONLY);
+
+    expect(calls("plan_export")).toEqual([
+      ["plan_export", { path: FILM, choices: {} }],
+      ["plan_export", { path: HOLIDAY, choices: {} }],
+    ]);
+  });
+
+  it("takes the plan's class and reason as the assessment, and leaves the other entries without", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const plans = holdPlans();
+    renderLibrary();
+    await add([FILM, HOLIDAY]);
+    // The premise: both files are being planned.
+    expect(plannedPaths()).toEqual([FILM, HOLIDAY]);
+
+    await plans.resolve(FILM, preview("remux", "Media Player does not play Matroska files."));
+
+    expect(assessmentOf(FILM)).toEqual({
+      class: "remux",
+      reason: "Media Player does not play Matroska files.",
+    });
+    expect(assessmentOf(HOLIDAY)).toBeNull();
+  });
+
+  it("says why a file cannot be converted when the plan is refused so, without an alert", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const plans = holdPlans();
+    renderLibrary();
+    await add([FILM]);
+    expect(plannedPaths()).toEqual([FILM]);
+
+    await plans.reject(FILM, {
+      kind: "cannot_convert",
+      message: "The video is copy-protected (DRM) and cannot be converted.",
+      detail: null,
+    });
+
+    expect(assessmentOf(FILM)).toEqual({
+      cannot: "The video is copy-protected (DRM) and cannot be converted.",
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("reports any other refusal in the error banner and keeps the assessment null", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const plans = holdPlans();
+    renderLibrary();
+    await add([FILM]);
+    expect(plannedPaths()).toEqual([FILM]);
+
+    await plans.reject(FILM, {
+      kind: "io",
+      message: "The file could not be planned.",
+      detail: "os error 5",
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent("The file could not be planned.");
+    expect(assessmentOf(FILM)).toBeNull();
+  });
+
+  it("never plans a file that could not be read", async () => {
+    backend.probeFile = () => Promise.reject(UNREADABLE);
+    holdPlans();
+    renderLibrary();
+
+    await add([NOTES]);
+
+    expect(statuses()).toEqual([[NOTES, "failed"]]);
+    expect(calls("plan_export")).toEqual([]);
+    expect(assessmentOf(NOTES)).toBeNull();
+  });
+
+  it("drops the plan of a file removed meanwhile, and the old plan of one added again", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const plans = holdPlans();
+    renderLibrary();
+    await add([FILM, HOLIDAY]);
+    expect(plannedPaths()).toEqual([FILM, HOLIDAY]);
+
+    act(() => library().remove(FILM));
+    const before = library().entries;
+    await plans.resolve(FILM, preview("remux", "Media Player does not play Matroska files."));
+
+    expect(library().entries).toEqual(before);
+
+    act(() => library().remove(HOLIDAY));
+    await add([HOLIDAY]);
+    // The removed listing's plan still runs; the new listing has one of its own.
+    expect(plannedPaths()).toEqual([FILM, HOLIDAY, HOLIDAY]);
+
+    await plans.resolve(HOLIDAY, preview("full_transcode", "The old answer."));
+
+    expect(assessmentOf(HOLIDAY)).toBeNull();
+
+    await plans.resolve(HOLIDAY, preview("audio_transcode", "The new answer."));
+
+    expect(assessmentOf(HOLIDAY)).toEqual({ class: "audio_transcode", reason: "The new answer." });
   });
 });
 

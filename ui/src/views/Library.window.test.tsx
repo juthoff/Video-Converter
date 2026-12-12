@@ -88,6 +88,8 @@ vi.mock("@tauri-apps/api/core", () => ({
     // No cover beside the files.
     if (command === "find_cover") return null;
     if (command === "request_thumbnails" || command === "cancel_thumbnails") return null;
+    // The library's assessment of a read file (issue #20): never answered here, so no badge.
+    if (command === "plan_export") return new Promise(() => undefined);
     throw new Error(`unexpected command ${command}`);
   }),
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,

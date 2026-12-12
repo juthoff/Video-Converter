@@ -18,14 +18,16 @@ import {
   type BackendError,
   cancelThumbnails,
   expandPaths,
-  stopSearch as stopSearchById,
+  type ExportClass,
   hasBackend,
   type ImportLimits,
   type MediaInfo,
   onThumbnails,
+  planExport,
   probeFile,
   requestThumbnails,
   smallCover,
+  stopSearch as stopSearchById,
   type Thumbnails,
   toBackendError,
 } from "../backend";
@@ -58,7 +60,15 @@ export interface LibraryEntry {
    * A cover inside the file is a stream of `media` instead.
    */
   cover: { url: string; name: string; smallUrl?: string } | null;
+  /** What an export with the default choices would do to the file, once that is known. */
+  assessment: Assessment | null;
 }
+
+/**
+ * How much work the file needs to play in Media Player, and why in one sentence; or why no
+ * export makes it playable.
+ */
+export type Assessment = { class: ExportClass; reason: string } | { cannot: string };
 
 /** The paths of a folder's cover and of its small copy, once they are known. */
 interface FolderCover {
@@ -140,6 +150,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const nextTicket = useRef(0);
   // Raised by every Clear. An import whose search was under way then lists nothing (#116).
   const clears = useRef(0);
+  // The files read whose export is still to be planned, and how many plans are under way.
+  const toAssess = useRef<{ path: string; ticket: number }[]>([]);
+  const assessing = useRef(0);
   // The listed paths that could not be read. Adding one of them again reads it again.
   const failed = useRef(new Set<string>());
 
@@ -204,12 +217,53 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     return asked;
   }, []);
 
+  /**
+   * Plans the export of files that were read, `PROBE_CONCURRENCY` at a time, for the badge in
+   * the list. Each plan reads its file again (the colour fields of `media` do not reach the UI),
+   * so an import of thousands must not start them all at once. A lane of its own: a plan that
+   * takes long does not hold up the reading of the next files.
+   */
+  const assessNext = useCallback(() => {
+    while (assessing.current < PROBE_CONCURRENCY) {
+      const next = toAssess.current.shift();
+      if (next === undefined) return;
+      const { path, ticket } = next;
+      // Removed, or added again, while it waited.
+      if (listed.current.get(path) !== ticket) continue;
+      assessing.current += 1;
+      planExport(path, {})
+        .then(
+          ({ plan }) => {
+            if (listed.current.get(path) === ticket) {
+              change(path, { assessment: { class: plan.class, reason: plan.reason } });
+            }
+          },
+          (error: unknown) => {
+            if (listed.current.get(path) !== ticket) return;
+            const failure = toBackendError(error);
+            // A file no export makes playable is an outcome to show, not an error of the app.
+            if (failure.kind === "cannot_convert") {
+              change(path, { assessment: { cannot: failure.message } });
+            } else {
+              reportError(error);
+            }
+          },
+        )
+        .finally(() => {
+          assessing.current -= 1;
+          assessNext();
+        });
+    }
+  }, [change, reportError]);
+
   const finish = useCallback(
     (path: string, ticket: number, result: Pick<LibraryEntry, "status" | "media" | "error">) => {
       if (listed.current.get(path) !== ticket) return;
       change(path, result);
       if (result.status === "failed") failed.current.add(path);
       if (result.media === null) return;
+      toAssess.current.push({ path, ticket });
+      assessNext();
       // Every file that was read may have a cover beside it, music included.
       const { full, small } = coverBeside(path);
       full.then(async (found) => {
@@ -233,7 +287,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         reportError(error);
       });
     },
-    [change, coverBeside, reportError],
+    [assessNext, change, coverBeside, reportError],
   );
 
   useEffect(() => {
@@ -332,6 +386,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           error: null,
           thumbnails: null,
           cover: null,
+          assessment: null,
         });
       }
       if (added.length > 0) setEntries((current) => [...current, ...added]);
@@ -395,6 +450,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     covers.current.clear();
     changes.current.clear();
     waiting.current = [];
+    toAssess.current = [];
     for (const path of [...awaited.current]) cancelAwaited(path);
     // `running` stays as it is: the reads under way still end and count themselves down.
     setEntries([]);

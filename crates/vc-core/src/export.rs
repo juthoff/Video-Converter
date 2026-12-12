@@ -240,6 +240,8 @@ pub struct ExportPlan {
     pub estimate: Option<u64>,
     /// The choices of the user that keep the result from playing. Empty when it will play.
     pub broken_by: Vec<Broken>,
+    /// One sentence on why the export has its class, for the user.
+    pub reason: String,
 }
 
 impl ExportPlan {
@@ -433,6 +435,7 @@ pub fn plan(
     let broken_by = broken_by(media, &streams, video, default_audio);
     Ok(ExportPlan {
         estimate: estimate(class, media, video, &streams),
+        reason: reason(path, media, class),
         class,
         streams,
         add_silence,
@@ -736,6 +739,36 @@ fn classify(
     }
 }
 
+/// Why the export of the file at `path` has `class`, in one sentence: what Media Player says
+/// about the file first, else what it warns about first, else that the user chose it.
+fn reason(path: &Path, media: &MediaInfo, class: Class) -> String {
+    if class == Class::Nothing {
+        return "Media Player plays the file as it is.".to_owned();
+    }
+    let verdict = media_player::verdict(path, media);
+    let first_reason = verdict
+        .reasons
+        .into_iter()
+        .next()
+        .map(|reason| reason.message);
+    // Only the user knows the language: a missing one is no reason to export.
+    let first_warning = || {
+        verdict
+            .warnings
+            .into_iter()
+            .find(|warning| warning.kind != WarningKind::NoLanguage)
+            .map(|warning| warning.message)
+    };
+    first_reason.or_else(first_warning).unwrap_or_else(|| {
+        match class {
+            Class::Remux | Class::Nothing => "The streams are copied into a new file, as chosen.",
+            Class::AudioTranscode => "The audio is converted, as chosen.",
+            Class::FullTranscode => "The video is converted, as chosen.",
+        }
+        .to_owned()
+    })
+}
+
 /// Whether Media Player plays the file, and nothing that an export cures gets in the way.
 fn plays_well(path: &Path, media: &MediaInfo) -> bool {
     let verdict = media_player::verdict(path, media);
@@ -913,6 +946,12 @@ mod tests {
     //! 26. A finished file passes its check when it plays, has faststart and is as long as the
     //!     film within a second (a thousandth of a long film, at most 5 s); otherwise the check says what is wrong; the
     //!     verdict's warnings are kept: `check_export()` result, message.
+    //!
+    //! Why
+    //! 27. A plan says in one sentence why it has its class: a file that plays, the verdict's
+    //!     first reason (another container, audio or video to convert), the first warning that is
+    //!     not about a language (no faststart), or "as chosen" when the class comes from the
+    //!     user's choices; and it is on the wire as `reason`: `reason`, `class`, JSON value.
 
     use super::*;
     use crate::error::ErrorKind;
@@ -1868,6 +1907,105 @@ mod tests {
         assert!(estimate(&odd) < Some(u64::MAX));
     }
 
+    // ----- why -----
+
+    /// What Media Player's verdict says about `media`, a file called `Film.mp4`.
+    fn verdict_of(media: &MediaInfo) -> media_player::Verdict {
+        media_player::verdict(Path::new("Film.mp4"), media)
+    }
+
+    #[test]
+    fn a_file_that_plays_says_so() {
+        let plan = planned(&media(vec![video(0, "h264"), audio(1, "aac")]));
+
+        assert_eq!(plan.class, Class::Nothing);
+        assert_eq!(plan.reason, "Media Player plays the file as it is.");
+    }
+
+    #[test]
+    fn a_remux_for_another_container_gives_the_verdicts_first_reason() {
+        let film = mkv(vec![video(0, "h264"), audio(1, "aac")]);
+
+        let plan = planned(&film);
+
+        assert_eq!(plan.class, Class::Remux);
+        assert_eq!(plan.reason, verdict_of(&film).reasons[0].message);
+    }
+
+    #[test]
+    fn a_remux_for_a_missing_faststart_gives_that_warning() {
+        let mut film = media(vec![video(0, "h264"), audio(1, "aac")]);
+        film.mp4_layout = Some(Mp4Layout {
+            faststart: false,
+            fragmented: false,
+        });
+        let verdict = verdict_of(&film);
+        assert_eq!(verdict.reasons, [], "the file plays, only slowly");
+        assert!(
+            verdict
+                .warnings
+                .iter()
+                .any(|warning| warning.kind == WarningKind::NoLanguage),
+            "a warning about the language, which is no reason: {verdict:?}"
+        );
+        let not_faststart = verdict
+            .warnings
+            .iter()
+            .find(|warning| warning.kind == WarningKind::NotFaststart)
+            .expect("a warning about faststart");
+
+        let plan = planned(&film);
+
+        assert_eq!(plan.class, Class::Remux);
+        assert_eq!(plan.reason, not_faststart.message);
+    }
+
+    #[test]
+    fn audio_to_convert_gives_the_verdicts_first_reason() {
+        let film = media(vec![video(0, "h264"), audio(1, "ac3")]);
+
+        let plan = planned(&film);
+
+        assert_eq!(plan.class, Class::AudioTranscode);
+        assert_eq!(plan.reason, verdict_of(&film).reasons[0].message);
+    }
+
+    #[test]
+    fn video_to_convert_gives_the_verdicts_first_reason() {
+        let film = media(vec![video(0, "mpeg4"), audio(1, "aac")]);
+
+        let plan = planned(&film);
+
+        assert_eq!(plan.class, Class::FullTranscode);
+        assert_eq!(plan.reason, verdict_of(&film).reasons[0].message);
+    }
+
+    #[test]
+    fn a_class_that_comes_from_the_users_choices_says_as_chosen() {
+        let film = media(vec![video(0, "h264"), audio(1, "aac")]);
+        assert_eq!(verdict_of(&film).reasons, [], "the file plays");
+
+        let plan = plan_with(&film, &choose(&[(0, StreamChoice::Encode)]));
+
+        assert_eq!(plan.class, Class::FullTranscode);
+        assert_eq!(plan.reason, "The video is converted, as chosen.");
+
+        let language = Choices {
+            languages: [(1, "deu".to_owned())].into(),
+            ..Choices::default()
+        };
+        let plan = plan_with(&film, &language);
+        assert_eq!(plan.class, Class::Remux);
+        assert_eq!(
+            plan.reason,
+            "The streams are copied into a new file, as chosen."
+        );
+
+        let plan = plan_with(&film, &choose(&[(1, StreamChoice::Encode)]));
+        assert_eq!(plan.class, Class::AudioTranscode);
+        assert_eq!(plan.reason, "The audio is converted, as chosen.");
+    }
+
     // ----- wire -----
 
     #[test]
@@ -1887,6 +2025,8 @@ mod tests {
         assert_eq!(wire["class"], json!("full_transcode"));
         assert_eq!(wire["addSilence"], json!(false));
         assert_eq!(wire["estimate"], json!(plan.estimate));
+        assert_eq!(wire["reason"], json!(plan.reason));
+        assert!(!plan.reason.is_empty());
         assert_eq!(
             wire["brokenBy"],
             json!([{

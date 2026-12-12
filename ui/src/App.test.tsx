@@ -159,6 +159,8 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "cancel_preview") return null;
     // No exports yet; the Queue follows the list.
     if (command === "list_exports") return [];
+    // The library's assessment of a read file (issue #20): not this file's business, never answered.
+    if (command === "plan_export") return new Promise(() => undefined);
     throw new Error(`unexpected command ${command}`);
   }),
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,

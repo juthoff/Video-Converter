@@ -218,6 +218,13 @@ const Selected = memo(function Selected({ entry }: { entry: LibraryEntry }) {
           {entry.error.detail !== null && <pre className="error-detail">{entry.error.detail}</pre>}
         </>
       )}
+      {entry.assessment !== null && (
+        <Group heading="Media Player">
+          <p>
+            {"cannot" in entry.assessment ? entry.assessment.cannot : entry.assessment.reason}
+          </p>
+        </Group>
+      )}
       {entry.media !== null && <Contents media={entry.media} cover={entry.cover} />}
       {entry.thumbnails !== null && entry.thumbnails.strip.length > 0 && (
         <Group heading="Frames">

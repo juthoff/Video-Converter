@@ -1059,6 +1059,7 @@ describe("export commands", () => {
         addSilence: false,
         estimate: 3,
         brokenBy: [],
+        reason: "Media Player does not play files in this container.",
       },
       target: "/videos/film.mp4",
     };
