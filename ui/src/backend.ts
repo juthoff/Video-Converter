@@ -345,11 +345,12 @@ export interface Thumbnails {
 }
 
 /**
- * The URL under which the webview can load the file at `path`. Only files inside the asset
- * protocol's scope (`assetProtocol` in `src-tauri/tauri.conf.json`) are served.
+ * The URL under which the webview can load the file at `path`, through the app's own `media`
+ * scheme. Only the cache's pictures and proxies and the files the backend let in are served
+ * (`src-tauri/src/media_scheme.rs`).
  */
 export function assetUrl(path: string): string {
-  return convertFileSrc(path);
+  return convertFileSrc(path, "media");
 }
 
 /**

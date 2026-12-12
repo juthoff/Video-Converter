@@ -11,6 +11,8 @@ The Tauri shell: it creates the window and connects the UI to the Rust crates.
   the UI is told about them.
 - `src/guard.rs`: says which addresses the window may go to, which are the app's own only.
 - `src/import.rs`: turns dropped or picked files and folders into the list of files to read.
+- `src/media_scheme.rs`: the `media` scheme through which the webview loads thumbnails, covers
+  and previews; it compares a path as text before it opens anything.
 - `src/picked.rs`: the names the user gave exports in the Save dialog, the only targets
   `add_export` takes besides the suggested one.
 - `src/keyed_worker.rs`: one background thread that works through a queue, each piece

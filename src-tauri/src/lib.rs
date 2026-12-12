@@ -40,6 +40,7 @@ use crate::exports::{Exports, Work};
 use crate::guard::is_app_url;
 use crate::import::{Expanded, Searches, Stop};
 use crate::keyed_worker::KeyedWorker;
+use crate::media_scheme::Served;
 use crate::picked::PickedTargets;
 use crate::preview::{PreviewKind, PreviewSource, ProxyFailed, ProxyProgress, ProxyReady};
 use crate::proxy_queue::ProxyQueue;
@@ -56,6 +57,7 @@ pub mod guard;
 pub mod import;
 pub mod keyed_worker;
 pub mod logging;
+pub mod media_scheme;
 pub mod picked;
 pub mod preview;
 pub mod proxy_queue;
@@ -559,16 +561,9 @@ async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSour
         let media = probe(&toolchain(&app)?.ffprobe.path, &probe_runner(&app), source)?;
         let mut found = preview::source_for(&cache_dir(&app)?, source, &media)?;
         match (found.kind, &found.path) {
-            // Apart from what was dropped, the webview may load files of the cache only. A file
-            // that is played as it is is let in here, this one file, until the app ends.
-            (PreviewKind::Direct, _) => {
-                app.asset_protocol_scope()
-                    .allow_file(source)
-                    .map_err(|error| {
-                        CommandError::internal("The file could not be opened for the preview.")
-                            .with_detail(error.to_string())
-                    })?;
-            }
+            // The webview may load files of the cache only (`media_scheme`). A file that is
+            // played as it is is let in here, this one file, until the app ends.
+            (PreviewKind::Direct, _) => app.state::<Served>().let_in(source.to_owned()),
             (PreviewKind::Proxy, None) => {
                 let ticket = app.state::<ProxyWorker>().0.request(path.clone(), media);
                 found.ticket = Some(ticket);
@@ -582,8 +577,8 @@ async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSour
 }
 
 /// Looks for a cover picture beside the file at `path` (`cover.jpg` and the like) and returns
-/// its path, or nothing when the folder has none. The picture is let into the asset
-/// protocol's scope, that one file, so that the webview can show it.
+/// its path, or nothing when the folder has none. The picture is let into the `media` scheme,
+/// that one file, so that the webview can show it.
 #[tauri::command]
 async fn find_cover(app: tauri::AppHandle, path: String) -> Result<Option<String>, CommandError> {
     app.state::<ChosenPaths>().check(&path)?;
@@ -591,13 +586,9 @@ async fn find_cover(app: tauri::AppHandle, path: String) -> Result<Option<String
         let Some(found) = cover::find_cover(Path::new(&path)) else {
             return Ok(None);
         };
-        app.asset_protocol_scope()
-            .allow_file(&found)
-            .map_err(|error| {
-                CommandError::internal("The cover could not be opened.")
-                    .with_detail(error.to_string())
-            })?;
-        Ok(Some(found.to_string_lossy().into_owned()))
+        let text = found.to_string_lossy().into_owned();
+        app.state::<Served>().let_in(found);
+        Ok(Some(text))
     })
     .await?
 }
@@ -1366,6 +1357,35 @@ pub fn run() {
         .manage(Questions::default())
         .manage(ChosenPaths::default())
         .manage(PageDrag::default())
+        .manage(Served::default())
+        // Thumbnails, covers and previews, compared as text before anything is opened.
+        .register_asynchronous_uri_scheme_protocol(
+            media_scheme::SCHEME,
+            |context, request, responder| {
+                let app = context.app_handle().clone();
+                // Reading a file may take a while on a share: not on the thread of the window.
+                tauri::async_runtime::spawn_blocking(move || {
+                    let range = request
+                        .headers()
+                        .get(tauri::http::header::RANGE)
+                        .and_then(|value| value.to_str().ok());
+                    let response = match cache_dir(&app) {
+                        Ok(cache) => media_scheme::answer(
+                            request.uri().path(),
+                            range,
+                            &cache,
+                            &app.state::<Served>(),
+                            media_scheme::open_file,
+                        ),
+                        Err(_) => tauri::http::Response::builder()
+                            .status(tauri::http::StatusCode::NOT_FOUND)
+                            .body(Vec::new())
+                            .unwrap_or_default(),
+                    };
+                    responder.respond(response);
+                });
+            },
+        )
         .manage(Searches::default())
         .manage(PickedTargets::default())
         // The window's own event, which the webview cannot send. Tauri tells the UI of the drop

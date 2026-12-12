@@ -57,8 +57,8 @@
  * 29. `cancelThumbnails` sends the path to `cancel_thumbnails` and resolves: arguments passed to
  *     `invoke`, resolution.
  * 30. Both reject with the normalised error, a backend error as is: rejection value.
- * 31. `assetUrl` is Tauri's `convertFileSrc` of the path: argument passed to `convertFileSrc`,
- *     return value.
+ * 31. `assetUrl` is Tauri's `convertFileSrc` of the path for the app's `media` scheme (issue
+ *     #119): arguments passed to `convertFileSrc`, return value.
  * 32. `onThumbnails` listens to `thumbnails://ready` and `thumbnails://failed`: event names
  *     passed to `listen`.
  * 33. "Ready" reaches the handler with the poster and the strip as asset URLs, an empty strip
@@ -657,7 +657,7 @@ describe("assetUrl", () => {
 
     const url = assetUrl(poster);
 
-    expect(vi.mocked(convertFileSrc).mock.lastCall?.[0]).toBe(poster);
+    expect(vi.mocked(convertFileSrc).mock.lastCall).toEqual([poster, "media"]);
     expect(url).toBe(asset(poster));
   });
 });

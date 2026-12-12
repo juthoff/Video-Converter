@@ -14,7 +14,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-tauri = { version = "2", features = ["protocol-asset"] }
+# Without the asset protocol: files are served through `media_scheme.rs` (#119).
+percent-encoding = "2"
+tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 # Both called from Rust only; the webview has no permission for them.
 tauri-plugin-notification = "2"
