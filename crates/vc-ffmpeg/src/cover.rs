@@ -78,11 +78,18 @@ fn small_cover_args(cover: &Path, format: &str) -> Result<Vec<String>, FfmpegErr
 pub fn small_cover(
     ffmpeg: &Path,
     cover: &Path,
+    stamp: &str,
     dir: &Path,
     cancel: &CancelToken,
 ) -> Result<Option<PathBuf>, FfmpegError> {
     let copy = dir.join(SMALL_COVER_NAME);
-    if cache::is_folder(dir) && cache::is_file(&copy) {
+    // The cache key of `dir` can be made to collide, so the copy notes which cover it is of,
+    // as proxies and thumbnails do (#128).
+    let mark = copy.with_added_extension("source");
+    if cache::is_folder(dir)
+        && cache::is_file(&copy)
+        && cache::read_text(&mark).as_deref() == Some(stamp)
+    {
         return Ok(Some(copy));
     }
     // It was a file when it was found. Opening a pipe that took its place would never end.
@@ -100,9 +107,19 @@ pub fn small_cover(
         return Ok(None);
     };
     prepare(dir)?;
+    // The old mark goes first: it says nothing about the new copy.
+    cache::remove(&mark).map_err(|source| FfmpegError::Io {
+        context: format!("Could not write {}", mark.display()),
+        source,
+    })?;
     let args = small_cover_args(cover, format)?;
     let made = make_picture(ffmpeg, &args, dir, SMALL_COVER_NAME, cancel)?;
-    Ok(matches!(made, Frame::Written).then_some(copy))
+    if !matches!(made, Frame::Written) {
+        return Ok(None);
+    }
+    // Last, so that it also says the copy is whole.
+    cache::store(&mark, stamp.as_bytes())?;
+    Ok(Some(copy))
 }
 
 #[cfg(test)]
@@ -113,7 +130,10 @@ mod tests {
     //!    whole argument list.
     //! 3. A cover that is no picture has no copy, and neither FFmpeg nor the cache is touched:
     //!    `Ok(None)` (FFmpeg does not exist), the folder does not exist.
-    //! 4. A copy that is there is returned without starting FFmpeg: returned path.
+    //! 4. A copy that is there is returned without starting FFmpeg, as long as it notes the
+    //!    cover it was made from (#128): returned path.
+    //!    4a. A copy that notes another cover, or none, is made again: not returned (FFmpeg
+    //!    does not exist, so making it fails).
     //! 5. A cover that is gone is an I/O error: error variant.
     //! 6. A pipe in the place of the cover is no picture, and is not waited for (Unix only):
     //!    `Ok(None)` within 10 seconds.
@@ -165,6 +185,9 @@ mod tests {
         assert_eq!(args, expected);
     }
 
+    /// What the tests' cover is, for `small_cover`.
+    const STAMP: &str = r#"3 1700000000000 "/films/cover.jpg""#;
+
     /// `small_cover` of a file with `contents`, without an FFmpeg; `prepare` gets its cache
     /// folder before.
     fn copy_of(
@@ -181,7 +204,7 @@ mod tests {
         fs::write(&cover, contents).unwrap();
         prepare(&dir);
         let no_ffmpeg = around.path().join("no-such-ffmpeg");
-        let copy = small_cover(&no_ffmpeg, &cover, &dir, &CancelToken::default());
+        let copy = small_cover(&no_ffmpeg, &cover, STAMP, &dir, &CancelToken::default());
         (copy, dir, around)
     }
 
@@ -200,9 +223,29 @@ mod tests {
         let (copy, dir, _around) = copy_of(b"\xFF\xD8\xFF", |dir| {
             fs::create_dir_all(dir).unwrap();
             fs::write(dir.join("cover.jpg"), b"small").unwrap();
+            fs::write(dir.join("cover.jpg.source"), STAMP).unwrap();
         });
 
         assert_eq!(copy.unwrap(), Some(dir.join("cover.jpg")));
+    }
+
+    #[test]
+    fn a_copy_of_another_cover_is_not_returned() {
+        let other = r#"3 1700000000000 "/other/cover.jpg""#;
+        for mark in [Some(other), None] {
+            let (copy, dir, _around) = copy_of(b"\xFF\xD8\xFF", |dir| {
+                fs::create_dir_all(dir).unwrap();
+                fs::write(dir.join("cover.jpg"), b"small").unwrap();
+                if let Some(mark) = mark {
+                    fs::write(dir.join("cover.jpg.source"), mark).unwrap();
+                }
+            });
+
+            assert!(
+                !matches!(copy, Ok(Some(ref path)) if *path == dir.join("cover.jpg")),
+                "{mark:?}: {copy:?}"
+            );
+        }
     }
 
     #[test]
@@ -213,6 +256,7 @@ mod tests {
         let copy = small_cover(
             &at.join("no-such-ffmpeg"),
             &at.join("cover.jpg"),
+            STAMP,
             &at.join("thumbs").join("0123456789abcdef"),
             &CancelToken::default(),
         );
@@ -235,6 +279,7 @@ mod tests {
             let _ = sender.send(small_cover(
                 &no_ffmpeg,
                 &cover,
+                STAMP,
                 &dir,
                 &CancelToken::default(),
             ));

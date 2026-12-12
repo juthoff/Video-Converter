@@ -371,9 +371,10 @@ for all files of a folder.
 - The Library row shows a small copy in place of the frame from the video, since a cover may
   have megabytes. `small_cover(path)` makes it on the thumbnail worker, in the folder that the
   cover's own key names (`<cache>/thumbs/<key>/cover.jpg`), at most 128 pixels wide and high.
-  Until it is made, and where the file named like a cover is no picture, the row shows the
-  frame. Removing a file from the Library does not stop the copy of its cover, which is the
-  work of a moment.
+  Beside it, `cover.jpg.source` names the cover it was made from, as a proxy's mark does: a
+  copy whose mark names another cover is made again (#128). Until it is made, and where the
+  file named like a cover is no picture, the row shows the frame. Removing a file from the
+  Library does not stop the copy of its cover, which is the work of a moment.
 - Any file may be named like a cover. FFmpeg gets only one that starts like a JPEG, PNG or WebP
   picture, is told which of them it is, and may open files only: a playlist by that name cannot
   make it load something else.
