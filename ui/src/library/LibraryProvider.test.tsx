@@ -38,6 +38,13 @@
  *     calls, entries.
  * 13. `clear` empties the list and the queue: entries, calls to `probe_file` after the running
  *     probes settle.
+ * 13a. An `expand_paths` that answers after a `clear` it was pending through adds nothing, even
+ *      with files left out: entries, `limits`, paths of the `probe_file` calls.
+ * 13b. An import after that lists and reads its files as usual: entries' paths and `status`,
+ *      paths of the `probe_file` calls, `limits`.
+ * 13c. Of two imports pending at a `clear` and a third after it, only the third's files are
+ *      listed, though the first two answer after the third, in reverse order: entries' paths,
+ *      paths of the `probe_file` calls, `limits`.
  * 14. A path removed while it waits and then added again is probed exactly once and ends
  *     "ready": number of `probe_file` calls for it, its entry's `status` and `media`.
  * 15. A path removed while its probe runs and then added again ignores the old answer: it stays
@@ -792,6 +799,71 @@ describe("LibraryProvider removing and clearing", () => {
 
     expect(library().entries).toEqual([]);
     expect(probedPaths()).toEqual(files.slice(0, 4));
+  });
+
+  it("adds nothing when an expansion pending through clear answers after it", async () => {
+    const expansion = pending();
+    backend.expandPaths = () => expansion.promise;
+    renderLibrary();
+    await add(["/big"]);
+
+    act(() => library().clear());
+    expansion.resolve(found(["/big/1.mp4", "/big/2.mp4"], { leftOut: "files", maxFiles: 2 }));
+    await settle();
+
+    expect(library().entries).toEqual([]);
+    expect(library().limits).toBeNull();
+    expect(probedPaths()).toEqual([]);
+  });
+
+  it("lists and reads the files of an import after a clear that an expansion was pending through", async () => {
+    const expansion = pending();
+    backend.expandPaths = () => expansion.promise;
+    const probes = holdProbes();
+    renderLibrary();
+    await add(["/big"]);
+    act(() => library().clear());
+    expansion.resolve(found(["/big/1.mp4"], { leftOut: "files" }));
+    await settle();
+
+    backend.expandPaths = (paths) => Promise.resolve(found(paths));
+    await add(["/videos/a.mp4"]);
+
+    expect(statuses()).toEqual([["/videos/a.mp4", "probing"]]);
+    expect(probedPaths()).toEqual(["/videos/a.mp4"]);
+
+    await probes.resolve("/videos/a.mp4", media(2));
+
+    expect(statuses()).toEqual([["/videos/a.mp4", "ready"]]);
+    expect(library().limits).toBeNull();
+  });
+
+  it("lists only the files of the import after a clear that two expansions were pending through", async () => {
+    const one = pending();
+    const two = pending();
+    backend.expandPaths = ([path]) => {
+      if (path === "/one") return one.promise;
+      if (path === "/two") return two.promise;
+      return Promise.resolve(found(["/three/1.mp4"]));
+    };
+    holdProbes();
+    renderLibrary();
+    await add(["/one"]);
+    await add(["/two"]);
+
+    act(() => library().clear());
+    await add(["/three"]);
+    // The premise: the third import is listed before the earlier two answer.
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/three/1.mp4"]);
+
+    two.resolve(found(["/two/1.mp4"], { leftOut: "entries" }));
+    await settle();
+    one.resolve(found(["/one/1.mp4"], { skippedDeep: true }));
+    await settle();
+
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/three/1.mp4"]);
+    expect(probedPaths()).toEqual(["/three/1.mp4"]);
+    expect(library().limits).toBeNull();
   });
 
   it("probes a path removed while it waited and added again exactly once, and it ends ready", async () => {
