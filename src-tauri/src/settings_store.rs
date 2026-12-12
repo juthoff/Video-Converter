@@ -47,10 +47,22 @@ impl SettingsStore {
     /// Checks `settings`, saves them and makes them current, in that order: when the check or
     /// the save fails, the old settings stay in force and the file is as it was.
     pub fn update(&self, settings: Settings) -> Result<Settings, CommandError> {
-        let settings = settings.validated()?;
-        // Held across the write, so that two updates cannot leave the file and the memory
+        self.change(|_| Ok(settings))
+    }
+
+    /// Makes new settings from the current ones with `f`, then checks, saves and stores them,
+    /// all under one lock: a change that reads the settings cannot undo another that ran in
+    /// between (#143). When `f`, the check or the save fails, nothing changes.
+    pub fn change(
+        &self,
+        f: impl FnOnce(&Settings) -> Result<Settings, CommandError>,
+    ) -> Result<Settings, CommandError> {
+        // Held across the write, so that two changes cannot leave the file and the memory
         // with different settings.
         let mut current = self.lock();
+        // INVARIANT: `f` runs under the lock: it must not call back into this store (the lock is
+        // not reentrant) and must not wait on the user, or every read of the settings waits too.
+        let settings = f(&current)?.validated()?;
         if let Some(dir) = &self.dir {
             save(dir, &settings).map_err(|error| {
                 CommandError::new(ErrorKind::Io, "The settings could not be saved.")
@@ -165,6 +177,13 @@ mod tests {
     //!     the log (issue #113): the warnings about a corrupt and an unreadable file.
     //! 23. Concurrent updates from several threads leave file and memory alike: file text against
     //!     `get()`, the folder's entries, `get()` after a restart.
+    //! 25. `change` hands its function the current settings and keeps what it returns,
+    //!     validated, in memory and on disk (issue #143): the value the function saw, the
+    //!     returned value, `get()`, file text.
+    //! 26. When the function of `change` fails, its error is returned and nothing changes:
+    //!     error `kind` and `message`, `get()`, file text.
+    //! 27. Concurrent `change`s that each count up lose no change: `cache_limit_mb` in memory
+    //!     and on disk against the start plus the number of calls.
 
     use super::*;
     use vc_core::settings::DEFAULT_CACHE_LIMIT_MB;
@@ -581,5 +600,89 @@ mod tests {
         assert_eq!(entries(dir.path()), [SETTINGS_FILE]);
         drop(store);
         assert_eq!(open_in(dir.path()).0.get(), current);
+    }
+
+    #[test]
+    fn change_hands_over_the_current_settings_and_keeps_what_comes_back_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = open_in(dir.path());
+        store.update(sample()).unwrap();
+        let mut seen = None;
+
+        let stored = store
+            .change(|current| {
+                seen = Some(current.clone());
+                Ok(Settings {
+                    preferred_video_encoder: Some(String::new()),
+                    cache_limit_mb: current.cache_limit_mb + 1,
+                    ..current.clone()
+                })
+            })
+            .unwrap();
+
+        let expected = Settings {
+            preferred_video_encoder: None,
+            cache_limit_mb: 4097,
+            ..sample()
+        };
+        assert_eq!(seen, Some(sample()));
+        assert_eq!(stored, expected);
+        assert_eq!(store.get(), expected);
+        assert_eq!(read(dir.path(), SETTINGS_FILE), expected.to_json());
+    }
+
+    #[test]
+    fn a_change_whose_function_fails_returns_its_error_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = open_in(dir.path());
+        store.update(sample()).unwrap();
+        let file_before = read(dir.path(), SETTINGS_FILE);
+
+        let error = store
+            .change(|_| {
+                Err(CommandError::new(
+                    ErrorKind::InvalidArgument,
+                    "Not like this.",
+                ))
+            })
+            .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(error.message, "Not like this.");
+        assert_eq!(store.get(), sample());
+        assert_eq!(read(dir.path(), SETTINGS_FILE), file_before);
+    }
+
+    #[test]
+    fn concurrent_changes_lose_no_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = open_in(dir.path());
+        store.update(sample()).unwrap();
+        let (threads, rounds) = (8u64, 10u64);
+
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let store = &store;
+                scope.spawn(move || {
+                    for _ in 0..rounds {
+                        store
+                            .change(|current| {
+                                Ok(Settings {
+                                    cache_limit_mb: current.cache_limit_mb + 1,
+                                    ..current.clone()
+                                })
+                            })
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        let expected = Settings {
+            cache_limit_mb: 4096 + threads * rounds,
+            ..sample()
+        };
+        assert_eq!(store.get(), expected);
+        assert_eq!(read(dir.path(), SETTINGS_FILE), expected.to_json());
     }
 }
