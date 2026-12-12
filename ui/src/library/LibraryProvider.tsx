@@ -120,6 +120,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const waiting = useRef<string[]>([]);
   const running = useRef(0);
   const nextTicket = useRef(0);
+  // Raised by every Clear. An import whose search was under way then lists nothing (#116).
+  const clears = useRef(0);
   // The listed paths that could not be read. Adding one of them again reads it again.
   const failed = useRef(new Set<string>());
 
@@ -278,13 +280,16 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const add = useCallback(
     async (paths: string[]) => {
       if (paths.length === 0) return;
+      const cleared = clears.current;
       let expanded;
       try {
         expanded = await expandPaths(paths);
       } catch (error) {
-        reportError(error);
+        if (clears.current === cleared) reportError(error);
         return;
       }
+      // Cleared while the search ran: the user no longer wants what it found.
+      if (clears.current !== cleared) return;
       const added: LibraryEntry[] = [];
       for (const path of expanded.files) {
         const again = failed.current.delete(path);
@@ -352,6 +357,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const clear = useCallback(() => {
+    clears.current += 1;
     listed.current.clear();
     failed.current.clear();
     covers.current.clear();
