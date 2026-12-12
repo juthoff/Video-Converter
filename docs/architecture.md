@@ -138,6 +138,12 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    file again: the queue never takes a plan from the UI. A failed job keeps what FFmpeg said, in
    the job and in `<log folder>/jobs/export-<id>.log`.
 
+   The same queue runs the background work: thumbnails and small covers in one lane, proxies
+   in another (`exports::Background`, #98). Each lane runs one piece at a time, on a thread of
+   its own, beside the other lane and the exports, first in first out; a piece is keyed (a
+   file's path) and can be cancelled by its key. Background pieces are no jobs: they are not in
+   the list, its events or the quit question. Stopping the queue as the app exits stops them too.
+
    The Export view asks `plan_export` for the plan and the suggested target whenever a choice
    changes; that adds nothing. An export goes to the suggested target (numbered when the name is
    taken) unless the user names another in the Save dialog, which `pick_output` opens from Rust.
@@ -353,7 +359,7 @@ film runs for two minutes or two hours.
 
 | Rule | How |
 |---|---|
-| never slows an export or the window | one worker thread for all thumbnails (`KeyedWorker` in the shell), one FFmpeg at a time, at low priority (`nice` on macOS and Linux, by its full path and left out where there is none; a priority class on Windows), one decoder thread |
+| never slows an export or the window | one lane of the export queue for all thumbnails (`Background::Thumbnails` in the shell), one FFmpeg at a time, at low priority (`nice` on macOS and Linux, by its full path and left out where there is none; a priority class on Windows), one decoder thread |
 | can be cancelled | `cancel_thumbnails` drops a waiting file and stops the FFmpeg of the one in work; removing a file from the Library does that, and so does the exit of the app, which waits up to two seconds for it |
 | a flood stays cheap | at most 10,000 files wait, as many as one import takes in; a request past that is dropped, and its file keeps the placeholder |
 | made once | the pictures live in `<cache>/thumbs/<key>/`, the key a hash of the file's path, size and modification time; a `complete` file marks a folder as finished and names the file, so that one with the same hash does not get its pictures |
@@ -388,7 +394,7 @@ for all files of a folder.
 - The inspector shows the picture as it is, under "File": the shell lets that one file into
   the `media` scheme.
 - The Library row shows a small copy in place of the frame from the video, since a cover may
-  have megabytes. `small_cover(path)` makes it on the thumbnail worker, in the folder that the
+  have megabytes. `small_cover(path)` makes it in the lane of the thumbnails, in the folder that the
   cover's own key names (`<cache>/thumbs/<key>/cover.jpg`), at most 128 pixels wide and high.
   Beside it, `cover.jpg.source` names the cover it was made from, as a proxy's mark does: a
   copy whose mark names another cover is made again (#128). Until it is made, and where the
@@ -408,7 +414,7 @@ The Editor plays the file that was opened from the Library. Why it works this wa
 | Open | `open_preview(path)` in the shell | The file is read again with ffprobe, and `vc_core::preview::playback` decides: play it as it is, or through a proxy |
 | Direct | shell | That one file is let into the `media` scheme; the answer is `{ kind: "direct", path }` |
 | Proxy in the cache | shell | The answer is `{ kind: "proxy", path, reason }` with the proxy file |
-| Proxy to make | proxy worker | The answer has no path, and a `ticket`. `vc_ffmpeg::proxy::build` runs FFmpeg at low priority; the UI gets `proxy://progress`, then `proxy://ready` or `proxy://failed` |
+| Proxy to make | lane of the proxies | The answer has no path, and a `ticket`. `vc_ffmpeg::proxy::build` runs FFmpeg at low priority; the UI gets `proxy://progress`, then `proxy://ready` or `proxy://failed` |
 | Cancel | `cancel_preview(path, ticket)` | FFmpeg is stopped and the unfinished file removed, unless the file was opened again since: that opening has a newer ticket and waits for the same proxy. No event follows |
 
 - A file is played directly only when it is in the MP4 family with 8-bit 4:2:0 H.264 and AAC
@@ -444,9 +450,9 @@ The Editor plays the file that was opened from the Library. Why it works this wa
   same time, and the sound before the first picture is left out. The player shows the start time
   of the frame on screen and steps by seeking to the middle of a frame
   (`ui/src/player/timecode.ts`).
-- The proxy worker is a second `KeyedWorker`, apart from the one for thumbnails: a proxy takes
-  minutes for a film and must not keep the Library's pictures waiting. Both will move into the
-  job queue of M3.
+- Proxies are made in a lane of the export queue of their own (`Background::Proxies`), apart
+  from the thumbnails': a proxy takes minutes for a film and must not keep the Library's
+  pictures waiting. `src-tauri/src/proxy_queue.rs` adds the tickets on top of that lane.
 - Not done yet: the cache is never emptied (#41).
 
 ## Errors and logging

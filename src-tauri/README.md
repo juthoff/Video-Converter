@@ -8,18 +8,18 @@ The Tauri shell: it creates the window and connects the UI to the Rust crates.
 - `src/error.rs`: `CommandError`, the `{kind, message, detail}` object a failing command returns.
 - `src/encoders.rs`: remembers which video encoders work with the FFmpeg in use, tested once.
 - `src/exports.rs`: the export jobs, each on a thread of its own as its lane has room, and what
-  the UI is told about them.
+  the UI is told about them; and the background work (thumbnails, proxies) in lanes of its own,
+  one piece at a time each, cancellable by its key.
 - `src/guard.rs`: says which addresses the window may go to, which are the app's own only.
 - `src/import.rs`: turns dropped or picked files and folders into the list of files to read.
 - `src/media_scheme.rs`: the `media` scheme through which the webview loads thumbnails, covers
   and previews; it compares a path as text before it opens anything.
 - `src/picked.rs`: the names the user gave exports in the Save dialog, the only targets
   `add_export` takes besides the suggested one.
-- `src/keyed_worker.rs`: one background thread that works through a queue, each piece
-  cancellable by its key. Preview work runs on it.
 - `src/preview.rs`: what the player is given for a file (the file or its proxy), where proxies
   are cached and what the UI is told while one is made.
-- `src/proxy_queue.rs`: the proxies to make, each cancellable by the newest opening of its file.
+- `src/proxy_queue.rs`: the proxies to make, in their lane of the export queue, each
+  cancellable by the newest opening of its file.
 - `src/thumbnails.rs`: where a file's thumbnails are cached and what the UI is told about them.
 - `src/toolchain.rs`: remembers the FFmpeg that was found, so that it is searched for once.
 - `src/logging.rs`: the app log in the OS log directory.

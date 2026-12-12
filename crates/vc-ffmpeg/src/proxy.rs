@@ -253,7 +253,7 @@ pub fn build(
     }
     let io_error = |context: String| move |source: io::Error| FfmpegError::Io { context, source };
     // INVARIANT: one build per `out` at a time, since two would write the same part file. The
-    // shell's proxy worker runs one piece after the other, which is what keeps this true.
+    // shell's lane of proxies runs one piece after the other, which is what keeps this true.
     let part = out.with_added_extension("part");
     let args = proxy_args(source, media, &part, ffmpeg.tone_mapping)?;
     if let Some(folder) = out.parent() {

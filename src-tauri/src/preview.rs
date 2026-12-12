@@ -1,8 +1,8 @@
 //! The preview of a file: whether the webview plays it as it is or through a proxy, where
 //! proxies are cached, and what the UI is told while one is made.
 //!
-//! The rule is `vc_core::preview::playback`; the proxy is made by `vc_ffmpeg::proxy` on the
-//! proxy worker (see `lib.rs`).
+//! The rule is `vc_core::preview::playback`; the proxy is made by `vc_ffmpeg::proxy` in the
+//! lane of the proxies of the export queue (see `lib.rs`).
 
 use std::path::{Path, PathBuf};
 

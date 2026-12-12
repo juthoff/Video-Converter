@@ -36,10 +36,9 @@ use vc_ffmpeg::thumbnail::Thumbnails;
 use crate::chosen::{ChosenPaths, PageDrag};
 use crate::encoders::Encoders;
 use crate::error::CommandError;
-use crate::exports::{Exports, Work};
+use crate::exports::{Background, Exports, Piece, Work};
 use crate::guard::is_app_url;
 use crate::import::{Expanded, Searches, Stop};
-use crate::keyed_worker::KeyedWorker;
 use crate::media_scheme::Served;
 use crate::picked::PickedTargets;
 use crate::preview::{PreviewKind, PreviewSource, ProxyFailed, ProxyProgress, ProxyReady};
@@ -55,7 +54,6 @@ pub mod error;
 pub mod exports;
 pub mod guard;
 pub mod import;
-pub mod keyed_worker;
 pub mod logging;
 pub mod media_scheme;
 pub mod picked;
@@ -363,44 +361,18 @@ fn warn_kind(what: &'static str) -> impl Fn(&CommandError) {
     move |error| tracing::warn!(kind = error.kind.as_str(), "{what}")
 }
 
-/// The worker that makes thumbnails and the small copies of covers, one file at a time.
-struct ThumbnailWorker(KeyedWorker<SmallPicture>);
-
-/// What the thumbnail worker is asked for.
-enum SmallPicture {
-    /// The thumbnails of the file that is the piece's key.
-    Thumbnails { duration: Option<f64> },
-    /// The small copy of `cover`. The path of the copy goes to `reply`, or nothing when there
-    /// is none.
-    Cover {
-        cover: PathBuf,
-        reply: tauri::async_runtime::Sender<Option<PathBuf>>,
-    },
-}
-
-/// Starts the thumbnail worker. It answers through events, since the work outlives the
-/// command that asked for it.
-fn start_thumbnail_worker(app: &tauri::App) {
-    let handle = app.handle().clone();
-    let worker = KeyedWorker::start("thumbnails", move |path, wanted, cancel| {
-        let duration = match wanted {
-            SmallPicture::Thumbnails { duration } => duration,
-            SmallPicture::Cover { cover, reply } => {
-                let made = make_small_cover(&handle, &cover, cancel)
-                    .inspect_err(warn_kind("A small cover could not be made"));
-                // Room for the one answer, so it fails only when nobody waits for it any more.
-                let _ = reply.try_send(made.unwrap_or_default());
-                return;
-            }
-        };
-        let made = make_thumbnails(&handle, Path::new(path), duration, cancel);
+/// The piece of [`Background::Thumbnails`] work that makes the thumbnails of `path`. It answers
+/// through events, since the work outlives the command that asked for it.
+fn thumbnails_piece(app: tauri::AppHandle, path: String, duration: Option<f64>) -> Piece {
+    Box::new(move |cancel| {
+        let made = make_thumbnails(&app, Path::new(&path), duration, cancel);
         let sent = match made {
             // Cancelled: the UI no longer has the file and wants no answer.
             Ok(None) => Ok(()),
-            Ok(Some(found)) => handle.emit(
+            Ok(Some(found)) => app.emit(
                 thumbnails::READY_EVENT,
                 ThumbnailsReady {
-                    path: path.to_owned(),
+                    path,
                     poster: found.poster.to_string_lossy().into_owned(),
                     strip: found
                         .strip
@@ -411,20 +383,28 @@ fn start_thumbnail_worker(app: &tauri::App) {
             ),
             Err(error) => {
                 warn_kind("Thumbnails could not be made")(&error);
-                handle.emit(
-                    thumbnails::FAILED_EVENT,
-                    ThumbnailsFailed {
-                        path: path.to_owned(),
-                        error,
-                    },
-                )
+                app.emit(thumbnails::FAILED_EVENT, ThumbnailsFailed { path, error })
             }
         };
         if let Err(error) = sent {
             tracing::warn!("The UI could not be told about thumbnails: {error}");
         }
-    });
-    app.manage(ThumbnailWorker(worker));
+    })
+}
+
+/// The piece of [`Background::Thumbnails`] work that makes the small copy of `cover`. The path
+/// of the copy goes to `reply`, or nothing when there is none.
+fn small_cover_piece(
+    app: tauri::AppHandle,
+    cover: PathBuf,
+    reply: tauri::async_runtime::Sender<Option<PathBuf>>,
+) -> Piece {
+    Box::new(move |cancel| {
+        let made = make_small_cover(&app, &cover, cancel)
+            .inspect_err(warn_kind("A small cover could not be made"));
+        // Room for the one answer, so it fails only when nobody waits for it any more.
+        let _ = reply.try_send(made.unwrap_or_default());
+    })
 }
 
 /// Makes or finds the thumbnails of `source` in the app's cache directory.
@@ -477,52 +457,41 @@ fn toolchain(app: &tauri::AppHandle) -> Result<Toolchain, CommandError> {
         .get_or_locate(|| find_current_ffmpeg(app))?)
 }
 
-/// The worker that makes preview proxies, one file at a time. Its payload is what the file
-/// holds. It is apart from the thumbnail worker, so that a proxy, which takes minutes for a
-/// film, does not keep the Library's pictures waiting.
-struct ProxyWorker(ProxyQueue<MediaInfo>);
-
-/// Starts the proxy worker. Like the thumbnail worker it answers through events.
-fn start_proxy_worker(app: &tauri::App) {
-    let handle = app.handle().clone();
-    let worker = KeyedWorker::start("proxies", move |path, media, cancel| {
+/// The piece of [`Background::Proxies`] work that makes the proxy of `path`, which holds
+/// `media`. Its lane is apart from the thumbnails', so that a proxy, which takes minutes for a
+/// film, does not keep the Library's pictures waiting. Like those it answers through events.
+fn proxy_piece(app: tauri::AppHandle, path: String, media: MediaInfo) -> Piece {
+    Box::new(move |cancel| {
         let told = |sent: tauri::Result<()>| {
             if let Err(error) = sent {
                 tracing::warn!("The UI could not be told about a preview: {error}");
             }
         };
         let mut on_progress = |fraction: f64| {
-            told(handle.emit(
+            told(app.emit(
                 preview::PROGRESS_EVENT,
                 ProxyProgress {
-                    path: path.to_owned(),
+                    path: path.clone(),
                     fraction,
                 },
             ));
         };
-        match build_proxy(&handle, Path::new(path), &media, cancel, &mut on_progress) {
+        match build_proxy(&app, Path::new(&path), &media, cancel, &mut on_progress) {
             // Cancelled: the UI no longer shows the file and wants no answer.
             Ok(None) => {}
-            Ok(Some(file)) => told(handle.emit(
+            Ok(Some(file)) => told(app.emit(
                 preview::READY_EVENT,
                 ProxyReady {
-                    path: path.to_owned(),
+                    path,
                     file: file.to_string_lossy().into_owned(),
                 },
             )),
             Err(error) => {
                 warn_kind("A preview could not be made")(&error);
-                told(handle.emit(
-                    preview::FAILED_EVENT,
-                    ProxyFailed {
-                        path: path.to_owned(),
-                        error,
-                    },
-                ));
+                told(app.emit(preview::FAILED_EVENT, ProxyFailed { path, error }));
             }
         }
-    });
-    app.manage(ProxyWorker(ProxyQueue::new(worker)));
+    })
 }
 
 /// Makes the proxy of `source` in the app's cache directory.
@@ -565,7 +534,8 @@ async fn open_preview(app: tauri::AppHandle, path: String) -> Result<PreviewSour
             // played as it is is let in here, this one file, until the app ends.
             (PreviewKind::Direct, _) => app.state::<Served>().let_in(source.to_owned()),
             (PreviewKind::Proxy, None) => {
-                let ticket = app.state::<ProxyWorker>().0.request(path.clone(), media);
+                let piece = proxy_piece(app.clone(), path.clone(), media);
+                let ticket = app.state::<ProxyQueue>().request(&path, piece);
                 found.ticket = Some(ticket);
             }
             (PreviewKind::Proxy, Some(_)) => {}
@@ -596,10 +566,10 @@ async fn find_cover(app: tauri::AppHandle, path: String) -> Result<Option<String
 /// Makes a small copy of the cover picture beside the file at `path`, for the Library's rows,
 /// and returns its path: nothing when there is no cover, or it is no picture FFmpeg can read.
 ///
-/// The answer comes when the thumbnail worker gets to it, which may take a while.
+/// The answer comes when the lane of the thumbnails gets to it, which may take a while.
 #[tauri::command]
 async fn small_cover(app: tauri::AppHandle, path: String) -> Result<Option<String>, CommandError> {
-    /// Tells the pieces of the worker apart: each has an answer of its own to give.
+    /// Tells the pieces of the lane apart: each has an answer of its own to give.
     static ASKED: AtomicU64 = AtomicU64::new(0);
     app.state::<ChosenPaths>().check(&path)?;
     let cover = blocking("The search for a cover", move || {
@@ -611,10 +581,10 @@ async fn small_cover(app: tauri::AppHandle, path: String) -> Result<Option<Strin
     let (reply, mut answer) = tauri::async_runtime::channel(1);
     // No path, so it is no file's thumbnails.
     let key = format!("cover {}", ASKED.fetch_add(1, Ordering::Relaxed));
-    app.state::<ThumbnailWorker>()
-        .0
-        .submit(key, SmallPicture::Cover { cover, reply });
-    // Nothing comes when the worker refuses the piece, or drops it as the app exits.
+    let piece = small_cover_piece(app.clone(), cover, reply);
+    app.state::<Exports>()
+        .submit(Background::Thumbnails, &key, piece);
+    // Nothing comes when the lane refuses the piece, or drops it as the app exits.
     let copy = answer.recv().await.flatten();
     Ok(copy.map(|copy| copy.to_string_lossy().into_owned()))
 }
@@ -622,8 +592,8 @@ async fn small_cover(app: tauri::AppHandle, path: String) -> Result<Option<Strin
 /// Says that the opening of `path` that got `ticket` no longer wants the proxy. Unless the file
 /// was opened again since, work on it stops and nothing is left in the cache.
 #[tauri::command]
-fn cancel_preview(worker: tauri::State<'_, ProxyWorker>, path: String, ticket: u64) {
-    worker.0.cancel(&path, ticket);
+fn cancel_preview(proxies: tauri::State<'_, ProxyQueue>, path: String, ticket: u64) {
+    proxies.cancel(&path, ticket);
 }
 
 /// Asks for the poster and the thumbnail strip of the file at `path`. `duration` is its
@@ -637,21 +607,23 @@ fn cancel_preview(worker: tauri::State<'_, ProxyWorker>, path: String, ticket: u
 // work, so the main thread is not held up. The same goes for `cancel_thumbnails`.
 #[tauri::command]
 fn request_thumbnails(
+    app: tauri::AppHandle,
     chosen: tauri::State<'_, ChosenPaths>,
-    worker: tauri::State<'_, ThumbnailWorker>,
+    exports: tauri::State<'_, Exports>,
     path: String,
     duration: Option<f64>,
 ) -> Result<(), CommandError> {
     chosen.check(&path)?;
-    worker.0.submit(path, SmallPicture::Thumbnails { duration });
+    let piece = thumbnails_piece(app, path.clone(), duration);
+    exports.submit(Background::Thumbnails, &path, piece);
     Ok(())
 }
 
 /// Says that the thumbnails of the file at `path` are no longer wanted. Work on them stops;
 /// no event follows.
 #[tauri::command]
-fn cancel_thumbnails(worker: tauri::State<'_, ThumbnailWorker>, path: String) {
-    worker.0.cancel(&path);
+fn cancel_thumbnails(exports: tauri::State<'_, Exports>, path: String) {
+    exports.cancel_key(Background::Thumbnails, &path);
 }
 
 /// Returns the user's settings.
@@ -771,8 +743,9 @@ fn tell_emptied(app: &tauri::AppHandle, summary: String) {
     }
 }
 
-/// Starts the export queue. Its jobs run with the FFmpeg the app uses at the time, and tell the
-/// UI through `export://changed` and `export://progress`.
+/// Starts the export queue, with the [`ProxyQueue`] on its lane of proxies. Its jobs run with the
+/// FFmpeg the app uses at the time, and tell the UI through `export://changed` and
+/// `export://progress`. Thumbnails and proxies run in its background lanes.
 fn start_exports(app: &tauri::App) {
     let runner = app.handle().clone();
     let run: Box<exports::Run> = Box::new(move |job, work, cancel, on_line| {
@@ -850,7 +823,9 @@ fn start_exports(app: &tauri::App) {
             tracing::warn!("The UI could not be told about an export: {error}");
         }
     });
-    app.manage(Exports::new(run, notify));
+    let exports = Exports::new(run, notify);
+    app.manage(ProxyQueue::new(exports.clone()));
+    app.manage(exports);
 }
 
 /// Tests which video encoders work, in the background, so that the first export need not wait.
@@ -1251,15 +1226,13 @@ fn set_menu(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Ends the work of the workers, the exports and the questions to FFmpeg, so that no FFmpeg
-/// outlives the app and no unfinished file stays behind. A piece that does not stop is not waited
-/// for: the app must exit.
+/// Ends the exports with their thumbnails and proxies, and the questions to FFmpeg, so that no
+/// FFmpeg outlives the app and no unfinished file stays behind. A piece that does not stop is
+/// not waited for: the app must exit.
 fn stop_background_work(app: &tauri::AppHandle) {
     /// For all together.
     const LIMIT: Duration = Duration::from_secs(2);
     // Not there when the app exits because it could not start.
-    let thumbnails = app.try_state::<ThumbnailWorker>();
-    let proxies = app.try_state::<ProxyWorker>();
     let exports = app.try_state::<Exports>();
     let until = Instant::now() + LIMIT;
     let encoders = app.try_state::<Encoders>();
@@ -1269,13 +1242,9 @@ fn stop_background_work(app: &tauri::AppHandle) {
     let questions = app.state::<Questions>();
     // INVARIANT: told before the first wait, so that all stop at the same time.
     questions.close();
-    if let Some(proxies) = &proxies {
-        proxies.0.close();
-    }
     let left = || until.saturating_duration_since(Instant::now());
+    // The first wait: it stops exports, thumbnails and proxies at once.
     let ended = exports.is_none_or(|exports| exports.shutdown(left()))
-        & thumbnails.is_none_or(|worker| worker.0.shutdown(left()))
-        & proxies.is_none_or(|worker| worker.0.shutdown(left()))
         & questions.wait(left())
         & encoders.is_none_or(|encoders| encoders.wait(left()));
     if !ended {
@@ -1411,8 +1380,6 @@ pub fn run() {
             // Logging first, so that what the settings have to report is recorded.
             start_logging(app);
             load_settings(app);
-            start_thumbnail_worker(app);
-            start_proxy_worker(app);
             start_exports(app);
             start_encoder_test(app);
             #[cfg(target_os = "macos")]
