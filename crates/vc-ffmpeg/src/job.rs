@@ -1461,6 +1461,7 @@ mod tests {
             let started = Instant::now();
             thread::spawn(move || {
                 let mut lines = Vec::new();
+                let mut handling = Duration::ZERO;
                 let result = run_with_output(
                     Path::new("/bin/sh"),
                     &strings(&["-c", &script]),
@@ -1468,19 +1469,21 @@ mod tests {
                     &CancelToken::default(),
                     &mut |line: &str| {
                         // Slow: `yes` prints many lines in this time, so one is always waiting.
-                        // Not slower, as a batch of `WAITING_LINES` may be taken before the exit
-                        // is noticed, and that time counts against the bound below.
+                        let start = Instant::now();
                         thread::sleep(Duration::from_micros(200));
                         lines.push(line.to_owned());
+                        handling += start.elapsed();
                     },
                 );
-                let _ = sender.send((result, lines));
+                let _ = sender.send((result, lines, handling));
             });
 
-            let (result, lines) = receiver
+            let (result, lines, handling) = receiver
                 .recv_timeout(Duration::from_secs(10))
                 .expect("run_with_output did not return");
-            let took = started.elapsed();
+            // The time `on_line` took is the caller's: a slow machine sleeps far longer than
+            // asked (1268 lines took 2.4 s on a CI Mac). What is bounded is the waiting.
+            let took = started.elapsed().saturating_sub(handling);
 
             assert!(matches!(result, Ok(JobEnd::Finished)), "{result:?}");
             assert_eq!(lines.first().map(String::as_str), Some("first"));
