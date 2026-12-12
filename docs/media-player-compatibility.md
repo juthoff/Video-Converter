@@ -64,8 +64,24 @@ is what Apple's decoders require, and the default profile respects it:
   the source has it; 10-bit H.264 does not play and is re-encoded.
 - H.264 High profile up to level 5.1 and HEVC Main and Main 10 are safe choices.
 
-These limits are assumptions until verified on real devices; issue tracking for that lives in
-milestone M3.
+These limits are assumptions until verified on real devices (issue #21). Each claim is checked by
+exporting the clip below with the app, copying it to Media Player and playing it in Safari on a
+current iPhone and iPad. "Copied" means exported with the defaults, which keep video that already
+fits as it is and add the silent track Media Player needs when a clip has no sound. A row is verified once it names the device, the iOS or iPadOS version
+and what was seen; a claim that turns out wrong is corrected above, and in `vc-core::export`,
+before its row is filled in.
+
+| Claim | Clip to export | iPhone (model, iOS) | iPad (model, iPadOS) |
+|---|---|---|---|
+| `hvc1` plays | testkit `mp4-hvc1-aac`, copied | not yet verified | not yet verified |
+| `hev1` does not play | testkit `mp4-hev1-aac`, unchanged (not exported) | not yet verified | not yet verified |
+| 8-bit 4:2:0 H.264 plays | testkit `mp4-h264-aac`, copied | not yet verified | not yet verified |
+| 10-bit HEVC (Main 10) plays | `ffmpeg -f lavfi -i testsrc2=s=1920x1080:r=30:d=5 -c:v libx265 -pix_fmt yuv420p10le -tag:v hvc1 hevc10.mp4`, copied | not yet verified | not yet verified |
+| 10-bit H.264 (High 10) does not play | testkit `mkv-h264-ten-bit`, remuxed with `-c copy` to MP4 outside the app | not yet verified | not yet verified |
+| 10-bit H.264 is re-encoded and then plays | testkit `mkv-h264-ten-bit`, exported with the defaults | not yet verified | not yet verified |
+| H.264 High at level 5.1 plays (4K) | `ffmpeg -f lavfi -i testsrc2=s=3840x2160:r=30:d=5 -c:v libx264 -profile:v high -level 5.1 -pix_fmt yuv420p h264-4k.mp4`, copied | not yet verified | not yet verified |
+| HEVC Main plays at 4K and 60 frames a second | `ffmpeg -f lavfi -i testsrc2=s=3840x2160:r=60:d=5 -c:v libx265 -pix_fmt yuv420p -tag:v hvc1 hevc-4k60.mp4`, copied | not yet verified | not yet verified |
+| H.264 at 1080p and 120 frames a second plays | `ffmpeg -f lavfi -i testsrc2=s=1920x1080:r=120:d=5 -c:v libx264 -profile:v high -pix_fmt yuv420p h264-120.mp4`, copied | not yet verified | not yet verified |
 
 ## Subtitles
 

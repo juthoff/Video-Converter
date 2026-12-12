@@ -53,11 +53,48 @@ The file also has to reach the webview. The options:
   transport stream), and a variable frame rate makes the frame arithmetic approximate. The cut
   logic of M4 has to turn player times into source times with what the probe says, not assume
   they are the same.
-- Known gap: when a file's sound starts before its picture, as in many transport streams, the
-  proxy's first frame lands one frame after zero instead of at zero, and the timecode is one
-  frame off against the source (issue #103).
-- HDR sources are converted to 8-bit without tone mapping and may look flat in the preview.
+- When a file's sound starts before its picture, as in many transport streams, the proxy's
+  first frame still lands at zero (issue #103, checked by the proxy's integration tests).
+- HDR sources are tone-mapped to normal colours when FFmpeg has `zscale` and converted without
+  tone mapping otherwise, where they may look flat (issue #100).
 - The cache grows with every file opened. Enforcing `cacheLimitMb` is issue #41.
 - The asset protocol can read whatever its scope allows. The scope is therefore kept to the
-  cache folders plus single opened files, and `open_preview` should only accept files that came
-  in through the import (issue #78).
+  cache folders plus single opened files, and `open_preview` accepts only files the user chose
+  (`ChosenPaths`, issue #78).
+- The rule was reasoned about for WebKit and Chromium, not tried on every webview. The checklist
+  below records what was tried (issue #97); the rule is widened or narrowed from its results,
+  with tests in `vc-core`.
+
+## Verification
+
+Each testkit clip (`crates/vc-testkit`, created by `cargo test`) is opened in the running app
+(`npm run tauri dev`) on each system. For each it is checked that:
+
+1. it plays directly or through a proxy, as `playback` says;
+2. a seek to the middle and back to the start shows the right picture without a long wait (the
+   asset protocol answers range requests);
+3. the arrow keys step one frame at a time, and the timecode at a frame boundary names the frame
+   that is shown.
+
+"Expected" names the first reason `playback` finds; a file may have more. A cell is filled
+with the date, the OS version and "ok" or what went wrong. On Linux the
+installed GStreamer plugins decide what plays, so the distribution and the plugin packages are
+named as well.
+
+| Clip | Expected | macOS (WebKit) | Windows (WebView2) | Linux (WebKitGTK) |
+|---|---|---|---|---|
+| `mp4-h264-aac` | direct | not yet tried | not yet tried | not yet tried |
+| `mp4-h264-aac-no-faststart` | direct | not yet tried | not yet tried | not yet tried |
+| `m4v-h264-aac` | direct | not yet tried | not yet tried | not yet tried |
+| `m4a-aac` | direct (no video) | not yet tried | not yet tried | not yet tried |
+| `mp4-h264-no-audio` | direct | not yet tried | not yet tried | not yet tried |
+| `mp4-rich` | direct | not yet tried | not yet tried | not yet tried |
+| `mp4-fragmented` | direct | not yet tried | not yet tried | not yet tried |
+| `mp4-ac3-then-aac` | proxy (main audio AC-3) | not yet tried | not yet tried | not yet tried |
+| `mp4-hvc1-aac` | proxy (HEVC) | not yet tried | not yet tried | not yet tried |
+| `mp4-hev1-aac` | proxy (HEVC) | not yet tried | not yet tried | not yet tried |
+| `mkv-h264-ac3` | proxy (Matroska, AC-3) | not yet tried | not yet tried | not yet tried |
+| `mkv-h264-ten-bit` | proxy (10-bit) | not yet tried | not yet tried | not yet tried |
+| `mkv-h264-surround` | proxy (AC-3 5.1) | not yet tried | not yet tried | not yet tried |
+| `mov-prores-pcm` | proxy (ProRes, PCM) | not yet tried | not yet tried | not yet tried |
+| `avi-mpeg4-mp2` | proxy (MPEG-4 Part 2, MP2) | not yet tried | not yet tried | not yet tried |
