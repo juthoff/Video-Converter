@@ -27,20 +27,56 @@ const PROXY_MAX_WIDTH: u32 = 2160;
 /// 8 bits hold neither, and not every webview shows them right.
 pub(crate) fn to_normal_colors(video: Option<&VideoProps>, tone_mapping: bool) -> Option<String> {
     let video = video?;
+    let rgb = is_rgb(video);
+    let bt709 = video.color_space.as_deref() == Some("bt709");
     match video.color_transfer.as_deref() {
         // `tonemap` works on light and not on its encoded form, hence a step before it and one
         // after. `zscale` is told what it gets, since it fails for a file that says only a part.
-        Some(transfer) if video.is_hdr() && tone_mapping => Some(format!(
-            "zscale=tin={transfer}:pin=bt2020:min=bt2020nc:t=linear:npl=100,format=gbrpf32le,\
-             zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
-        )),
+        // The matrix is the source's own (#130); any it does not name, or that `zscale` cannot
+        // read with PQ or HLG (`bt2020c`, ICtCp), is taken for the usual `bt2020nc`.
+        Some(transfer) if video.is_hdr() && tone_mapping => {
+            let matrix = if rgb {
+                "gbr"
+            } else if bt709 {
+                "bt709"
+            } else {
+                "bt2020nc"
+            };
+            Some(format!(
+                "zscale=tin={transfer}:pin=bt2020:min={matrix}:t=linear:npl=100,format=gbrpf32le,\
+                 zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+            ))
+        }
+        // `colorspace` takes YUV only; FFmpeg's own conversion of RGB in front of it gets the
+        // colours wrong, so RGB is left as it is.
+        _ if rgb => None,
         // The colours are right, but HDR stays flat: that takes `zscale`, which not every FFmpeg
-        // has.
-        _ if video.is_hdr() || video.has_wide_gamut() => Some(
-            "colorspace=all=bt709:ispace=bt2020ncl:iprimaries=bt2020:itrc=bt2020-10".to_owned(),
-        ),
+        // has. `colorspace` reads no constant luminance either.
+        _ if video.is_hdr() || video.has_wide_gamut() => {
+            let matrix = if bt709 { "bt709" } else { "bt2020ncl" };
+            Some(format!(
+                "colorspace=all=bt709:ispace={matrix}:iprimaries=bt2020:itrc=bt2020-10"
+            ))
+        }
         _ => None,
     }
+}
+
+/// The filter that must come before any scaling, if the source needs one: `scale` cannot read
+/// constant luminance (`bt2020c`), so such a source is said to be `bt2020nc`, the nearest matrix
+/// FFmpeg's filters know. Its colours are then a little off, but it gets a preview (#130).
+pub(crate) fn before_scaling(video: Option<&VideoProps>) -> Option<&'static str> {
+    let video = video?;
+    (video.color_space.as_deref() == Some("bt2020c")).then_some("setparams=colorspace=bt2020nc")
+}
+
+/// Whether the picture is stored as RGB rather than YUV, as its pixel format or matrix says.
+fn is_rgb(video: &VideoProps) -> bool {
+    video.color_space.as_deref() == Some("gbr")
+        || video
+            .pixel_format
+            .as_deref()
+            .is_some_and(|format| format.starts_with("gbr"))
 }
 
 /// How long after FFmpeg's zero the main video starts, in seconds, if it does. The player counts
@@ -106,6 +142,7 @@ pub fn proxy_args(
                 .as_ref()
                 .map(|lead| format!("setpts=PTS-round({lead}/TB)"))
                 .into_iter()
+                .chain(before_scaling(video.video.as_ref()).map(str::to_owned))
                 .chain([scale])
                 // After the scaling: fewer pixels to convert.
                 .chain(to_normal_colors(video.video.as_ref(), tone_mapping))
@@ -305,6 +342,16 @@ mod tests {
     //!     only: the value after `-vf`.
     //! 28. BT.2020 video that is not HDR gets normal colours; any other video is left as it is,
     //!     whatever the FFmpeg can do: the value after `-vf`.
+    //! 29. Tone mapping reads the source with the matrix it says (`min=`): `bt709` and
+    //!     `bt2020nc` as themselves, anything else and none as `bt2020nc` (issue #130): the
+    //!     value after `-vf`. (`bt2020c` is covered by the setparams test.)
+    //! 30. Tone mapping reads a source stored as RGB as RGB (`min=gbr`), whether its pixel format
+    //!     (`gbr…`) or its matrix (`gbr`) says so: the value after `-vf`.
+    //! 31. Without tone mapping, `colorspace` reads the source as `bt709` when it says so and as
+    //!     `bt2020ncl` otherwise, also for `bt2020c`, which it has no input for: the value after
+    //!     `-vf`.
+    //! 32. A source stored as RGB gets no `colorspace` filter, which takes only YUV, by its pixel
+    //!     format or its matrix: the value after `-vf`.
     //!
     //! `build` (fake ffmpeg)
     //! 9. FFmpeg is run once with `proxy_args` for `<out>.part`, into a folder that is created;
@@ -401,6 +448,7 @@ mod tests {
                 bit_depth: Some(8),
                 color_transfer: None,
                 color_primaries: None,
+                color_space: None,
                 cover_art: false,
             }),
             ..bare(index, StreamKind::Video, "h264")
@@ -418,6 +466,7 @@ mod tests {
                 bit_depth: Some(8),
                 color_transfer: None,
                 color_primaries: None,
+                color_space: None,
                 cover_art: true,
             }),
             ..bare(index, StreamKind::Video, "mjpeg")
@@ -776,6 +825,174 @@ mod tests {
                 let args = args_with(&film, tone_mapping);
                 assert_eq!(value_after(&args, "-vf"), SCALED, "{film:?}");
             }
+        }
+    }
+
+    /// `film` with its video stored in the pixel format `pixel_format`.
+    fn stored_as(mut film: MediaInfo, pixel_format: &str) -> MediaInfo {
+        let video = film.streams[0].video.as_mut().unwrap();
+        video.pixel_format = Some(pixel_format.to_owned());
+        film
+    }
+
+    /// The value after `-vf` when `zscale` reads the source with the matrix `matrix`.
+    fn tone_mapped(transfer: &str, matrix: &str) -> String {
+        format!(
+            "{SCALED},zscale=tin={transfer}:pin=bt2020:min={matrix}:t=linear:npl=100,\
+             format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+        )
+    }
+
+    #[test]
+    fn hdr_stored_as_rgb_is_tone_mapped_as_rgb() {
+        for transfer in ["smpte2084", "arib-std-b67"] {
+            for pixel_format in ["gbrp10le", "gbrp", "gbrpf32le"] {
+                let film = stored_as(colored(Some(transfer), Some("bt2020")), pixel_format);
+
+                let filters = value_after(&args_with(&film, true), "-vf");
+
+                assert_eq!(filters, tone_mapped(transfer, "gbr"), "{pixel_format}");
+            }
+        }
+    }
+
+    #[test]
+    fn rgb_gets_no_colorspace_filter_since_that_takes_only_yuv() {
+        for pixel_format in ["gbrp10le", "gbrp"] {
+            let hdr = stored_as(colored(Some("smpte2084"), Some("bt2020")), pixel_format);
+            let wide = stored_as(colored(Some("bt2020-10"), Some("bt2020")), pixel_format);
+            for (film, tone_mapping) in [(hdr, false), (wide.clone(), false), (wide, true)] {
+                let filters = value_after(&args_with(&film, tone_mapping), "-vf");
+
+                assert_eq!(filters, SCALED, "{pixel_format}, {tone_mapping}: {film:?}");
+            }
+        }
+    }
+
+    /// `film` with its video saying it is stored with the matrix `matrix`, by ffprobe's name.
+    fn in_matrix(mut film: MediaInfo, matrix: Option<&str>) -> MediaInfo {
+        let video = film.streams[0].video.as_mut().unwrap();
+        video.color_space = matrix.map(str::to_owned);
+        film
+    }
+
+    /// The value after `-vf` when `colorspace` reads the source with the matrix `ispace`.
+    fn normal_colors_from(ispace: &str) -> String {
+        format!("{SCALED},colorspace=all=bt709:ispace={ispace}:iprimaries=bt2020:itrc=bt2020-10")
+    }
+
+    #[test]
+    fn hdr_is_tone_mapped_from_the_matrix_its_source_says() {
+        for transfer in ["smpte2084", "arib-std-b67"] {
+            for (said, read) in [
+                (Some("bt709"), "bt709"),
+                (Some("bt2020nc"), "bt2020nc"),
+                (Some("unknown"), "bt2020nc"),
+                (Some("ictcp"), "bt2020nc"),
+                (Some("smpte170m"), "bt2020nc"),
+                (None, "bt2020nc"),
+            ] {
+                let film = in_matrix(colored(Some(transfer), Some("bt2020")), said);
+
+                let filters = value_after(&args_with(&film, true), "-vf");
+
+                assert_eq!(filters, tone_mapped(transfer, read), "{said:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hdr_that_says_it_is_rgb_is_tone_mapped_as_rgb() {
+        for transfer in ["smpte2084", "arib-std-b67"] {
+            // The matrix says so, or the pixel format does, whatever the matrix says.
+            for (pixel_format, said) in [
+                ("yuv420p10le", Some("gbr")),
+                ("gbrp10le", Some("gbr")),
+                ("gbrp10le", Some("bt2020nc")),
+                ("gbrp10le", Some("unknown")),
+            ] {
+                let film = colored(Some(transfer), Some("bt2020"));
+                let film = in_matrix(stored_as(film, pixel_format), said);
+
+                let filters = value_after(&args_with(&film, true), "-vf");
+
+                assert_eq!(
+                    filters,
+                    tone_mapped(transfer, "gbr"),
+                    "{pixel_format}, {said:?}"
+                );
+            }
+        }
+    }
+
+    /// Neither `scale` nor `colorspace` reads constant luminance, and `zscale` refuses it with PQ
+    /// and HLG: a `bt2020c` source is said to be `bt2020nc` before the scaling and read as such.
+    #[test]
+    fn constant_luminance_is_read_as_the_nearest_matrix_ffmpeg_knows() {
+        let constant =
+            |transfer| in_matrix(colored(Some(transfer), Some("bt2020")), Some("bt2020c"));
+        let before = "setparams=colorspace=bt2020nc";
+        for (film, tone_mapping, after) in [
+            (
+                constant("smpte2084"),
+                true,
+                tone_mapped("smpte2084", "bt2020nc"),
+            ),
+            (
+                constant("arib-std-b67"),
+                true,
+                tone_mapped("arib-std-b67", "bt2020nc"),
+            ),
+            (
+                constant("smpte2084"),
+                false,
+                normal_colors_from("bt2020ncl"),
+            ),
+            (constant("bt2020-10"), true, normal_colors_from("bt2020ncl")),
+        ] {
+            let filters = value_after(&args_with(&film, tone_mapping), "-vf");
+
+            assert_eq!(
+                filters,
+                format!("{before},{after}"),
+                "{tone_mapping}: {film:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_tone_mapping_the_matrix_is_bt709_when_the_source_says_so_and_else_bt2020() {
+        let hdr = |matrix| in_matrix(colored(Some("smpte2084"), Some("bt2020")), matrix);
+        let wide = |matrix| in_matrix(colored(Some("bt2020-10"), Some("bt2020")), matrix);
+        for (said, read) in [
+            (Some("bt709"), "bt709"),
+            (Some("bt2020nc"), "bt2020ncl"),
+            (Some("unknown"), "bt2020ncl"),
+            (Some("ictcp"), "bt2020ncl"),
+            (None, "bt2020ncl"),
+        ] {
+            for (film, tone_mapping) in
+                [(hdr(said), false), (wide(said), false), (wide(said), true)]
+            {
+                let filters = value_after(&args_with(&film, tone_mapping), "-vf");
+
+                assert_eq!(
+                    filters,
+                    normal_colors_from(read),
+                    "{said:?}, {tone_mapping}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_that_says_it_is_rgb_gets_no_colorspace_filter() {
+        let hdr = in_matrix(colored(Some("smpte2084"), Some("bt2020")), Some("gbr"));
+        let wide = in_matrix(colored(Some("bt2020-10"), Some("bt2020")), Some("gbr"));
+        for (film, tone_mapping) in [(hdr, false), (wide.clone(), false), (wide, true)] {
+            let filters = value_after(&args_with(&film, tone_mapping), "-vf");
+
+            assert_eq!(filters, SCALED, "{tone_mapping}: {film:?}");
         }
     }
 
