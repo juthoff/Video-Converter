@@ -1305,7 +1305,17 @@ fn open_window(app: &tauri::App) -> tauri::Result<()> {
         .windows
         .first()
         .expect("tauri.conf.json describes a window");
+    // Ways out that no navigation takes: WebRTC and host-name lookups (`guard.rs`).
+    let dev_host = dev_url
+        .as_ref()
+        .and_then(|url| url.host_str())
+        .map(str::to_owned);
     let mut builder = WebviewWindowBuilder::from_config(app, window)?
+        .initialization_script_for_all_frames(guard::NO_EXITS_SCRIPT);
+    if cfg!(windows) {
+        builder = builder.additional_browser_args(&guard::browser_args(dev_host.as_deref()));
+    }
+    let mut builder = builder
         .on_navigation(move |url| {
             let stays = is_app_url(url, dev_url.as_ref(), cfg!(windows));
             if !stays {
