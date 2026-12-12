@@ -5,7 +5,8 @@
 //! told as a whole, and the progress of every running job at least once a second, also while
 //! FFmpeg says nothing because it moves the index to the front.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -151,14 +152,14 @@ impl Exports {
                 format!("{MAX_UNFINISHED} exports wait already. Add more when some are done."),
             ));
         }
-        if state.queue.is_unfinished_source(source) {
+        if is_unfinished_source(&state.queue, source) {
             return Err(CommandError::new(
                 ErrorKind::InvalidArgument,
                 "This file is being exported already.",
             ));
         }
         let target = if replace {
-            if state.queue.is_target(target) {
+            if is_target(&state.queue, target) {
                 return Err(CommandError::new(
                     ErrorKind::InvalidArgument,
                     "Another export goes to that file already.",
@@ -206,7 +207,7 @@ impl Exports {
         };
         let wanted = PathBuf::from(&job.target);
         if job.replace {
-            if state.queue.is_target(&wanted) {
+            if is_target(&state.queue, &wanted) {
                 return;
             }
         } else {
@@ -260,10 +261,67 @@ impl Exports {
 /// ended takes.
 // INVARIANT: called under the queue's lock, so that two jobs added at once get two names.
 fn free_target(queue: &Queue, target: &Path) -> Result<PathBuf, CommandError> {
+    let taken: HashSet<PathBuf> = queue
+        .unfinished_jobs()
+        .map(|job| place(Path::new(&job.target)))
+        .collect();
+    // Every numbered name lies in the folder of `target` (`numbered_name` in vc-core changes
+    // only the file name), so that folder is resolved once, not for each.
+    let folder = target.parent().map(resolved);
     free_name(target, |path| {
-        queue.is_target(path) || path.symlink_metadata().is_ok()
+        // INVARIANT: built as `place` builds it, or `taken` misses the jobs that go here.
+        let wanted = match (&folder, path.file_name()) {
+            (Some(folder), Some(name)) => fold_case(folder.join(name)),
+            _ => place(path),
+        };
+        taken.contains(&wanted) || path.symlink_metadata().is_ok()
     })
     .ok_or_else(|| CommandError::new(ErrorKind::Io, "Every name for the file is taken."))
+}
+
+/// Whether a job that has not ended goes to the file `path` names.
+fn is_target(queue: &Queue, path: &Path) -> bool {
+    let wanted = place(path);
+    queue
+        .unfinished_jobs()
+        .any(|job| place(Path::new(&job.target)) == wanted)
+}
+
+/// Whether a job that has not ended exports the file `path` names.
+fn is_unfinished_source(queue: &Queue, path: &Path) -> bool {
+    let wanted = place(path);
+    queue
+        .unfinished_jobs()
+        .any(|job| place(Path::new(&job.source)) == wanted)
+}
+
+/// What two paths of the same file have in common, whether the file exists yet or not: its
+/// folder as the file system resolves it, with links and `..` gone, and its name.
+///
+/// On macOS and Windows letter case is ignored, as their usual file systems do (#143). On a
+/// volume there that tells case apart, two names that differ only in case are then taken for
+/// one file: a job gets a number it did not need, which is safe; two jobs writing one file is not.
+fn place(path: &Path) -> PathBuf {
+    fold_case(match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => resolved(folder).join(name),
+        _ => path.to_owned(),
+    })
+}
+
+/// `folder` as the file system resolves it, or as it is when it cannot (it does not exist yet).
+fn resolved(folder: &Path) -> PathBuf {
+    fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned())
+}
+
+/// `place` in one letter case where the system's usual file systems ignore case; see [`place`].
+fn fold_case(path: PathBuf) -> PathBuf {
+    if cfg!(any(target_os = "macos", windows)) {
+        // Unicode lower case only approximates how APFS and NTFS fold case, and names that
+        // differ only in Unicode normalization (NFC/NFD) are still told apart.
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path
+    }
 }
 
 impl Shared {
@@ -419,6 +477,17 @@ mod tests {
     //!    8a. It says so when a job did not stop in time: return value.
     //! 9. More than `MAX_UNFINISHED` exports, and a second export of a file that has one, are
     //!    refused: error kind and message.
+    //! 10. Where the file system ignores case (skipped where it tells case apart, with a
+    //!     `SKIPPED` note on stderr), names that differ only in case are one file (issue #143):
+    //!     10a. A replacing export to such a target of an unfinished job is refused: error
+    //!     kind and message.
+    //!     10b. An export that does not replace gets a number instead: target.
+    //!     10c. A second export of a source spelled in another case is refused: error message.
+    //!     10d. A failed replacing job is not tried again while another goes to its file in
+    //!     another case: runs that started, states.
+    //! 11. A target reached through another spelling of its folder, with `..` or (Unix) through
+    //!     a link to the folder, is the same target (issue #143): error kind and message.
+    //!     11a. An export that does not replace gets a number instead: target file name.
 
     use super::*;
     use std::sync::mpsc;
@@ -974,5 +1043,263 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Internal);
+    }
+
+    /// A folder for the files of one test, where its file system ignores case. Where it tells
+    /// case apart, names that differ in case are two files and there is nothing to test: `None`,
+    /// and a note in the test's output says the test `name` was skipped (`--nocapture` shows it).
+    fn case_blind_folder(name: &str) -> Option<tempfile::TempDir> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("probe"), "").unwrap();
+        if dir.path().join("PROBE").exists() {
+            Some(dir)
+        } else {
+            eprintln!("SKIPPED {name}: the file system of the temp folder tells case apart");
+            None
+        }
+    }
+
+    #[test]
+    fn a_replacing_export_to_a_name_that_differs_only_in_case_is_refused_where_case_is_ignored() {
+        let Some(dir) =
+            case_blind_folder("a_replacing_export_to_a_name_that_differs_only_in_case_is_refused")
+        else {
+            return;
+        };
+        let harness = harness(acts(&[(1, Act::Wait)]));
+        harness
+            .exports
+            .enqueue(
+                &dir.path().join("one.mkv"),
+                &dir.path().join("Film.mp4"),
+                true,
+                work(Class::Remux),
+            )
+            .unwrap();
+        harness.next_start();
+
+        let error = harness
+            .exports
+            .enqueue(
+                &dir.path().join("two.mkv"),
+                &dir.path().join("film.mp4"),
+                true,
+                work(Class::Remux),
+            )
+            .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(error.message, "Another export goes to that file already.");
+    }
+
+    #[test]
+    fn an_export_to_a_name_that_differs_only_in_case_gets_a_number_where_case_is_ignored() {
+        let Some(dir) =
+            case_blind_folder("an_export_to_a_name_that_differs_only_in_case_gets_a_number")
+        else {
+            return;
+        };
+        let harness = harness(acts(&[(1, Act::Wait)]));
+        harness
+            .exports
+            .enqueue(
+                &dir.path().join("one.mkv"),
+                &dir.path().join("Film.mp4"),
+                true,
+                work(Class::Remux),
+            )
+            .unwrap();
+        harness.next_start();
+
+        let second = harness
+            .exports
+            .enqueue(
+                &dir.path().join("two.mkv"),
+                &dir.path().join("film.mp4"),
+                false,
+                work(Class::Remux),
+            )
+            .unwrap();
+
+        assert_eq!(
+            Path::new(&second.target).file_name().unwrap(),
+            "film (2).mp4"
+        );
+    }
+
+    #[test]
+    fn a_second_export_of_a_source_spelled_in_another_case_is_refused_where_case_is_ignored() {
+        let Some(dir) =
+            case_blind_folder("a_second_export_of_a_source_spelled_in_another_case_is_refused")
+        else {
+            return;
+        };
+        let source = dir.path().join("a.mkv");
+        std::fs::write(&source, "film").unwrap();
+        let harness = harness(acts(&[(1, Act::Wait)]));
+        harness
+            .exports
+            .enqueue(
+                &source,
+                &dir.path().join("one.mp4"),
+                false,
+                work(Class::Remux),
+            )
+            .unwrap();
+        harness.next_start();
+
+        let error = harness
+            .exports
+            .enqueue(
+                &dir.path().join("A.mkv"),
+                &dir.path().join("two.mp4"),
+                false,
+                work(Class::Remux),
+            )
+            .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(error.message, "This file is being exported already.");
+    }
+
+    #[test]
+    fn a_target_reached_through_another_spelling_of_its_folder_is_the_same_target() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let harness = harness(acts(&[(1, Act::Wait)]));
+        harness
+            .exports
+            .enqueue(
+                &dir.path().join("one.mkv"),
+                &dir.path().join("film.mp4"),
+                true,
+                work(Class::Remux),
+            )
+            .unwrap();
+        harness.next_start();
+
+        let error = harness
+            .exports
+            .enqueue(
+                &dir.path().join("two.mkv"),
+                &dir.path().join("sub").join("..").join("film.mp4"),
+                true,
+                work(Class::Remux),
+            )
+            .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(error.message, "Another export goes to that file already.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_target_reached_through_a_link_to_its_folder_is_the_same_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = elsewhere.path().join("films");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let harness = harness(acts(&[(1, Act::Wait)]));
+        harness
+            .exports
+            .enqueue(
+                &dir.path().join("one.mkv"),
+                &dir.path().join("film.mp4"),
+                true,
+                work(Class::Remux),
+            )
+            .unwrap();
+        harness.next_start();
+
+        let error = harness
+            .exports
+            .enqueue(
+                &dir.path().join("two.mkv"),
+                &link.join("film.mp4"),
+                true,
+                work(Class::Remux),
+            )
+            .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(error.message, "Another export goes to that file already.");
+    }
+
+    /// The file name of the target of an export to `target` that does not replace, added while
+    /// a job that goes to `dir/film.mp4` runs.
+    fn numbered_beside_a_running_job(dir: &Path, target: &Path) -> std::ffi::OsString {
+        let harness = harness(acts(&[(1, Act::Wait)]));
+        harness
+            .exports
+            .enqueue(
+                &dir.join("one.mkv"),
+                &dir.join("film.mp4"),
+                false,
+                work(Class::Remux),
+            )
+            .unwrap();
+        harness.next_start();
+        let second = harness
+            .exports
+            .enqueue(&dir.join("two.mkv"), target, false, work(Class::Remux))
+            .unwrap();
+        Path::new(&second.target).file_name().unwrap().to_owned()
+    }
+
+    #[test]
+    fn an_export_to_a_taken_target_spelled_with_dot_dot_gets_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+
+        let name = numbered_beside_a_running_job(
+            dir.path(),
+            &dir.path().join("sub").join("..").join("film.mp4"),
+        );
+
+        assert_eq!(name, "film (2).mp4");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_to_a_taken_target_reached_through_a_link_gets_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = elsewhere.path().join("films");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+
+        let name = numbered_beside_a_running_job(dir.path(), &link.join("film.mp4"));
+
+        assert_eq!(name, "film (2).mp4");
+    }
+
+    #[test]
+    fn a_replacing_job_is_not_tried_again_while_another_goes_to_its_file_in_another_case() {
+        let Some(dir) = case_blind_folder(
+            "a_replacing_job_is_not_tried_again_while_another_goes_to_its_file_in_another_case",
+        ) else {
+            return;
+        };
+        let harness = harness(acts(&[(1, Act::Fail), (2, Act::Wait)]));
+        let enqueue = |source: &str, target: &str| {
+            harness
+                .exports
+                .enqueue(
+                    &dir.path().join(source),
+                    &dir.path().join(target),
+                    true,
+                    work(Class::Remux),
+                )
+                .unwrap()
+        };
+        enqueue("one.mkv", "Film.mp4");
+        assert_eq!(harness.next_start(), 1);
+        harness.ended(1);
+        enqueue("two.mkv", "film.mp4");
+        assert_eq!(harness.next_start(), 2);
+
+        harness.exports.retry(1);
+
+        harness.no_start();
+        assert_eq!(harness.states(), ["1: failed", "2: running"]);
     }
 }

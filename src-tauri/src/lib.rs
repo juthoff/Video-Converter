@@ -655,10 +655,10 @@ fn update_settings(
     cache: tauri::State<'_, ToolchainCache>,
     settings: Settings,
 ) -> Result<Settings, CommandError> {
-    check_output_dir(&store.get(), &settings)
-        .inspect_err(warn_kind("The settings could not be changed"))?;
+    // INVARIANT: checked inside `change`, against the settings under its lock; checked before it,
+    // a folder picked in between would be overwritten by the one sent (#143).
     let stored = store
-        .update(settings)
+        .change(|current| check_output_dir(current, &settings).map(|()| settings))
         .inspect_err(warn_kind("The settings could not be changed"))?;
     // The FFmpeg folder may be what changed; the next use searches again either way.
     // INVARIANT: only after the new settings are stored; see `find_current_ffmpeg`.
@@ -1044,13 +1044,14 @@ async fn pick_output_folder(
                 "The name of this folder cannot be stored. Choose another folder.",
             ));
         };
-        let store = app.state::<SettingsStore>();
-        let settings = Settings {
-            output_dir: Some(folder.to_owned()),
-            ..store.get()
-        };
-        let stored = store
-            .update(settings)
+        let stored = app
+            .state::<SettingsStore>()
+            .change(|current| {
+                Ok(Settings {
+                    output_dir: Some(folder.to_owned()),
+                    ..current.clone()
+                })
+            })
             .inspect_err(warn_kind("The folder for exports could not be stored"))?;
         Ok(Some(stored))
     })
@@ -1432,6 +1433,10 @@ mod tests {
     //! `check_output_dir` (the webview cannot name the folder for exports; issue #59)
     //! 17. Settings that keep or clear the folder for exports pass; settings that name another
     //!     folder, also where none was set, are refused: result, `kind`, `message`.
+    //! 18. Checked inside `SettingsStore::change`, as `update_settings` does, against the
+    //!     settings current under the lock: settings read before the folder was picked anew
+    //!     (a stale `output_dir`) are refused and change nothing (issue #143): `kind`,
+    //!     `message`, `get()`, file text.
 
     use super::*;
     use crate::toolchain::ToolchainCache;
@@ -1468,6 +1473,50 @@ mod tests {
                 "The folder for exports is chosen in its dialog, not sent with the settings."
             );
         }
+    }
+
+    #[test]
+    fn settings_with_a_stale_folder_for_exports_are_refused_and_change_nothing() {
+        let config = TempDir::new().unwrap();
+        let (store, _) = SettingsStore::open(Some(config.path().to_owned()));
+        // Full paths on every system: the store refuses others.
+        let folder = |name: &str| config.path().join(name).to_string_lossy().into_owned();
+        let read_by_the_ui = store
+            .update(Settings {
+                output_dir: Some(folder("Films")),
+                ..Settings::default()
+            })
+            .unwrap();
+        // The folder is picked anew, as `pick_output_folder` does it.
+        let picked = store
+            .change(|current| {
+                Ok(Settings {
+                    output_dir: Some(folder("Exports")),
+                    ..current.clone()
+                })
+            })
+            .unwrap();
+        let file_before = fs::read_to_string(config.path().join("settings.json")).unwrap();
+        let sent = Settings {
+            cache_limit_mb: read_by_the_ui.cache_limit_mb + 1,
+            ..read_by_the_ui
+        };
+
+        // As `update_settings` does it.
+        let error = store
+            .change(|current| check_output_dir(current, &sent).map(|()| sent.clone()))
+            .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(
+            error.message,
+            "The folder for exports is chosen in its dialog, not sent with the settings."
+        );
+        assert_eq!(store.get(), picked);
+        assert_eq!(
+            fs::read_to_string(config.path().join("settings.json")).unwrap(),
+            file_before
+        );
     }
 
     #[test]
