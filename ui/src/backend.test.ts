@@ -143,6 +143,7 @@ import {
   planExport,
   removeExport,
   retryExport,
+  showExport,
   cancelThumbnails,
   expandPaths,
   findCover,
@@ -1039,6 +1040,7 @@ describe("export commands", () => {
     await retryExport(7);
     await moveExport(7, 0);
     await removeExport(7);
+    await showExport(7);
     vi.mocked(invoke).mockResolvedValue([JOB]);
     await expect(listExports()).resolves.toEqual([JOB]);
     vi.mocked(invoke).mockResolvedValue(["libx264", "h264_videotoolbox"]);
@@ -1049,6 +1051,7 @@ describe("export commands", () => {
       ["retry_export", { id: 7 }],
       ["move_export", { id: 7, to: 0 }],
       ["remove_export", { id: 7 }],
+      ["show_export", { id: 7 }],
       ["list_exports", undefined],
       ["available_encoders", undefined],
     ]);

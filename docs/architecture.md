@@ -151,6 +151,13 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    cannot be asked about; they still stop every export and leave no part file, as every exit
    does.
 
+   The Queue view follows the two events through `ui/src/queue/store.ts`, which hands progress
+   on once per frame and lets each row read only its own job's. `show_export` shows a done job's
+   file in the file manager (`tauri-plugin-opener`); the webview names the job, never a path.
+   When the last waiting or running job ends, the shell shows a system notification with how
+   the jobs ended (`tauri-plugin-notification`). Both plugins are called from Rust only; the
+   webview has no permission for either.
+
 7. **Nothing large crosses the bridge.** Video frames never pass through Tauri's command channel.
    The UI gets file URLs (asset protocol) for previews and thumbnails, and small JSON for
    everything else.

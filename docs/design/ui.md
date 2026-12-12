@@ -225,6 +225,14 @@ Each job shows progress, speed and time left. Finished jobs are checked again ag
 Player profile, so "done" means "will play". Failed jobs keep FFmpeg's output for diagnosis. A
 system notification appears when the queue is empty.
 
+- Buttons say what they do: Cancel, Retry, Remove, Show in folder. A done job lists what the check
+  still warns about and the note of its run (for example that software took over from a hardware
+  encoder).
+- Waiting jobs move with "Move up" and "Move down", which the keyboard reaches. There is no
+  dragging: HTML5 drag and drop does not work in the Windows webview.
+- The sidebar's Queue entry shows the number of exports that wait or run, only above 0.
+- "Pause all" comes with pausing (#42).
+
 ## Principles
 
 - **Say what will happen before it happens.** Badges, the export summary and the re-encode hint

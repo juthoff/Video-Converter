@@ -93,6 +93,15 @@ button {
   background: var(--border);
 }
 
+.nav-badge {
+  margin-left: 8px;
+  padding: 0 6px;
+  color: var(--bg);
+  font-size: 12px;
+  background: var(--accent);
+  border-radius: 8px;
+}
+
 .app-info {
   margin-top: auto;
   padding: 8px 12px;
@@ -507,6 +516,39 @@ button {
   gap: 12px;
   align-items: center;
   margin-top: 16px;
+}
+
+.queue {
+  display: grid;
+  gap: 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.queue-job {
+  display: grid;
+  grid-template-columns: minmax(10em, 16em) 1fr auto;
+  gap: 12px;
+  align-items: center;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.queue-state {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.queue-note {
+  color: var(--muted);
+}
+
+.queue-state pre {
+  max-height: 16em;
+  overflow: auto;
+  white-space: pre-wrap;
 }
 
 /* Marked by its sign and words too, not by the colour alone. */

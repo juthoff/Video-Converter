@@ -684,6 +684,11 @@ export function removeExport(id: number): Promise<void> {
   return call<void>("remove_export", { id });
 }
 
+/** Shows the file of export `id`, which is done, in the system's file manager. */
+export function showExport(id: number): Promise<void> {
+  return call<void>("show_export", { id });
+}
+
 /** News about the exports: the whole list after a change, or how far one is. */
 export type ExportEvent =
   | { kind: "changed"; jobs: ExportJob[] }

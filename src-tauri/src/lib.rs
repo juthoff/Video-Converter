@@ -3,6 +3,7 @@
 //! This crate only wires commands and events to the UI. Domain logic lives in `vc-core`,
 //! everything FFmpeg-related in `vc-ffmpeg`.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,11 +15,13 @@ use serde::Serialize;
 use tauri::webview::NewWindowResponse;
 use tauri::{DragDropEvent, Emitter, Manager, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
 use tracing_appender::non_blocking::WorkerGuard;
 use vc_core::error::ErrorKind;
 use vc_core::export::{Capabilities, Choices, Encoder, ExportPlan};
 use vc_core::media::{MediaInfo, VIDEO_EXTENSIONS};
-use vc_core::queue::{default_target, Job, JobId};
+use vc_core::queue::{default_target, ended_summary, Job, JobId, JobState};
 use vc_core::settings::Settings;
 use vc_ffmpeg::error::FfmpegError;
 use vc_ffmpeg::export::Target;
@@ -716,6 +719,29 @@ fn start_logging(app: &tauri::App) {
     }
 }
 
+/// Tells the user through a system notification that no export waits or runs any more.
+// On a thread of its own: it is called with the queue's lock held (see `exports::Notify`), and
+// showing a notification talks to the system.
+fn tell_emptied(app: &tauri::AppHandle, summary: String) {
+    let app = app.clone();
+    let shown = std::thread::Builder::new()
+        .name("notification".to_owned())
+        .spawn(move || {
+            let shown = app
+                .notification()
+                .builder()
+                .title("Exports finished")
+                .body(summary)
+                .show();
+            if let Err(error) = shown {
+                tracing::warn!("The notification could not be shown: {error}");
+            }
+        });
+    if let Err(error) = shown {
+        tracing::warn!("The notification could not be started: {error}");
+    }
+}
+
 /// Starts the export queue. Its jobs run with the FFmpeg the app uses at the time, and tell the
 /// UI through `export://changed` and `export://progress`.
 fn start_exports(app: &tauri::App) {
@@ -761,9 +787,34 @@ fn start_exports(app: &tauri::App) {
         })
     });
     let teller = app.handle().clone();
+    // The jobs that waited or ran since the queue was last empty: the batch the notification
+    // is about (see `tell_emptied`). Only touched here, with the queue's lock held.
+    let batch = Mutex::new(HashSet::<JobId>::new());
     let notify: Box<exports::Notify> = Box::new(move |event| {
         let sent = match event {
-            exports::Event::Changed(jobs) => teller.emit(exports::CHANGED_EVENT, jobs),
+            exports::Event::Changed(jobs) => {
+                let mut batch = batch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let unfinished: Vec<JobId> = jobs
+                    .iter()
+                    .filter(|job| matches!(job.state, JobState::Waiting | JobState::Running))
+                    .map(|job| job.id)
+                    .collect();
+                batch.extend(&unfinished);
+                if unfinished.is_empty() && !batch.is_empty() {
+                    let ended: Vec<Job> = jobs
+                        .iter()
+                        .filter(|job| batch.contains(&job.id))
+                        .cloned()
+                        .collect();
+                    batch.clear();
+                    if let Some(summary) = ended_summary(&ended) {
+                        tell_emptied(&teller, summary);
+                    }
+                }
+                teller.emit(exports::CHANGED_EVENT, jobs)
+            }
             exports::Event::Progress(progress) => teller.emit(exports::PROGRESS_EVENT, progress),
         };
         if let Err(error) = sent {
@@ -1006,6 +1057,38 @@ async fn pick_output_folder(
     .await?
 }
 
+/// Shows the file of export `id`, which is done, in the system's file manager. The webview names
+/// the job, never a path.
+#[tauri::command]
+async fn show_export(app: tauri::AppHandle, id: JobId) -> Result<(), CommandError> {
+    let path = app
+        .state::<Exports>()
+        .list()
+        .into_iter()
+        .find(|job| job.id == id)
+        .and_then(|job| match job.state {
+            JobState::Done { path, .. } => Some(path),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            CommandError::new(
+                ErrorKind::InvalidArgument,
+                "Only a finished export can be shown in its folder.",
+            )
+        })?;
+    blocking("Showing the export", move || {
+        app.opener()
+            .reveal_item_in_dir(&path)
+            .map_err(|error| CommandError {
+                kind: ErrorKind::Io,
+                message: "The folder of the export could not be shown.".to_owned(),
+                detail: Some(error.to_string()),
+            })
+    })
+    .await?
+    .inspect_err(warn_kind("An export could not be shown"))
+}
+
 /// The export jobs, in their order.
 #[tauri::command]
 fn list_exports(exports: tauri::State<'_, Exports>) -> Vec<Job> {
@@ -1211,6 +1294,8 @@ fn open_window(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(ToolchainCache::default())
         .manage(Questions::default())
         .manage(ChosenPaths::default())
@@ -1268,7 +1353,8 @@ pub fn run() {
             cancel_export,
             retry_export,
             move_export,
-            remove_export
+            remove_export,
+            show_export
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Video Converter")

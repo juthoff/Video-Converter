@@ -10,6 +10,7 @@ import {
 } from "./backend";
 import { ErrorBanner, ErrorProvider, useReportError } from "./errors";
 import { ExportProvider } from "./export/ExportProvider";
+import { QueueProvider, useUnfinished } from "./queue/QueueProvider";
 import { FfmpegNotice } from "./FfmpegNotice";
 import { DropZone } from "./library/DropZone";
 import { LibraryProvider } from "./library/LibraryProvider";
@@ -95,6 +96,7 @@ function useFfmpegCheck(enabled: boolean) {
 function Shell() {
   const reportError = useReportError();
   const [current, navigate] = useRoute();
+  const unfinished = useUnfinished();
   // Read once: the backend does not come or go while the window is open.
   const [backend] = useState(hasBackend);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
@@ -168,7 +170,7 @@ function Shell() {
   return (
     <div className="app">
       <DropZone onDropped={showLibrary} />
-      <Sidebar current={current} onSelect={navigate}>
+      <Sidebar current={current} onSelect={navigate} badges={{ queue: unfinished }}>
         {!backend && <div>Browser preview, no backend</div>}
         {appInfo && (
           <div>
@@ -204,7 +206,9 @@ export function App() {
       {/* Above the views, so that the list and the export choices outlive a switch between them. */}
       <LibraryProvider>
         <ExportProvider>
-          <Shell />
+          <QueueProvider>
+            <Shell />
+          </QueueProvider>
         </ExportProvider>
       </LibraryProvider>
     </ErrorProvider>
