@@ -214,11 +214,24 @@ impl Exports {
                 "This file is being exported already.",
             ));
         }
+        // A replacing job renames over its target: never over a file another job reads (ADR 0006).
+        if is_replaced(&state.queue, source) {
+            return Err(CommandError::new(
+                ErrorKind::InvalidArgument,
+                "Another export replaces this file now.",
+            ));
+        }
         let target = if replace {
             if is_target(&state.queue, target) {
                 return Err(CommandError::new(
                     ErrorKind::InvalidArgument,
                     "Another export goes to that file already.",
+                ));
+            }
+            if is_unfinished_source(&state.queue, target) {
+                return Err(CommandError::new(
+                    ErrorKind::InvalidArgument,
+                    "Another export reads that file now.",
                 ));
             }
             target.to_owned()
@@ -262,8 +275,12 @@ impl Exports {
             return;
         };
         let wanted = PathBuf::from(&job.target);
+        // As in `enqueue`: no job replaces a file that another reads.
+        if is_replaced(&state.queue, Path::new(&job.source)) {
+            return;
+        }
         if job.replace {
-            if is_target(&state.queue, &wanted) {
+            if is_target(&state.queue, &wanted) || is_unfinished_source(&state.queue, &wanted) {
                 return;
             }
         } else {
@@ -408,6 +425,14 @@ fn is_unfinished_source(queue: &Queue, path: &Path) -> bool {
     queue
         .unfinished_jobs()
         .any(|job| place(Path::new(&job.source)) == wanted)
+}
+
+/// Whether a replacing job that has not ended goes to the file `path` names.
+fn is_replaced(queue: &Queue, path: &Path) -> bool {
+    let wanted = place(path);
+    queue
+        .unfinished_jobs()
+        .any(|job| job.replace && place(Path::new(&job.target)) == wanted)
 }
 
 /// What two paths of the same file have in common, whether the file exists yet or not: its
@@ -666,6 +691,12 @@ mod tests {
     //!     12a. A replacing export to the other spelling of an unfinished job's target is
     //!     refused: error kind and message.
     //!     12b. An export that does not replace gets a number instead: target file name.
+    //! 13. No job replaces a file that a job which has not ended reads (issue #147, ADR 0006):
+    //!     13a. A replacing export to such a job's source is refused: error kind and message.
+    //!     13b. An export of a file that such a job replaces is refused: error kind and message.
+    //!     13c. A failed job is not tried again while it would replace another's source, or
+    //!     while another replaces its own source: runs that started, states.
+    //!     13d. A job that ended counts for neither: the exports are added.
 
     use super::*;
     use std::sync::mpsc;
@@ -1568,6 +1599,87 @@ mod tests {
 
         harness.no_start();
         assert_eq!(harness.states(), ["1: failed", "2: running"]);
+    }
+
+    /// Adds the export of `source` to `target` in `/nowhere`.
+    fn enqueue_to(
+        harness: &Harness,
+        source: &str,
+        target: &str,
+        replace: bool,
+    ) -> Result<Job, CommandError> {
+        harness.exports.enqueue(
+            &Path::new("/nowhere").join(source),
+            &Path::new("/nowhere").join(target),
+            replace,
+            work(Class::Remux),
+        )
+    }
+
+    #[test]
+    fn a_replacing_export_to_the_source_of_an_unfinished_job_is_refused() {
+        let harness = harness(acts(&[(1, Act::Wait)]));
+        enqueue_to(&harness, "film.mkv", "one.mp4", false).unwrap();
+        harness.next_start();
+
+        let error = enqueue_to(&harness, "other.mkv", "film.mkv", true).unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(error.message, "Another export reads that file now.");
+    }
+
+    #[test]
+    fn an_export_of_a_file_an_unfinished_job_replaces_is_refused() {
+        let harness = harness(acts(&[(1, Act::Wait)]));
+        enqueue_to(&harness, "other.mkv", "film.mkv", true).unwrap();
+        harness.next_start();
+
+        let error = enqueue_to(&harness, "film.mkv", "one.mp4", false).unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::InvalidArgument);
+        assert_eq!(error.message, "Another export replaces this file now.");
+    }
+
+    #[test]
+    fn a_replacing_job_is_not_tried_again_while_another_reads_its_target() {
+        let harness = harness(acts(&[(1, Act::Fail), (2, Act::Wait)]));
+        enqueue_to(&harness, "other.mkv", "film.mkv", true).unwrap();
+        assert_eq!(harness.next_start(), 1);
+        harness.ended(1);
+        enqueue_to(&harness, "film.mkv", "one.mp4", false).unwrap();
+        assert_eq!(harness.next_start(), 2);
+
+        harness.exports.retry(1);
+
+        harness.no_start();
+        assert_eq!(harness.states(), ["1: failed", "2: running"]);
+    }
+
+    #[test]
+    fn a_job_is_not_tried_again_while_another_replaces_its_source() {
+        let harness = harness(acts(&[(1, Act::Fail), (2, Act::Wait)]));
+        enqueue_to(&harness, "film.mkv", "one.mp4", false).unwrap();
+        assert_eq!(harness.next_start(), 1);
+        harness.ended(1);
+        enqueue_to(&harness, "other.mkv", "film.mkv", true).unwrap();
+        assert_eq!(harness.next_start(), 2);
+
+        harness.exports.retry(1);
+
+        harness.no_start();
+        assert_eq!(harness.states(), ["1: failed", "2: running"]);
+    }
+
+    #[test]
+    fn a_job_that_ended_neither_reads_nor_replaces_a_file() {
+        let harness = harness(acts(&[(1, Act::Print(Vec::new())), (2, Act::Fail)]));
+        enqueue_to(&harness, "film.mkv", "one.mp4", false).unwrap();
+        harness.ended(1);
+        enqueue_to(&harness, "other.mkv", "clip.mkv", true).unwrap();
+        harness.ended(2);
+
+        enqueue_to(&harness, "third.mkv", "film.mkv", true).unwrap();
+        enqueue_to(&harness, "clip.mkv", "two.mp4", false).unwrap();
     }
 
     mod background {
