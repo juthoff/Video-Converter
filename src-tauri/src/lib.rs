@@ -33,7 +33,7 @@ use vc_ffmpeg::proxy::Ffmpeg;
 use vc_ffmpeg::run::{Questions, Runner, SystemRunner};
 use vc_ffmpeg::thumbnail::Thumbnails;
 
-use crate::chosen::ChosenPaths;
+use crate::chosen::{ChosenPaths, PageDrag};
 use crate::encoders::Encoders;
 use crate::error::CommandError;
 use crate::exports::{Exports, Work};
@@ -1331,8 +1331,25 @@ fn open_window(app: &tauri::App) -> tauri::Result<()> {
     if !cfg!(target_os = "macos") {
         builder = builder.on_download(|_, _| false);
     }
-    builder.build()?;
+    let window = builder.build()?;
+    #[cfg(target_os = "linux")]
+    note_page_drags(&window, app.state::<PageDrag>().inner().clone())?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = window;
     Ok(())
+}
+
+/// Notes the drags that begin in the page, as GTK reports them on the webview: only on Linux
+/// does a drop of one of them reach the window's drop event as paths (`PageDrag`).
+#[cfg(target_os = "linux")]
+fn note_page_drags(window: &tauri::WebviewWindow, drags: PageDrag) -> tauri::Result<()> {
+    use gtk::prelude::WidgetExt;
+    window.with_webview(move |webview| {
+        let view = webview.inner();
+        let begun = drags.clone();
+        view.connect_drag_begin(move |_, _| begun.begin(Instant::now()));
+        view.connect_drag_end(move |_, _| drags.end(Instant::now()));
+    })
 }
 
 /// Starts the app and blocks until its last window closes.
@@ -1348,6 +1365,7 @@ pub fn run() {
         .manage(ToolchainCache::default())
         .manage(Questions::default())
         .manage(ChosenPaths::default())
+        .manage(PageDrag::default())
         .manage(Searches::default())
         .manage(PickedTargets::default())
         // The window's own event, which the webview cannot send. Tauri tells the UI of the drop
@@ -1355,7 +1373,12 @@ pub fn run() {
         // event loop, so only after this is done.
         .on_window_event(|window, event| match event {
             WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
-                window.state::<ChosenPaths>().add(paths.iter().cloned());
+                // A drag that began in the page chooses nothing (`PageDrag`).
+                if window.state::<PageDrag>().is_active(Instant::now()) {
+                    tracing::warn!("A drop of a drag that began in the page was ignored");
+                } else {
+                    window.state::<ChosenPaths>().add(paths.iter().cloned());
+                }
             }
             // Closing the one window ends the app.
             WindowEvent::CloseRequested { api, .. } if must_ask(window.app_handle()) => {

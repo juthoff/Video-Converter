@@ -317,6 +317,12 @@ folder, and any path with `..` in it. Network paths the user chose are accepted,
 NAS are a normal source; Windows device paths (`\\.\`) never are. A choice counts until the app
 ends.
 
+A drop counts only when the drag began outside the page. On Linux, wry takes any `text/uri-list`
+dropped on the window for paths, also one a page put on an element of its own. So the shell
+notes the drags GTK reports as beginning on the webview (`PageDrag`), and their drops choose
+nothing until a second after the drag ended. A drag whose end never comes stops counting after a
+minute. Whether macOS needs the same is still to be tried in a running app (#120).
+
 The UI reads at most four files at a time (`PROBE_CONCURRENCY` in
 `ui/src/library/LibraryProvider.tsx`). Each read is one ffprobe process on a blocking thread, so
 a hundred dropped files neither flood the machine nor block a command. The shell finds FFmpeg
