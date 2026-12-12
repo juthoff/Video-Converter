@@ -12,6 +12,10 @@ The React 19 + TypeScript interface, built with Vite. Design: [`docs/design/ui.m
 - `src/library/`: the imported files and the reading of them. See its
   [README](src/library/README.md).
 - `src/player/`: the preview of one file. See its [README](src/player/README.md).
+- `src/export/`: how one file's export is set up before it goes to the queue. See its
+  [README](src/export/README.md).
+- `src/queue/`: the export queue as the window follows it. See its
+  [README](src/queue/README.md).
 - `src/format.ts`: how values of the media model are worded: durations, codec names, channels.
 - `src/views/`: one module per view (Library, Editor, Export, Queue), and `views.ts` with their
   order and titles.

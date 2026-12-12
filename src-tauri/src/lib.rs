@@ -3,6 +3,7 @@
 //! This crate only wires commands and events to the UI. Domain logic lives in `vc-core`,
 //! everything FFmpeg-related in `vc-ffmpeg`.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,11 +15,13 @@ use serde::Serialize;
 use tauri::webview::NewWindowResponse;
 use tauri::{DragDropEvent, Emitter, Manager, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
 use tracing_appender::non_blocking::WorkerGuard;
 use vc_core::error::ErrorKind;
-use vc_core::export::{Capabilities, Choices, Encoder};
+use vc_core::export::{Capabilities, Choices, Encoder, ExportPlan};
 use vc_core::media::{MediaInfo, VIDEO_EXTENSIONS};
-use vc_core::queue::{default_target, Job, JobId};
+use vc_core::queue::{default_target, ended_summary, Job, JobId, JobState};
 use vc_core::settings::Settings;
 use vc_ffmpeg::error::FfmpegError;
 use vc_ffmpeg::export::Target;
@@ -37,6 +40,7 @@ use crate::exports::{Exports, Work};
 use crate::guard::is_app_url;
 use crate::import::Expanded;
 use crate::keyed_worker::KeyedWorker;
+use crate::picked::PickedTargets;
 use crate::preview::{PreviewKind, PreviewSource, ProxyFailed, ProxyProgress, ProxyReady};
 use crate::proxy_queue::ProxyQueue;
 use crate::settings_store::SettingsStore;
@@ -52,6 +56,7 @@ pub mod guard;
 pub mod import;
 pub mod keyed_worker;
 pub mod logging;
+pub mod picked;
 pub mod preview;
 pub mod proxy_queue;
 pub mod settings_store;
@@ -629,13 +634,29 @@ fn get_settings(store: tauri::State<'_, SettingsStore>) -> Settings {
     store.get()
 }
 
-/// Checks and saves new settings, and returns them as they were stored.
+/// Refuses `new` settings that name another folder for exports than `stored`: only
+/// [`pick_output_folder`] sets one, or a taken-over webview could make the app write anywhere
+/// (#59). Clearing it, which puts exports beside their files, is fine.
+fn check_output_dir(stored: &Settings, new: &Settings) -> Result<(), CommandError> {
+    if new.output_dir.is_none() || new.output_dir == stored.output_dir {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        ErrorKind::InvalidArgument,
+        "The folder for exports is chosen in its dialog, not sent with the settings.",
+    ))
+}
+
+/// Checks and saves new settings, and returns them as they were stored. The folder for exports
+/// is only kept or cleared here; see [`check_output_dir`].
 #[tauri::command(async)]
 fn update_settings(
     store: tauri::State<'_, SettingsStore>,
     cache: tauri::State<'_, ToolchainCache>,
     settings: Settings,
 ) -> Result<Settings, CommandError> {
+    check_output_dir(&store.get(), &settings)
+        .inspect_err(warn_kind("The settings could not be changed"))?;
     let stored = store
         .update(settings)
         .inspect_err(warn_kind("The settings could not be changed"))?;
@@ -698,6 +719,29 @@ fn start_logging(app: &tauri::App) {
     }
 }
 
+/// Tells the user through a system notification that no export waits or runs any more.
+// On a thread of its own: it is called with the queue's lock held (see `exports::Notify`), and
+// showing a notification talks to the system.
+fn tell_emptied(app: &tauri::AppHandle, summary: String) {
+    let app = app.clone();
+    let shown = std::thread::Builder::new()
+        .name("notification".to_owned())
+        .spawn(move || {
+            let shown = app
+                .notification()
+                .builder()
+                .title("Exports finished")
+                .body(summary)
+                .show();
+            if let Err(error) = shown {
+                tracing::warn!("The notification could not be shown: {error}");
+            }
+        });
+    if let Err(error) = shown {
+        tracing::warn!("The notification could not be started: {error}");
+    }
+}
+
 /// Starts the export queue. Its jobs run with the FFmpeg the app uses at the time, and tell the
 /// UI through `export://changed` and `export://progress`.
 fn start_exports(app: &tauri::App) {
@@ -743,9 +787,34 @@ fn start_exports(app: &tauri::App) {
         })
     });
     let teller = app.handle().clone();
+    // The jobs that waited or ran since the queue was last empty: the batch the notification
+    // is about (see `tell_emptied`). Only touched here, with the queue's lock held.
+    let batch = Mutex::new(HashSet::<JobId>::new());
     let notify: Box<exports::Notify> = Box::new(move |event| {
         let sent = match event {
-            exports::Event::Changed(jobs) => teller.emit(exports::CHANGED_EVENT, jobs),
+            exports::Event::Changed(jobs) => {
+                let mut batch = batch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let unfinished: Vec<JobId> = jobs
+                    .iter()
+                    .filter(|job| matches!(job.state, JobState::Waiting | JobState::Running))
+                    .map(|job| job.id)
+                    .collect();
+                batch.extend(&unfinished);
+                if unfinished.is_empty() && !batch.is_empty() {
+                    let ended: Vec<Job> = jobs
+                        .iter()
+                        .filter(|job| batch.contains(&job.id))
+                        .cloned()
+                        .collect();
+                    batch.clear();
+                    if let Some(summary) = ended_summary(&ended) {
+                        tell_emptied(&teller, summary);
+                    }
+                }
+                teller.emit(exports::CHANGED_EVENT, jobs)
+            }
             exports::Event::Progress(progress) => teller.emit(exports::PROGRESS_EVENT, progress),
         };
         if let Err(error) = sent {
@@ -816,34 +885,208 @@ fn keep_job_log(app: &tauri::AppHandle, id: JobId, error: &CommandError) {
     }
 }
 
+/// Where the export of `source` goes unless the user picks a name: beside it, or into the
+/// folder from the settings, as `<name>.mp4`.
+fn suggested_target(app: &tauri::AppHandle, source: &Path) -> PathBuf {
+    let folder = app
+        .state::<SettingsStore>()
+        .get()
+        .output_dir
+        .map(PathBuf::from);
+    default_target(source, folder.as_deref())
+}
+
+/// Reads the file at `source` and plans its export as `choices` say. Blocks.
+fn read_and_plan(
+    app: &tauri::AppHandle,
+    source: &Path,
+    choices: &Choices,
+) -> Result<(MediaInfo, ExportPlan), CommandError> {
+    let toolchain = toolchain(app)?;
+    let media = probe(&toolchain.ffprobe.path, &probe_runner(app), source)?;
+    let capabilities = capabilities(app, &toolchain.ffmpeg.path);
+    let plan = vc_core::export::plan(source, &media, choices, capabilities)?;
+    Ok((media, plan))
+}
+
+/// What the export of a file would do, for the Export view. Mirrored in `ui/src/backend.ts`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportPreview {
+    plan: ExportPlan,
+    /// Where it goes unless the user picks a name. A number is added when the name is taken.
+    target: String,
+}
+
+/// Plans the export of the file at `path` as `choices` say, without adding it to the queue.
+#[tauri::command]
+async fn plan_export(
+    app: tauri::AppHandle,
+    path: String,
+    choices: Choices,
+) -> Result<ExportPreview, CommandError> {
+    app.state::<ChosenPaths>().check(&path)?;
+    blocking("Planning the export", move || {
+        let source = Path::new(&path);
+        let (_, plan) = read_and_plan(&app, source, &choices)?;
+        Ok(ExportPreview {
+            plan,
+            target: suggested_target(&app, source).display().to_string(),
+        })
+    })
+    .await?
+}
+
+/// Lets the user name the export of the file at `path` in the system's Save dialog, which asks
+/// before it replaces a file. Nothing is named when they cancel.
+#[tauri::command]
+async fn pick_output(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<Option<String>, CommandError> {
+    app.state::<ChosenPaths>().check(&path)?;
+    blocking("The Save dialog", move || {
+        let source = Path::new(&path);
+        let suggested = suggested_target(&app, source);
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Save the export")
+            .add_filter("MP4 video", &["mp4", "m4v"]);
+        if let Some(folder) = suggested.parent() {
+            dialog = dialog.set_directory(folder);
+        }
+        if let Some(name) = suggested.file_name() {
+            dialog = dialog.set_file_name(name.to_string_lossy());
+        }
+        let Some(picked) = dialog
+            .blocking_save_file()
+            .and_then(|picked| picked.into_path().ok())
+        else {
+            return Ok(None);
+        };
+        // A name that is no text cannot be sent to the UI; the user picks another.
+        let Some(name) = picked.to_str().map(str::to_owned) else {
+            return Err(CommandError::new(
+                ErrorKind::InvalidArgument,
+                "This name cannot be used. Choose another one.",
+            ));
+        };
+        app.state::<PickedTargets>().keep(picked, source)?;
+        Ok(Some(name))
+    })
+    .await?
+}
+
 /// Adds the export of the file at `path` to the queue, as `choices` say, and returns its job.
 ///
 /// The file is read and planned again here: the queue does not take a plan from the UI. The
-/// export goes beside the file, or into the folder from the settings, as `<name>.mp4`.
+/// export goes to `target`, which must come from [`pick_output`] and replaces a file there (the
+/// dialog asked), or else beside the file, or into the folder from the settings, as
+/// `<name>.mp4`.
 #[tauri::command]
 async fn add_export(
     app: tauri::AppHandle,
     path: String,
     choices: Choices,
+    target: Option<String>,
 ) -> Result<Job, CommandError> {
     app.state::<ChosenPaths>().check(&path)?;
+    let source = PathBuf::from(&path);
+    // Taken now, under the lock: two adds cannot both use the one answer of the dialog.
+    let picked = target
+        .map(|target| app.state::<PickedTargets>().take(&source, &target))
+        .transpose()?;
     blocking("Adding the export", move || {
-        let source = Path::new(&path);
-        let toolchain = toolchain(&app)?;
-        let media = probe(&toolchain.ffprobe.path, &probe_runner(&app), source)?;
-        let capabilities = capabilities(&app, &toolchain.ffmpeg.path);
-        let plan = vc_core::export::plan(source, &media, &choices, capabilities)?;
-        let folder = app
-            .state::<SettingsStore>()
-            .get()
-            .output_dir
-            .map(PathBuf::from);
-        let target = default_target(source, folder.as_deref());
-        app.state::<Exports>()
-            .enqueue(source, &target, false, Work { media, plan })
+        let added = (|| {
+            let (media, plan) = read_and_plan(&app, &source, &choices)?;
+            let (target, replace) = match &picked {
+                Some(picked) => (picked.clone(), true),
+                None => (suggested_target(&app, &source), false),
+            };
+            app.state::<Exports>()
+                .enqueue(&source, &target, replace, Work { media, plan })
+        })();
+        // The user can still add the export with the name they picked.
+        if let (Err(_), Some(picked)) = (&added, picked) {
+            app.state::<PickedTargets>().give_back(&source, picked);
+        }
+        added
     })
     .await?
     .inspect_err(warn_kind("An export could not be added"))
+}
+
+/// Lets the user choose the folder that exports go to in the system's folder dialog, and stores
+/// it in the settings, which it returns. `None` when they cancel. The webview cannot name that
+/// folder itself (see [`check_output_dir`]).
+#[tauri::command]
+async fn pick_output_folder(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Option<Settings>, CommandError> {
+    blocking("The folder dialog", move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Save exports in")
+            .blocking_pick_folder()
+            .and_then(|picked| picked.into_path().ok());
+        let Some(folder) = picked else {
+            return Ok(None);
+        };
+        let Some(folder) = folder.to_str() else {
+            return Err(CommandError::new(
+                ErrorKind::InvalidArgument,
+                "The name of this folder cannot be stored. Choose another folder.",
+            ));
+        };
+        let store = app.state::<SettingsStore>();
+        let settings = Settings {
+            output_dir: Some(folder.to_owned()),
+            ..store.get()
+        };
+        let stored = store
+            .update(settings)
+            .inspect_err(warn_kind("The folder for exports could not be stored"))?;
+        Ok(Some(stored))
+    })
+    .await?
+}
+
+/// Shows the file of export `id`, which is done, in the system's file manager. The webview names
+/// the job, never a path.
+#[tauri::command]
+async fn show_export(app: tauri::AppHandle, id: JobId) -> Result<(), CommandError> {
+    let path = app
+        .state::<Exports>()
+        .list()
+        .into_iter()
+        .find(|job| job.id == id)
+        .and_then(|job| match job.state {
+            JobState::Done { path, .. } => Some(path),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            CommandError::new(
+                ErrorKind::InvalidArgument,
+                "Only a finished export can be shown in its folder.",
+            )
+        })?;
+    blocking("Showing the export", move || {
+        app.opener()
+            .reveal_item_in_dir(&path)
+            .map_err(|error| CommandError {
+                kind: ErrorKind::Io,
+                message: "The folder of the export could not be shown.".to_owned(),
+                detail: Some(error.to_string()),
+            })
+    })
+    .await?
+    .inspect_err(warn_kind("An export could not be shown"))
 }
 
 /// The export jobs, in their order.
@@ -1051,9 +1294,12 @@ fn open_window(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(ToolchainCache::default())
         .manage(Questions::default())
         .manage(ChosenPaths::default())
+        .manage(PickedTargets::default())
         // The window's own event, which the webview cannot send. Tauri tells the UI of the drop
         // just before it calls this, but the UI's request for the files comes through the same
         // event loop, so only after this is done.
@@ -1098,13 +1344,17 @@ pub fn run() {
             cancel_preview,
             find_cover,
             small_cover,
+            plan_export,
+            pick_output,
+            pick_output_folder,
             add_export,
             available_encoders,
             list_exports,
             cancel_export,
             retry_export,
             move_export,
-            remove_export
+            remove_export,
+            show_export
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Video Converter")
@@ -1178,6 +1428,10 @@ mod tests {
     //!     runs, `kind` of each of the three errors, programs run.
     //! 14. A fresh check right after a failed search searches again, and what it finds is used
     //!     afterwards: the checked and the used `Toolchain`, number of `locate` runs.
+    //!
+    //! `check_output_dir` (the webview cannot name the folder for exports; issue #59)
+    //! 17. Settings that keep or clear the folder for exports pass; settings that name another
+    //!     folder, also where none was set, are refused: result, `kind`, `message`.
 
     use super::*;
     use crate::toolchain::ToolchainCache;
@@ -1193,6 +1447,28 @@ mod tests {
     use vc_ffmpeg::run::{Output, Runner};
 
     const MP4_H264_AAC: &str = include_str!("../../tests/fixtures/ffprobe/mp4-h264-aac.json");
+
+    #[test]
+    fn settings_keep_or_clear_the_folder_for_exports_but_never_name_another() {
+        let with = |folder: Option<&str>| Settings {
+            output_dir: folder.map(str::to_owned),
+            ..Settings::default()
+        };
+        let films = with(Some("/Users/me/Films"));
+        let none = with(None);
+
+        assert!(check_output_dir(&films, &films).is_ok());
+        assert!(check_output_dir(&films, &none).is_ok());
+        assert!(check_output_dir(&none, &none).is_ok());
+        for (stored, new) in [(&films, with(Some("/etc"))), (&none, with(Some("/etc")))] {
+            let error = check_output_dir(stored, &new).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidArgument);
+            assert_eq!(
+                error.message,
+                "The folder for exports is chosen in its dialog, not sent with the settings."
+            );
+        }
+    }
 
     #[test]
     fn app_info_reports_the_crate_version() {

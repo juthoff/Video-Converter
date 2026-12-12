@@ -116,7 +116,8 @@
  *     name a job to cancel; the five known ones are among them: `.check(` in each body.
  * 53. Paths become chosen in Rust only: `pick_files` and `pick_folders` take no path from the
  *     webview, no other command adds one, and no event the webview could send is listened to:
- *     parameters, `.add(` in the bodies, `listen` calls for `tauri://` events.
+ *     parameters, `.add(` in the bodies, `listen` calls for `tauri://` events. Only `pick_output`
+ *     keeps an export target, the one its Save dialog returned: `.keep(` in the bodies.
  *
  * The webview cannot send data out (issue #94)
  * 54. The CSP forbids forms, another base URL, plug-ins and being framed: tokens of
@@ -1253,6 +1254,10 @@ describe("only paths the user dropped or picked", () => {
       ({ name, body }) => body.includes(".add(") && !names(picking).includes(name),
     );
     assert.deepEqual(names(adding), [], "other commands that add a path");
+    // Export targets too: only the Save dialog's answer is kept (`PickedTargets::keep`).
+    const keeping = commands.filter(({ body }) => body.includes(".keep("));
+    assert.deepEqual(names(keeping), ["pick_output"], "commands that keep an export target");
+    assert.match(keeping[0].body, /\.blocking_save_file\(\)/);
     // The webview may emit any event, also one named like Tauri's own drop event.
     assert.ok(
       !/\blisten\w*\(\s*"tauri:\/\//.test(code),

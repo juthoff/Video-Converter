@@ -156,6 +156,8 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "small_cover") return "/cache/thumbs/0123456789abcdef/cover.jpg";
     if (command === "open_preview") return backend.openPreview(args?.path as string);
     if (command === "cancel_preview") return null;
+    // No exports yet; the Queue follows the list.
+    if (command === "list_exports") return [];
     throw new Error(`unexpected command ${command}`);
   }),
   convertFileSrc: (path: string) => `asset://localhost/${encodeURIComponent(path)}`,

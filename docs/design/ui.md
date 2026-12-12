@@ -196,7 +196,15 @@ files nothing needs changing.
   output, and roughly how long the export takes. A setting that would break compatibility turns it
   into a warning that names the setting.
 - The suggested file name follows Media Player's library layout: `Title (Year).mp4` for films,
-  `Show/Season 01/01 - Title.mp4` for episodes.
+  `Show/Season 01/01 - Title.mp4` for episodes. Until tags can be edited (M6) it is the source's
+  name with `.mp4`, beside it or in the folder from the settings, and numbered when taken.
+- The view shows the file selected in the Library, or else the one opened in the Editor. With
+  the defaults a file is exported in two clicks: select it in the Library, then "Add to queue"
+  here. What the user changed stays when they switch views.
+- **Change** opens the system's Save dialog. It is the only way to pick another name, and the
+  only way an export replaces a file, because the dialog asks first.
+- Encoders are named by what does the work: "Processor (x264)", "Graphics chip
+  (VideoToolbox)". Only those that passed the test encode are offered, under "Automatic".
 
 ## Queue
 
@@ -216,6 +224,14 @@ Where the work is watched.
 Each job shows progress, speed and time left. Finished jobs are checked again against the Media
 Player profile, so "done" means "will play". Failed jobs keep FFmpeg's output for diagnosis. A
 system notification appears when the queue is empty.
+
+- Buttons say what they do: Cancel, Retry, Remove, Show in folder. A done job lists what the check
+  still warns about and the note of its run (for example that software took over from a hardware
+  encoder).
+- Waiting jobs move with "Move up" and "Move down", which the keyboard reaches. There is no
+  dragging: HTML5 drag and drop does not work in the Windows webview.
+- The sidebar's Queue entry shows the number of exports that wait or run, only above 0.
+- "Pause all" comes with pausing (#42).
 
 ## Principles
 

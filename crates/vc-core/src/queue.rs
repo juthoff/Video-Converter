@@ -261,6 +261,41 @@ pub fn default_target(source: &Path, folder: Option<&Path>) -> PathBuf {
     folder.join(name)
 }
 
+/// What the notification says once no export waits or runs any more: how `jobs`, those of the
+/// batch that just ended, ended. `None` when none was done or failed: the user cancelled them,
+/// and knows.
+pub fn ended_summary(jobs: &[Job]) -> Option<String> {
+    let count =
+        |matches: fn(&JobState) -> bool| jobs.iter().filter(|job| matches(&job.state)).count();
+    let done = count(|state| matches!(state, JobState::Done { .. }));
+    let failed = count(|state| matches!(state, JobState::Failed { .. }));
+    let cancelled = count(|state| matches!(state, JobState::Cancelled));
+    let exports = |n: usize| {
+        if n == 1 {
+            "1 export".to_owned()
+        } else {
+            format!("{n} exports")
+        }
+    };
+    if done + failed == 0 {
+        return None;
+    }
+    // The first part says "export(s)"; the others share it.
+    let parts: Vec<String> = [(done, "done"), (failed, "failed"), (cancelled, "cancelled")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .enumerate()
+        .map(|(position, (n, how))| {
+            if position == 0 {
+                format!("{} {how}", exports(n))
+            } else {
+                format!("{n} {how}")
+            }
+        })
+        .collect();
+    Some(format!("{}.", parts.join(", ")))
+}
+
 /// The first of `target`, `target (2)` and so on that is not `taken`.
 pub fn free_name(target: &Path, taken: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     // A bound, so that a full folder ends in an error and not in an endless search.
@@ -288,6 +323,8 @@ mod tests {
     //! 9. The default target is `<name>.mp4` beside the source or in the chosen folder; a taken
     //!    name gets a number: `default_target`, `free_name`.
     //! 10. The wire form of a job: JSON value.
+    //! 11. The summary of an emptied queue counts how its jobs ended, naming only what happened,
+    //!     and is nothing when none was done or failed: `ended_summary`.
 
     use super::*;
     use serde_json::json;
@@ -340,6 +377,36 @@ mod tests {
     }
 
     use Class::{AudioTranscode, FullTranscode, Remux};
+
+    #[test]
+    fn the_summary_of_an_emptied_queue_counts_how_the_jobs_ended() {
+        let ended = |states: Vec<JobState>| {
+            let mut queue = queue(&vec![Remux; states.len()]);
+            for (id, state) in (1..).zip(states) {
+                // The lane has room for two: each end lets the next one start.
+                started(&mut queue);
+                queue.end(id, state);
+            }
+            ended_summary(queue.jobs())
+        };
+
+        assert_eq!(ended(vec![done()]).as_deref(), Some("1 export done."));
+        assert_eq!(
+            ended(vec![done(), done()]).as_deref(),
+            Some("2 exports done.")
+        );
+        assert_eq!(
+            ended(vec![done(), failed(), JobState::Cancelled]).as_deref(),
+            Some("1 export done, 1 failed, 1 cancelled.")
+        );
+        assert_eq!(
+            ended(vec![failed(), failed()]).as_deref(),
+            Some("2 exports failed.")
+        );
+        // The user stopped them: nothing to tell.
+        assert_eq!(ended(vec![JobState::Cancelled]), None);
+        assert_eq!(ended(vec![]), None);
+    }
 
     #[test]
     fn jobs_start_in_order_as_long_as_their_lane_has_room() {

@@ -132,6 +132,14 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    file again: the queue never takes a plan from the UI. A failed job keeps what FFmpeg said, in
    the job and in `<log folder>/jobs/export-<id>.log`.
 
+   The Export view asks `plan_export` for the plan and the suggested target whenever a choice
+   changes; that adds nothing. An export goes to the suggested target (numbered when the name is
+   taken) unless the user names another in the Save dialog, which `pick_output` opens from Rust.
+   That name is kept for that file in `src-tauri/src/picked.rs`, and `add_export` takes it once
+   under the lock, replacing a file there because the dialog asked. A target the webview makes
+   up, or one picked for another file, is refused. The export checks once more that it does not
+   replace its source, by file identity.
+
    "Done" means "will play" (ADR 0004). Before a finished file gets its name, ffprobe reads it
    and `vc_core::export::check_export` checks it: Media Player's verdict, faststart, and its
    length against the film's (within a second, or a thousandth of a long film, at most 5 s). A file that fails
@@ -142,6 +150,13 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    own Quit item for that: Tauri's ends the app without a word. The Dock's Quit and logging out
    cannot be asked about; they still stop every export and leave no part file, as every exit
    does.
+
+   The Queue view follows the two events through `ui/src/queue/store.ts`, which hands progress
+   on once per frame and lets each row read only its own job's. `show_export` shows a done job's
+   file in the file manager (`tauri-plugin-opener`); the webview names the job, never a path.
+   When the last waiting or running job ends, the shell shows a system notification with how
+   the jobs ended (`tauri-plugin-notification`). Both plugins are called from Rust only; the
+   webview has no permission for either.
 
 7. **Nothing large crosses the bridge.** Video frames never pass through Tauri's command channel.
    The UI gets file URLs (asset protocol) for previews and thumbnails, and small JSON for
@@ -481,6 +496,10 @@ Two rules keep a bad file from costing the user their settings:
   limit is out of range. Nothing is stored then. A value in the file that breaks one of these
   rules is treated like a field of the wrong kind, so the rest of the app can rely on them
   however the settings came in.
+- **The webview cannot name the folder for exports.** `update_settings` keeps or clears
+  `outputDir` but rejects another one with `invalid_argument`; only `pick_output_folder`, which
+  opens the folder dialog from Rust, sets it (#59). Otherwise a taken-over webview could make
+  the app write wherever it likes. The FFmpeg folder is still taken from the settings (#59).
 
 On Windows the FFmpeg folder must be on a drive letter (`C:\…`). A network path
 (`\\server\share`) is refused there, because the app starts programs from that folder and such a
