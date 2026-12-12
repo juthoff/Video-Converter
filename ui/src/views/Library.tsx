@@ -4,6 +4,7 @@ import {
   memo,
   type ReactElement,
   useCallback,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -174,6 +175,44 @@ export function Library() {
   // A search that stopped early may have found nothing: its note can be cleared all the same.
   const clearable = backend && (!empty || notes.length > 0);
 
+  const addFiles = useRef<HTMLButtonElement>(null);
+  // What `removeRow` needs of the latest render, read when it runs, so that it keeps its
+  // identity for the memo on `Row`.
+  const latest = useRef({ entries, selected });
+  useLayoutEffect(() => {
+    latest.current = { entries, selected };
+  });
+
+  /**
+   * Removes the file at `path`. In place of a removed selected file its neighbour is selected,
+   * the next or else the one before, and the focus moves there too if it was in the removed row
+   * (or to Add files when no file is left), so the place in the list is kept (#122).
+   */
+  const removeRow = useCallback(
+    (path: string) => {
+      const { entries, selected } = latest.current;
+      const index = entries.findIndex((entry) => entry.path === path);
+      if (path !== selected || index === -1) {
+        remove(path);
+        return;
+      }
+      const rowAt = (at: number) =>
+        body.current?.querySelector<HTMLElement>(`[aria-rowindex="${at + FIRST_ROW}"]`);
+      const hadFocus = rowAt(index)?.contains(document.activeElement) ?? false;
+      const next = entries[index + 1];
+      const neighbour = next ?? entries[index - 1];
+      flushSync(() => {
+        remove(path);
+        if (neighbour !== undefined) select(neighbour.path);
+      });
+      if (!hadFocus) return;
+      if (neighbour === undefined) addFiles.current?.focus();
+      // The next file takes the removed one's place; the one before keeps its own.
+      else rowAt(next === undefined ? index - 1 : index)?.focus();
+    },
+    [remove, select],
+  );
+
   const addPicked = (pick: () => Promise<string[]>) => {
     if (!backend) return;
     pick().then(add, reportError);
@@ -252,11 +291,11 @@ export function Library() {
           rowIndex={index + FIRST_ROW}
           selected={index === selectedIndex}
           tabStop={index === tabStop}
-          // `select` and `remove` keep their identity in the provider (`useCallback`), and
-          // `openInEditor` here; a new function at every render would undo the memo on `Row`.
+          // `select` keeps its identity in the provider (`useCallback`), and `openInEditor` and
+          // `removeRow` here; a new function at every render would undo the memo on `Row`.
           onSelect={select}
           onOpen={openInEditor}
-          onRemove={remove}
+          onRemove={removeRow}
         />,
       );
     }
@@ -268,7 +307,12 @@ export function Library() {
     <>
       {/* `aria-disabled`, not `disabled`: a disabled button loses keyboard focus in WebKit. */}
       <div className="toolbar" role="toolbar" aria-label="Library">
-        <button type="button" aria-disabled={!backend} onClick={() => addPicked(pickFiles)}>
+        <button
+          ref={addFiles}
+          type="button"
+          aria-disabled={!backend}
+          onClick={() => addPicked(pickFiles)}
+        >
           Add files
         </button>
         <button type="button" aria-disabled={!backend} onClick={() => addPicked(pickFolders)}>
