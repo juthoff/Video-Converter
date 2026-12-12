@@ -58,9 +58,10 @@ The file also has to reach the webview. The options:
 - HDR sources are tone-mapped to normal colours when FFmpeg has `zscale` and converted without
   tone mapping otherwise, where they may look flat (issue #100).
 - The cache grows with every file opened. Enforcing `cacheLimitMb` is issue #41.
-- The asset protocol can read whatever its scope allows. The scope is therefore kept to the
+- The scheme that serves the files can read whatever it lets in. It is therefore kept to the
   cache folders plus single opened files, and `open_preview` accepts only files the user chose
-  (`ChosenPaths`, issue #78).
+  (`ChosenPaths`, issue #78). Since issue #119 that scheme is the app's own `media` scheme, in
+  place of Tauri's asset protocol, which resolved a path on disk before it checked it.
 - The rule was reasoned about for WebKit and Chromium, not tried on every webview. The checklist
   below records what was tried (issue #97); the rule is widened or narrowed from its results,
   with tests in `vc-core`.

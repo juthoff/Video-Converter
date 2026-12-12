@@ -165,7 +165,7 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    webview has no permission for either.
 
 7. **Nothing large crosses the bridge.** Video frames never pass through Tauri's command channel.
-   The UI gets file URLs (asset protocol) for previews and thumbnails, and small JSON for
+   The UI gets file URLs (the app's `media` scheme) for previews and thumbnails, and small JSON for
    everything else.
 
 8. **A long list costs no more than a short one.** Of the Library's rows only those on screen and
@@ -362,10 +362,12 @@ film runs for two minutes or two hours.
 
 `request_thumbnails` returns at once. The answer is an event, `thumbnails://ready` with the
 paths of the picture files or `thumbnails://failed` with the error, and the UI loads the files
-through Tauri's asset protocol. The protocol serves only what is in its
-scope: `$APPCACHE/thumbs/*/*.jpg`, `$APPCACHE/proxies/*.mp4`, the single covers and videos the
-shell adds, and whatever the user drops on the window, which Tauri adds by itself, a folder with all it holds
-(#119).
+through the app's own `media` scheme (`src-tauri/src/media_scheme.rs`, in place of Tauri's
+asset protocol, #119). It serves only the names the cache writes (`thumbs/<key>/poster.jpg`,
+`cover.jpg` and `strip-<n>.jpg`, `proxies/<key>.mp4`, with hexadecimal keys) and the single
+covers and videos the shell lets in. It compares the
+path as text first and opens only a path that passes, so an address naming a network share or
+a device makes no connection. It answers range requests, in parts of at most 4 MiB.
 
 One picture gets 30 seconds. A poster that takes longer fails the file with `ffmpeg_failed`; a
 strip frame that takes longer ends the strip there, so that one odd file cannot hold up the
@@ -383,8 +385,8 @@ for all files of a folder.
   spellings (`cover.jpg`, `Cover.jpg`, `COVER.JPG`, …; `vc_core::media::cover_file_names`).
   With several, JPEG wins over PNG and PNG over WebP. It counts for every file in its folder.
 - The names are tried one by one. The folder is not listed: it may hold thousands of files.
-- The inspector shows the picture as it is, under "File": the shell adds that one file to the
-  asset protocol's scope.
+- The inspector shows the picture as it is, under "File": the shell lets that one file into
+  the `media` scheme.
 - The Library row shows a small copy in place of the frame from the video, since a cover may
   have megabytes. `small_cover(path)` makes it on the thumbnail worker, in the folder that the
   cover's own key names (`<cache>/thumbs/<key>/cover.jpg`), at most 128 pixels wide and high.
@@ -404,7 +406,7 @@ The Editor plays the file that was opened from the Library. Why it works this wa
 | Step | Where | What happens |
 |---|---|---|
 | Open | `open_preview(path)` in the shell | The file is read again with ffprobe, and `vc_core::preview::playback` decides: play it as it is, or through a proxy |
-| Direct | shell | That one file is added to the asset protocol's scope; the answer is `{ kind: "direct", path }` |
+| Direct | shell | That one file is let into the `media` scheme; the answer is `{ kind: "direct", path }` |
 | Proxy in the cache | shell | The answer is `{ kind: "proxy", path, reason }` with the proxy file |
 | Proxy to make | proxy worker | The answer has no path, and a `ticket`. `vc_ffmpeg::proxy::build` runs FFmpeg at low priority; the UI gets `proxy://progress`, then `proxy://ready` or `proxy://failed` |
 | Cancel | `cancel_preview(path, ticket)` | FFmpeg is stopped and the unfinished file removed, unless the file was opened again since: that opening has a newer ticket and waits for the same proxy. No event follows |
