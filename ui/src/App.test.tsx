@@ -135,6 +135,7 @@ const backend = vi.hoisted(() => ({
       skippedDeep: false,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     }),
   probeFile: (path: string): Promise<unknown> =>
     Promise.reject(new Error(`unexpected probe of ${path}`)),
@@ -302,6 +303,7 @@ beforeEach(() => {
       skippedDeep: false,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     });
   backend.probeFile = () => Promise.resolve(NO_STREAMS);
   backend.openPreview = (path) => Promise.resolve({ kind: "direct", path, reason: null, ticket: null });
@@ -911,7 +913,7 @@ describe("App library", () => {
     await waitFor(() => expect(libraryRows()).toEqual([FILM, HOLIDAY]));
     expect(
       vi.mocked(invoke).mock.calls.filter(([command]) => command === "expand_paths"),
-    ).toEqual([["expand_paths", { paths: [FILM, HOLIDAY] }]]);
+    ).toEqual([["expand_paths", { paths: [FILM, HOLIDAY], search: expect.any(Number) }]]);
   });
 
   it("keeps the drop zone's status and the Library's status side by side", async () => {

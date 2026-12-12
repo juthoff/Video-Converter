@@ -40,9 +40,18 @@ export function limitNotes(limits: ImportLimits | null): string[] {
     notes.push(
       "The search stopped early because the folders hold too many files. Not every video was added.",
     );
+  } else if (limits.leftOut === "stopped") {
+    notes.push("The search was stopped. Not every video was added.");
+  } else if (limits.leftOut === "timed_out") {
+    notes.push("The search took too long and was stopped. Not every video was added.");
   }
   if (limits.skippedDeep) {
     notes.push(`Folders more than ${count(limits.maxDepth)} levels deep were not searched.`);
+  }
+  if (limits.unreadable === 1) {
+    notes.push("1 folder could not be read to its end.");
+  } else if (limits.unreadable > 1) {
+    notes.push(`${count(limits.unreadable)} folders could not be read to their end.`);
   }
   return notes;
 }
@@ -160,7 +169,8 @@ function Gap({ rows }: { rows: number }) {
 /** Where files come in. See "Library" in `docs/design/ui.md`. */
 export function Library() {
   const reportError = useReportError();
-  const { entries, limits, selected, add, remove, clear, select, open } = useLibrary();
+  const { entries, limits, selected, searching, add, remove, clear, select, open, stopSearch } =
+    useLibrary();
   const notes = limitNotes(limits);
   const status = [summary(entries), ...notes].filter((text) => text !== "").join(" ");
   const selectedIndex = entries.findIndex((entry) => entry.path === selected);
@@ -327,6 +337,18 @@ export function Library() {
         >
           Clear
         </button>
+        {searching && (
+          <button
+            type="button"
+            onClick={() => {
+              // The button goes when the search ends: the focus moves on before it is lost.
+              addFiles.current?.focus();
+              stopSearch();
+            }}
+          >
+            Stop search
+          </button>
+        )}
       </div>
       {/* Always there: a live region is announced when its content changes, not when it appears.
           The notes below appear with their text, so they are said here too. */}

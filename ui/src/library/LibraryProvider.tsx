@@ -18,6 +18,7 @@ import {
   type BackendError,
   cancelThumbnails,
   expandPaths,
+  stopSearch as stopSearchById,
   hasBackend,
   type ImportLimits,
   type MediaInfo,
@@ -87,7 +88,12 @@ export interface Library {
    */
   add(paths: string[]): Promise<void>;
   remove(path: string): void;
+  /** Empties the library and stops the folder searches that are under way. */
   clear(): void;
+  /** Whether a folder search of an `add` is under way. */
+  searching: boolean;
+  /** Stops the folder searches under way. Each lists what it found by then. */
+  stopSearch(): void;
 }
 
 const LibraryContext = createContext<Library | null>(null);
@@ -101,6 +107,11 @@ export function useLibrary(): Library {
   return library;
 }
 
+/** Whether a search that ended for this reason did not look at everything. */
+function isIncomplete(leftOut: ImportLimits["leftOut"] | undefined): boolean {
+  return leftOut === "entries" || leftOut === "stopped" || leftOut === "timed_out";
+}
+
 /** Holds the library. Wrap the app in it once, inside the `ErrorProvider`. */
 export function LibraryProvider({ children }: { children: ReactNode }) {
   const reportError = useReportError();
@@ -108,6 +119,13 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const [limits, setLimits] = useState<ImportLimits | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [opened, setOpened] = useState<string | null>(null);
+  // The ids of the folder searches under way. Their number is the state that renders.
+  const searches = useRef(new Set<number>());
+  // Counted from the clock, not from 0: after a reload of the page, the searches of the page
+  // before may still run in the backend under their ids. A thousand ids per millisecond stay
+  // below `Number.MAX_SAFE_INTEGER` for centuries.
+  const nextSearch = useRef(Date.now() * 1000);
+  const [searchCount, setSearchCount] = useState(0);
 
   // The reading queue is kept outside React's state: it changes many times between two
   // renders, and every decision ("is this path listed?", "is a place free?") needs its value
@@ -281,12 +299,18 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     async (paths: string[]) => {
       if (paths.length === 0) return;
       const cleared = clears.current;
+      const search = nextSearch.current++;
+      searches.current.add(search);
+      setSearchCount(searches.current.size);
       let expanded;
       try {
-        expanded = await expandPaths(paths);
+        expanded = await expandPaths(paths, search);
       } catch (error) {
         if (clears.current === cleared) reportError(error);
         return;
+      } finally {
+        searches.current.delete(search);
+        setSearchCount(searches.current.size);
       }
       // Cleared while the search ran: the user no longer wants what it found.
       if (clears.current !== cleared) return;
@@ -311,18 +335,20 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         });
       }
       if (added.length > 0) setEntries((current) => [...current, ...added]);
-      const { leftOut, skippedDeep, maxFiles, maxDepth } = expanded;
+      const { leftOut, skippedDeep, maxFiles, maxDepth, unreadable } = expanded;
       // An import that took in all it found says nothing new: what an earlier one left out
       // is still missing from the list.
-      if (leftOut !== null || skippedDeep) {
+      if (leftOut !== null || skippedDeep || unreadable > 0) {
         setLimits((earlier) => ({
           // As within one search (`Search::keep` in `src-tauri/src/import.rs`), an incomplete
-          // search ("entries") outranks a full list.
-          leftOut:
-            earlier?.leftOut === "entries" ? "entries" : (leftOut ?? earlier?.leftOut ?? null),
+          // search outranks a full list. Of two incomplete ones, the first is kept.
+          leftOut: isIncomplete(earlier?.leftOut)
+            ? (earlier?.leftOut ?? null)
+            : (leftOut ?? earlier?.leftOut ?? null),
           skippedDeep: skippedDeep || (earlier?.skippedDeep ?? false),
           maxFiles,
           maxDepth,
+          unreadable: unreadable + (earlier?.unreadable ?? 0),
         }));
       }
       readNext();
@@ -356,7 +382,13 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     if (path === null || listed.current.has(path)) setSelected(path);
   }, []);
 
+  const stopSearch = useCallback(() => {
+    // Nothing depends on the stop: at worst the search ends on its own.
+    for (const search of searches.current) stopSearchById(search).catch(() => undefined);
+  }, []);
+
   const clear = useCallback(() => {
+    stopSearch();
     clears.current += 1;
     listed.current.clear();
     failed.current.clear();
@@ -369,11 +401,24 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     setLimits(null);
     setSelected(null);
     setOpened(null);
-  }, [cancelAwaited]);
+  }, [cancelAwaited, stopSearch]);
 
+  const searching = searchCount > 0;
   const library = useMemo(
-    () => ({ entries, limits, selected, opened, add, remove, clear, select, open }),
-    [entries, limits, selected, opened, add, remove, clear, select, open],
+    () => ({
+      entries,
+      limits,
+      selected,
+      opened,
+      searching,
+      add,
+      remove,
+      clear,
+      select,
+      open,
+      stopSearch,
+    }),
+    [entries, limits, selected, opened, searching, add, remove, clear, select, open, stopSearch],
   );
   return <LibraryContext value={library}>{children}</LibraryContext>;
 }

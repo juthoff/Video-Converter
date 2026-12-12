@@ -15,6 +15,11 @@
  * 5. A dialog that fails shows its error in the banner: role `alert` and its text.
  * 6. Without a backend the three buttons are marked disabled and call nothing:
  *    `aria-disabled`, calls to `invoke`.
+ * 72. A "Stop search" button is there only while a search runs: absent before Add folder,
+ *     present while `expand_paths` is pending, absent once it answered (issue #115): role
+ *     `button` named "Stop search".
+ * 73. Pressing "Stop search" sends `stop_search` with the id the search was started with
+ *     (issue #115): arguments of the `stop_search` calls.
  *
  * The list
  * 7. An empty list shows the Library's summary and the drop hint, and no list: texts, role
@@ -65,6 +70,9 @@
  * 64. The status line is not read as a whole when a part of it changes (`aria-atomic` "false"),
  *     and selecting a file changes only the part about the selection: `aria-atomic`, the texts
  *     that came or changed inside role `status`.
+ * 74. The files of a search that was stopped, or took too long, are listed, and its note is
+ *     shown and said in the status line (issue #115): rows, note text and class, text of role
+ *     `status`.
  *
  * limitNotes (the pure function behind the notes)
  * 49. No limits, and limits that hit nothing, give no notes: return value.
@@ -72,7 +80,11 @@
  *     2,500): return value.
  * 51. `leftOut` "entries" gives the note that the search stopped early: return value.
  * 52. `skippedDeep` gives the depth note with `maxDepth`: return value.
- * 53. A left-out note and the depth note come in that order: return value.
+ * 53. A left-out note and the depth note come in that order, also for "stopped" and
+ *     "timed_out": return value.
+ * 70. `leftOut` "stopped" and "timed_out" each give their note (issue #115): return value.
+ * 71. `unreadable` 1 gives "1 folder could not be read to its end.", more give the plural with
+ *     the number, 0 gives nothing (issue #115): return value.
  *
  * Rows (`../format` is the real module, with `formatDuration` and `mainCodecs` wrapped in spies)
  * 17. Each Remove button is named "Remove <file name>" by `aria-label` and reads "Remove":
@@ -203,7 +215,10 @@ const backend = vi.hoisted(() => ({
       skippedDeep: false,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     }),
+  /** Stopping a search answers nothing. */
+  stopSearch: (): Promise<unknown> => Promise.resolve(null),
   probeFile: (path: string): Promise<unknown> =>
     Promise.reject(new Error(`unexpected probe of ${path}`)),
   /** The cover found beside the file at `path`: none. */
@@ -217,6 +232,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
     if (command === "pick_files" || command === "pick_folders") return backend.open();
     if (command === "expand_paths") return backend.expandPaths(args.paths as string[]);
+    if (command === "stop_search") return backend.stopSearch();
     if (command === "probe_file") return backend.probeFile(args.path as string);
     if (command === "find_cover") return backend.findCover(args.path as string);
     if (command === "small_cover") return backend.smallCover();
@@ -335,7 +351,15 @@ const UNREADABLE = {
  * limits of `expand_paths`.
  */
 function found(files: string[], hit: Partial<Omit<ExpandedPaths, "files">> = {}): ExpandedPaths {
-  return { files, leftOut: null, skippedDeep: false, maxFiles: 10000, maxDepth: 16, ...hit };
+  return {
+    files,
+    leftOut: null,
+    skippedDeep: false,
+    maxFiles: 10000,
+    maxDepth: 16,
+    unreadable: 0,
+    ...hit,
+  };
 }
 
 /** The notes the Library shows for what an import left out or skipped. */
@@ -343,6 +367,8 @@ const FILES_NOTE = "Only the first 10,000 files were added.";
 const ENTRIES_NOTE =
   "The search stopped early because the folders hold too many files. Not every video was added.";
 const DEEP_NOTE = "Folders more than 16 levels deep were not searched.";
+const STOPPED_NOTE = "The search was stopped. Not every video was added.";
+const TIMED_OUT_NOTE = "The search took too long and was stopped. Not every video was added.";
 
 function renderLibrary() {
   render(
@@ -449,7 +475,9 @@ describe("Library toolbar", () => {
     await addFiles([FILM, HOLIDAY]);
 
     expect(pickCommands()).toEqual(["pick_files"]);
-    expect(expandCalls()).toEqual([["expand_paths", { paths: [FILM, HOLIDAY] }]]);
+    expect(expandCalls()).toEqual([
+      ["expand_paths", { paths: [FILM, HOLIDAY], search: expect.any(Number) }],
+    ]);
     expect(rowPaths()).toEqual([FILM, HOLIDAY]);
   });
 
@@ -462,7 +490,44 @@ describe("Library toolbar", () => {
 
     await waitFor(() => expect(rowPaths()).toEqual([FILM, HOLIDAY]));
     expect(pickCommands()).toEqual(["pick_folders"]);
-    expect(expandCalls()).toEqual([["expand_paths", { paths: ["/Users/me/Movies"] }]]);
+    expect(expandCalls()).toEqual([
+      ["expand_paths", { paths: ["/Users/me/Movies"], search: expect.any(Number) }],
+    ]);
+  });
+
+  it("offers Stop search only while a search runs", async () => {
+    const expansion = pending();
+    backend.open = () => Promise.resolve(["/Users/me/Movies"]);
+    backend.expandPaths = () => expansion.promise;
+    renderLibrary();
+    expect(screen.queryByRole("button", { name: "Stop search" })).not.toBeInTheDocument();
+
+    await userEvent.click(toolbarButton("Add folder"));
+
+    expect(await screen.findByRole("button", { name: "Stop search" })).toBeInTheDocument();
+
+    await act(async () => {
+      expansion.resolve(found([FILM]));
+    });
+
+    await waitFor(() => expect(rowPaths()).toEqual([FILM]));
+    expect(screen.queryByRole("button", { name: "Stop search" })).not.toBeInTheDocument();
+  });
+
+  it("sends stop_search with the search's id when Stop search is pressed", async () => {
+    const expansion = pending();
+    backend.open = () => Promise.resolve(["/Users/me/Movies"]);
+    backend.expandPaths = () => expansion.promise;
+    renderLibrary();
+    await userEvent.click(toolbarButton("Add folder"));
+
+    await userEvent.click(await screen.findByRole("button", { name: "Stop search" }));
+
+    const [[, started]] = expandCalls() as [[string, { search: unknown }]];
+    expect(typeof started.search).toBe("number");
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([command]) => command === "stop_search"),
+    ).toEqual([["stop_search", { search: started.search }]]);
   });
 
   it.each([
@@ -790,6 +855,22 @@ describe("Library status", () => {
     expect(statusText()).toBe("");
     expect(screen.queryByText(ENTRIES_NOTE)).not.toBeInTheDocument();
   });
+
+  it.each([
+    ["stopped", STOPPED_NOTE],
+    ["timed_out", TIMED_OUT_NOTE],
+  ] as const)(
+    "lists the files of a search that ended %s and says so in a note",
+    async (leftOut, note) => {
+      renderLibrary();
+
+      await addArchive(found([FILM, HOLIDAY], { leftOut }));
+
+      await waitFor(() => expect(rowPaths()).toEqual([FILM, HOLIDAY]));
+      await expectNote(note);
+      await waitFor(() => expect(statusText()).toBe(`2 files in the library. ${note}`));
+    },
+  );
 });
 
 describe("limitNotes", () => {
@@ -797,7 +878,14 @@ describe("limitNotes", () => {
 
   /** Limits that hit nothing under the limits of `expand_paths`, with `hit` on top. */
   function limits(hit: Partial<Limits> = {}): Limits {
-    return { leftOut: null, skippedDeep: false, maxFiles: 10000, maxDepth: 16, ...hit };
+    return {
+      leftOut: null,
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+      unreadable: 0,
+      ...hit,
+    };
   }
 
   it("gives no notes for no limits, nor for limits that hit nothing", () => {
@@ -827,8 +915,25 @@ describe("limitNotes", () => {
   it.each([
     ["files", FILES_NOTE],
     ["entries", ENTRIES_NOTE],
+    ["stopped", STOPPED_NOTE],
+    ["timed_out", TIMED_OUT_NOTE],
   ] as const)("puts the %s note before the depth note", (leftOut, note) => {
     expect(limitNotes(limits({ leftOut, skippedDeep: true }))).toEqual([note, DEEP_NOTE]);
+  });
+
+  it.each([
+    ["stopped", STOPPED_NOTE],
+    ["timed_out", TIMED_OUT_NOTE],
+  ] as const)("says the search ended %s", (leftOut, note) => {
+    expect(limitNotes(limits({ leftOut }))).toEqual([note]);
+  });
+
+  it.each([
+    [1, ["1 folder could not be read to its end."]],
+    [3, ["3 folders could not be read to their end."]],
+    [0, []],
+  ])("says %d folders could not be read to their end", (unreadable, notes) => {
+    expect(limitNotes(limits({ unreadable }))).toEqual(notes);
   });
 });
 

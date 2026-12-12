@@ -273,6 +273,7 @@ Either way the UI holds a list of paths, and these commands turn it into the lib
 |---|---|
 | `pick_files`, `pick_folders` | show the dialog and return what was picked |
 | `expand_paths` | turns files and folders into the files to read (`src-tauri/src/import.rs`) |
+| `stop_search` | stops the `expand_paths` call with the UI's id; it returns what it found by then |
 | `probe_file` | reads one file as described under [Reading a file](#reading-a-file) |
 
 `expand_paths` keeps a file that was given by itself whatever its name, so that reading it can
@@ -285,6 +286,7 @@ disk cannot run away:
 | folder levels searched below a given folder | 16 |
 | files returned by one call | 10,000 |
 | directory entries looked at by one call | 200,000 |
+| time one call may take | 60 seconds |
 | hidden entries (name starts with `.`) | skipped |
 | links to folders | not followed, since one could lead back up the tree; a link the user names is searched |
 | `.ts` files found in a folder | kept only if they start as an MPEG transport stream does (sync byte `0x47` at 0 and, if the file is that long, at 188), since TypeScript files have the same extension; one the user names is always kept |
@@ -292,10 +294,13 @@ disk cannot run away:
 | names that are not valid text | skipped, since they cannot be sent to the UI or to FFmpeg |
 
 When more files are found than one call returns, the first in the order of the list are kept.
-At the entry limit the search stops and keeps what it found by then.
+At the entry limit, at the time limit or when the user stops it (`stop_search`), the search stops
+and keeps what it found by then. The walk runs on a thread of its own, and the command waits for
+it no longer than the time limit and two seconds more: a folder listing on a network share that
+went away can hang in the system, where no check reaches it. Such a walk returns nothing.
 The answer says which limit cut it short (`leftOut`), whether folders below the depth limit were
-passed over (`skippedDeep`), and what the limits are, so that the UI can say what is missing
-without a copy of the numbers.
+passed over (`skippedDeep`), how many folders could not be read to their end (`unreadable`), and
+what the limits are, so that the UI can say what is missing without a copy of the numbers.
 
 **Only what the user chose.** The webview sends paths as text, and one that was taken over could
 send any. The shell therefore keeps what the user dropped or picked (`ChosenPaths` in

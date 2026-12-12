@@ -24,8 +24,9 @@
  *     for both answers of `isTauri()`.
  *
  * Library import
- * 15. `expandPaths` sends the paths to `expand_paths` and resolves with what the backend found
- *     (files, `leftOut`, `skippedDeep`, `maxFiles`, `maxDepth`): arguments passed to `invoke`,
+ * 15. `expandPaths` sends the paths and the search's id to `expand_paths` and resolves with what
+ *     the backend found (files, `leftOut`, `skippedDeep`, `maxFiles`, `maxDepth`, `unreadable`),
+ *     also for a search that was stopped or took too long: arguments passed to `invoke`,
  *     resolved value.
  * 16. A rejected `expand_paths` rejects with the normalised error: rejection value.
  * 17. `probeFile` sends the path to `probe_file` and resolves with the media: arguments passed
@@ -113,6 +114,10 @@
  *     one function that ends both subscriptions: events the handler receives, unlisten calls.
  * 51. When the second subscription fails, the first is ended and the promise rejects with a
  *     `BackendError`: unlisten calls, rejection value.
+ *
+ * Stopping a folder search (issue #115)
+ * 52. `stopSearch` sends the search's id to `stop_search` and resolves; a failed stop rejects
+ *     with the normalised error: arguments passed to `invoke`, resolution, rejection value.
  */
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -160,6 +165,7 @@ import {
   probeFile,
   requestThumbnails,
   smallCover,
+  stopSearch,
   toBackendError,
   updateSettings,
 } from "./backend";
@@ -391,22 +397,63 @@ describe("expandPaths", () => {
       skippedDeep: true,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 2,
     };
     vi.mocked(invoke).mockResolvedValueOnce(found);
 
-    await expect(expandPaths(["/Users/me/Movies"])).resolves.toEqual(found);
+    await expect(expandPaths(["/Users/me/Movies"], 7)).resolves.toEqual(found);
     expect(vi.mocked(invoke).mock.lastCall).toEqual([
       "expand_paths",
-      { paths: ["/Users/me/Movies"] },
+      { paths: ["/Users/me/Movies"], search: 7 },
     ]);
   });
+
+  it.each(["stopped", "timed_out"] as const)(
+    "resolves with a search that ended %s as the backend found it",
+    async (leftOut) => {
+      const found: ExpandedPaths = {
+        files: ["/Users/me/Movies/a.mp4"],
+        leftOut,
+        skippedDeep: false,
+        maxFiles: 10000,
+        maxDepth: 16,
+        unreadable: 0,
+      };
+      vi.mocked(invoke).mockResolvedValueOnce(found);
+
+      await expect(expandPaths(["/Users/me/Movies"], 3)).resolves.toEqual(found);
+      expect(vi.mocked(invoke).mock.lastCall).toEqual([
+        "expand_paths",
+        { paths: ["/Users/me/Movies"], search: 3 },
+      ]);
+    },
+  );
 
   it("rejects with the normalised error when the command fails", async () => {
     vi.mocked(invoke).mockRejectedValueOnce("command expand_paths not found");
 
-    await expect(expandPaths(["/x"])).rejects.toEqual({
+    await expect(expandPaths(["/x"], 1)).rejects.toEqual({
       kind: "internal",
       message: "command expand_paths not found",
+      detail: null,
+    });
+  });
+});
+
+describe("stopSearch", () => {
+  it("sends the search's id to stop_search and resolves", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(undefined);
+
+    await expect(stopSearch(7)).resolves.toBeUndefined();
+    expect(vi.mocked(invoke).mock.lastCall).toEqual(["stop_search", { search: 7 }]);
+  });
+
+  it("rejects with the normalised error when the command fails", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce("command stop_search not found");
+
+    await expect(stopSearch(7)).rejects.toEqual({
+      kind: "internal",
+      message: "command stop_search not found",
       detail: null,
     });
   });
