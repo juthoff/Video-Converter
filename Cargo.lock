@@ -4229,6 +4229,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vc-webkit"
+version = "0.1.0"
+dependencies = [
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-web-kit",
+ "tauri",
+ "tracing",
+]
+
+[[package]]
 name = "version-compare"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4260,6 +4272,7 @@ dependencies = [
  "unicode-normalization",
  "vc-core",
  "vc-ffmpeg",
+ "vc-webkit",
 ]
 
 [[package]]

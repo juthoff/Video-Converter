@@ -36,6 +36,8 @@ gtk = "0.19"
 # as it does (#146).
 [target.'cfg(target_os = "macos")'.dependencies]
 unicode-normalization = "0.1"
+# WebKit's own switches for WebRTC and preconnect hints, which no script reaches (#148, #149).
+vc-webkit = { path = "../crates/vc-webkit" }
 
 [dev-dependencies]
 serde_json = "1"

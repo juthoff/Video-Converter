@@ -69,6 +69,11 @@ way. A failure here is a new issue.
 
 ## macOS (WebKit)
 
+- **WebRTC through a frame that has not loaded** (#148). Do the Windows check of that name. Here
+  WebKit's own `PeerConnectionEnabled` switch is off (`crates/vc-webkit`), so the frame has no
+  `RTCPeerConnection` either.
+- **`preconnect`** (#149). Do the Windows check of that name. `LinkPreconnect` is off, so the
+  listener sees no connection.
 - **A drag from the page chooses nothing** (#120). Do the same as on Linux. On macOS, wry 0.58
   (`src/wkwebview/drag_drop.rs`) reads every file `NSURL` on the drag pasteboard and never checks
   where the drag came from. So the code alone doesn't show that this is safe: it depends on whether

@@ -72,13 +72,16 @@ name are limited too, see [Importing files](#importing-files)):
 - Measured in a WKWebView on macOS 26 with the script loaded as Tauri loads it (every frame):
   WebRTC is gone in the page, in frames added through the DOM or through HTML, reached through
   `frames[n]` or `contentWindow`, in their own frames, in frames of a shadow root, after
-  `document.open()`, and after a frame moves to `about:blank` or a `srcdoc`. Two ways stay open
-  on macOS; only WebKit's own switches would close them, which are private API and need
-  `unsafe` code, which the workspace forbids:
+  `document.open()`, and after a frame moves to `about:blank` or a `srcdoc`. Two ways no script
+  closes; on macOS WebKit's own switches close them, set by `crates/vc-webkit` right after the
+  window is built. They are private API and need `unsafe`, allowed in that crate only
+  ([ADR 0010](decisions/0010-webkit-switches-with-unsafe.md)):
   - A frame with a `src` that has not loaded yet (or never loads) shows its first, empty window
-    through `frames[n]`, and a TURN connection made from there goes out (#148).
+    through `frames[n]`, and a TURN connection made from there goes out (#148):
+    `PeerConnectionEnabled` is off.
   - `<link rel=preconnect>` opens a connection to its host, whatever the policy says and also
-    when `rel` is set after the link was inserted (#149).
+    when `rel` is set after the link was inserted (#149): `LinkPreconnect`,
+    `LinkPreconnectEarlyHintsEnabled` and `LinkDNSPrefetchEnabled` are off.
 
   On Windows the browser arguments above are to stop both. That no traffic leaves is still to be
   checked in a running app on Windows and Linux; the steps are in [hand-checks.md](hand-checks.md).
