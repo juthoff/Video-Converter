@@ -130,6 +130,11 @@
  *     value.
  * 57. When the subscription fails, `onProjectMenu` rejects with a `BackendError`: rejection
  *     value.
+ * 58. `requestKeyframes` and `cancelKeyframes` send the path to their commands, and reject with
+ *     the normalised error: arguments passed to `invoke`, rejection value.
+ * 59. `onKeyframes` hands on `keyframes://ready` with the times and `keyframes://failed` with a
+ *     `BackendError`; its stop ends both subscriptions, and a failed second subscription ends
+ *     the first: events received, unlisten calls, rejection value.
  */
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -149,6 +154,7 @@ import {
   type ProjectState,
   type ProxyEvent,
   type Settings,
+  type KeyframeEvent,
   type ThumbnailEvent,
   assetUrl,
   addExport,
@@ -195,6 +201,9 @@ import {
   saveProject,
   saveProjectAs,
   undoProject,
+  cancelKeyframes,
+  onKeyframes,
+  requestKeyframes,
 } from "./backend";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -1288,5 +1297,83 @@ describe("onProjectMenu", () => {
       message: "event.listen not allowed",
       detail: null,
     });
+  });
+});
+
+describe("requestKeyframes and cancelKeyframes", () => {
+  it("send the path to request_keyframes and cancel_keyframes", async () => {
+    vi.mocked(invoke).mockResolvedValue(null);
+
+    await requestKeyframes(FILM);
+    expect(vi.mocked(invoke).mock.lastCall).toEqual(["request_keyframes", { path: FILM }]);
+
+    await cancelKeyframes(FILM);
+    expect(vi.mocked(invoke).mock.lastCall).toEqual(["cancel_keyframes", { path: FILM }]);
+  });
+
+  it("reject with the normalised error", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce("command not found");
+
+    await expect(requestKeyframes(FILM)).rejects.toEqual({
+      kind: "internal",
+      message: "command not found",
+      detail: null,
+    });
+  });
+});
+
+describe("onKeyframes", () => {
+  type TauriHandler = (event: { event: string; id: number; payload: unknown }) => void;
+
+  beforeEach(() => {
+    vi.mocked(listen).mockReset();
+  });
+
+  it("hands on ready and failed events, and its stop ends both subscriptions", async () => {
+    const handlers = new Map<string, TauriHandler>();
+    const unlistens: ReturnType<typeof vi.fn>[] = [];
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      const unlisten = vi.fn();
+      handlers.set(String(event), handler as unknown as TauriHandler);
+      unlistens.push(unlisten);
+      return unlisten;
+    });
+    const received: KeyframeEvent[] = [];
+
+    const stop = await onKeyframes((event) => received.push(event));
+    handlers.get("keyframes://ready")?.({
+      event: "keyframes://ready",
+      id: 1,
+      payload: { path: FILM, times: [0, 1, 2.5] },
+    });
+    handlers.get("keyframes://failed")?.({
+      event: "keyframes://failed",
+      id: 2,
+      payload: { path: FILM, error: "worker gone" },
+    });
+    stop();
+
+    expect([...handlers.keys()].sort()).toEqual(["keyframes://failed", "keyframes://ready"]);
+    expect(received).toEqual([
+      { type: "ready", path: FILM, times: [0, 1, 2.5] },
+      {
+        type: "failed",
+        path: FILM,
+        error: { kind: "internal", message: "worker gone", detail: null },
+      },
+    ]);
+    for (const unlisten of unlistens) expect(unlisten).toHaveBeenCalledOnce();
+  });
+
+  it("ends the first subscription and rejects when the second cannot start", async () => {
+    const first = vi.fn();
+    vi.mocked(listen).mockResolvedValueOnce(first).mockRejectedValueOnce("no events");
+
+    await expect(onKeyframes(() => {})).rejects.toEqual({
+      kind: "internal",
+      message: "no events",
+      detail: null,
+    });
+    expect(first).toHaveBeenCalledOnce();
   });
 });

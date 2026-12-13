@@ -36,7 +36,7 @@ use vc_ffmpeg::job::CancelToken;
 use vc_ffmpeg::probe::{probe, PROBE_TIMEOUT};
 use vc_ffmpeg::proxy::Ffmpeg;
 use vc_ffmpeg::run::SystemRunner;
-use vc_testkit::{Clip, DURATION_SECONDS};
+use vc_testkit::Clip;
 
 fn ffmpeg() -> Ffmpeg<'static> {
     Ffmpeg {
@@ -154,7 +154,7 @@ fn every_film_becomes_one_that_media_player_plays() {
         assert_eq!(media.mp4_layout.map(|layout| layout.faststart), Some(true));
         let length = media.duration.unwrap();
         assert!(
-            (length - f64::from(DURATION_SECONDS)).abs() < 0.2,
+            (length - f64::from(clip.seconds())).abs() < 0.2,
             "{clip:?}: {length}"
         );
         assert_eq!(names(dir.path()), ["film.mp4"], "{clip:?}");

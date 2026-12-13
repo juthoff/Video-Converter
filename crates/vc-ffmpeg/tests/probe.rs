@@ -29,7 +29,7 @@ use vc_core::media::{MediaInfo, Mp4Layout, Rational, StreamKind, Tag};
 use vc_ffmpeg::error::FfmpegError;
 use vc_ffmpeg::probe::{probe, PROBE_TIMEOUT};
 use vc_ffmpeg::run::SystemRunner;
-use vc_testkit::{Clip, DURATION_SECONDS};
+use vc_testkit::Clip;
 
 const FFPROBE: &str = "ffprobe";
 
@@ -79,7 +79,7 @@ fn every_clip_of_the_catalogue_is_probed_as_its_spec_says() {
             .duration
             .unwrap_or_else(|| panic!("{clip:?}: no duration"));
         assert!(
-            (duration - f64::from(DURATION_SECONDS)).abs() <= 0.2,
+            (duration - f64::from(clip.seconds())).abs() <= 0.2,
             "{clip:?}: lasts {duration} s"
         );
 

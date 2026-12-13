@@ -79,11 +79,16 @@ const MAX_TEXT_BYTES: u64 = 64 * 1024;
 
 /// The text in the file `path`; nothing for a link, or for what is no text.
 pub(crate) fn read_text(path: &Path) -> Option<String> {
+    read_text_within(path, MAX_TEXT_BYTES)
+}
+
+/// [`read_text`] for a file that may be longer: at most `max` bytes of it.
+pub(crate) fn read_text_within(path: &Path, max: u64) -> Option<String> {
     if !is_file(path) {
         return None;
     }
     let mut text = String::new();
     let file = File::open(path).ok()?;
-    file.take(MAX_TEXT_BYTES).read_to_string(&mut text).ok()?;
+    file.take(max).read_to_string(&mut text).ok()?;
     Some(text)
 }

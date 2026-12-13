@@ -11,6 +11,7 @@ pub mod export;
 mod input;
 pub mod job;
 pub mod job_log;
+pub mod keyframes;
 pub mod locate;
 pub mod probe;
 mod process;

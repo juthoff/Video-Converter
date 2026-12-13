@@ -8,7 +8,7 @@ The Tauri shell: it creates the window and connects the UI to the Rust crates.
 - `src/error.rs`: `CommandError`, the `{kind, message, detail}` object a failing command returns.
 - `src/encoders.rs`: remembers which video encoders work with the FFmpeg in use, tested once.
 - `src/exports.rs`: the export jobs, each on a thread of its own as its lane has room, and what
-  the UI is told about them; and the background work (thumbnails, proxies) in lanes of its own,
+  the UI is told about them; and the background work (thumbnails, proxies, keyframes) in lanes of its own,
   one piece at a time each, cancellable by its key.
 - `src/files.rs`: writes a file whole or not at all, and reads the size and modification time that
   identify a source.
@@ -24,6 +24,7 @@ The Tauri shell: it creates the window and connects the UI to the Rust crates.
   projects in `recent-projects.json`.
 - `src/proxy_queue.rs`: the proxies to make, in their lane of the export queue, each
   cancellable by the newest opening of its file.
+- `src/keyframes.rs`: where a file's keyframes are cached and what the UI is told about them.
 - `src/thumbnails.rs`: where a file's thumbnails are cached and what the UI is told about them.
 - `src/toolchain.rs`: remembers the FFmpeg that was found, so that it is searched for once.
 - `src/logging.rs`: the app log in the OS log directory.
