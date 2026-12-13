@@ -32,7 +32,7 @@ pub fn is_app_url(url: &Url, dev_url: Option<&Url>, windows: bool) -> bool {
 ///
 /// Then: WebRTC sends nothing past a proxy, so no UDP to a foreign TURN server; and host names
 /// resolve to nothing, apart from the app's own (`*.localhost`: Tauri serves the page, IPC and
-/// assets under `tauri.`, `ipc.` and `asset.localhost`) and the development server's (`dev_host`),
+/// media under `tauri.`, `ipc.` and `media.localhost`) and the development server's (`dev_host`),
 /// so a download or a lookup carries nothing out.
 pub fn browser_args(dev_host: Option<&str>) -> String {
     let mut exclude = vec!["*.localhost"];

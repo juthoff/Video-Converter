@@ -16,6 +16,8 @@ process.
 
 - `crates/vc-core`: domain logic. No I/O, no processes, fully unit-tested.
 - `crates/vc-ffmpeg`: everything that runs or parses `ffprobe`/`ffmpeg`.
+- `crates/vc-webkit`: WebKit's private switches on macOS. The only place `unsafe` is allowed
+  (ADR 0010).
 - `src-tauri`: thin shell. Commands and events only, no domain logic.
 - `ui`: React app. Talks to the backend only through `ui/src/backend.ts`.
 

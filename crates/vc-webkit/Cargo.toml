@@ -1,0 +1,49 @@
+[package]
+name = "vc-webkit"
+description = "Video Converter's switches of WebKit's own features, for the main webview on macOS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Objective-C bindings at the versions wry already builds them, so nothing new is compiled.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSString",
+] }
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-app-kit",
+    "WKPreferences",
+    "WKWebView",
+    "WKWebViewConfiguration",
+] }
+tauri = { version = "2", features = [] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSResponder",
+    "NSView",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry"] }
+
+# The one switch test runs on the main thread, as WebKit requires: no test harness.
+[[test]]
+name = "switches"
+harness = false
+
+# Not `workspace = true`: a crate cannot loosen the workspace's `forbid(unsafe_code)`. Here it is
+# `deny`, allowed only in `src/macos.rs` and the tests, and every `unsafe` block says why it holds
+# (ADR 0010). The other lints copy `[workspace.lints]` in the root `Cargo.toml`; keep them in step.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"

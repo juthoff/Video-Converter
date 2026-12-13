@@ -15,3 +15,4 @@ never rewritten; a changed decision gets a new record.
 | [0007](0007-chapter-formats.md) | Chapters are written as a QuickTime track and a Nero atom |
 | [0008](0008-ffmpeg-build-source.md) | Bundled FFmpeg comes from pinned third-party builds |
 | [0009](0009-preview-playback.md) | Preview through the asset protocol, with a proxy for what the webview cannot decode |
+| [0010](0010-webkit-switches-with-unsafe.md) | WebKit's private feature switches, from one crate that may use `unsafe` |

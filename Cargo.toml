@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/vc-core", "crates/vc-ffmpeg", "crates/vc-testkit", "src-tauri"]
+members = ["crates/vc-core", "crates/vc-ffmpeg", "crates/vc-testkit", "crates/vc-webkit", "src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
