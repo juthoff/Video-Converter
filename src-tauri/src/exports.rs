@@ -439,9 +439,9 @@ fn is_replaced(queue: &Queue, path: &Path) -> bool {
 /// folder as the file system resolves it, with links and `..` gone, and its name.
 ///
 /// On macOS and Windows letter case is ignored, as their usual file systems do (#143), and on
-/// macOS so is Unicode normalization (#146). On a
-/// volume there that tells case apart, two names that differ only in case are then taken for
-/// one file: a job gets a number it did not need, which is safe; two jobs writing one file is not.
+/// macOS so is Unicode normalization (#146). On a volume there that tells case apart, two names
+/// that differ only in case are then taken for one file: a job gets a number it did not need,
+/// which is safe; two jobs writing one file is not.
 fn place(path: &Path) -> PathBuf {
     fold_case(match (path.parent(), path.file_name()) {
         (Some(folder), Some(name)) => resolved(folder).join(name),
@@ -457,26 +457,18 @@ fn resolved(folder: &Path) -> PathBuf {
 /// `place` in one letter case where the system's usual file systems ignore case, and on macOS in
 /// one Unicode normalization too; see [`place`].
 fn fold_case(path: PathBuf) -> PathBuf {
+    if !cfg!(any(target_os = "macos", windows)) {
+        return path;
+    }
     // Unicode lower case only approximates how APFS and NTFS fold case.
+    let folded = path.to_string_lossy().to_lowercase();
+    // APFS also takes the NFC and NFD spellings of a name for one file (#146); NTFS does not.
     #[cfg(target_os = "macos")]
-    {
-        // APFS also takes the NFC and NFD spellings of a name for one file (#146); NTFS does not.
+    let folded: String = {
         use unicode_normalization::UnicodeNormalization;
-        PathBuf::from(
-            path.to_string_lossy()
-                .to_lowercase()
-                .nfc()
-                .collect::<String>(),
-        )
-    }
-    #[cfg(windows)]
-    {
-        PathBuf::from(path.to_string_lossy().to_lowercase())
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        path
-    }
+        folded.nfc().collect()
+    };
+    PathBuf::from(folded)
 }
 
 impl Shared {
