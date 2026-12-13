@@ -81,7 +81,7 @@ name are limited too, see [Importing files](#importing-files)):
     when `rel` is set after the link was inserted (#149).
 
   On Windows the browser arguments above are to stop both. That no traffic leaves is still to be
-  checked in a running app on Windows and Linux (#118).
+  checked in a running app on Windows and Linux; the steps are in [hand-checks.md](hand-checks.md).
 
 ### `ui`: the interface
 

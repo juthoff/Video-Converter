@@ -73,7 +73,7 @@ Each testkit clip (`crates/vc-testkit`, created by `cargo test`) is opened in th
 
 1. it plays directly or through a proxy, as `playback` says;
 2. a seek to the middle and back to the start shows the right picture without a long wait (the
-   asset protocol answers range requests);
+   `media` scheme answers range requests);
 3. the arrow keys step one frame at a time, and the timecode at a frame boundary names the frame
    that is shown.
 
