@@ -195,6 +195,19 @@ pub struct VideoProps {
     pub color_space: Option<String>,
     /// The stream is a cover picture, not video to play.
     pub cover_art: bool,
+    /// ffprobe's number for the codec level: ten times the level for H.264 (`40` is 4.0),
+    /// thirty times for HEVC (`120` is 4). An encode that joins the stream must match it. Not
+    /// sent to the UI.
+    #[serde(skip)]
+    pub level: Option<i32>,
+    /// ffprobe's word for how the frames are scanned: `progressive`, or an interlaced order such
+    /// as `tt`. Not sent to the UI.
+    #[serde(skip)]
+    pub field_order: Option<String>,
+    /// The frames do not come at one steady rate: the average differs from the nominal rate.
+    /// Not sent to the UI.
+    #[serde(skip)]
+    pub variable_frame_rate: bool,
 }
 
 impl VideoProps {
@@ -414,6 +427,9 @@ mod tests {
                 color_primaries: None,
                 color_space: None,
                 cover_art: false,
+                level: None,
+                field_order: None,
+                variable_frame_rate: false,
             }),
             ..bare(index, StreamKind::Video)
         }
@@ -435,6 +451,9 @@ mod tests {
                 color_primaries: None,
                 color_space: None,
                 cover_art: true,
+                level: None,
+                field_order: None,
+                variable_frame_rate: false,
             }),
             ..bare(index, StreamKind::Video)
         }
@@ -543,6 +562,9 @@ mod tests {
                         color_primaries: None,
                         color_space: None,
                         cover_art: false,
+                        level: None,
+                        field_order: None,
+                        variable_frame_rate: false,
                     }),
                     audio: None,
                 },

@@ -13,3 +13,4 @@ pub mod project;
 pub mod project_file;
 pub mod queue;
 pub mod settings;
+pub mod smart_cut;

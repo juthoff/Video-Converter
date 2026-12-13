@@ -15,6 +15,9 @@ use crate::project::{Project, Range, SAME_TIME};
 pub enum How {
     /// Its packets are copied as they are.
     Copy,
+    /// Its frames are encoded again, to match the stream they join (`crate::smart_cut`): a piece
+    /// that starts or ends between keyframes.
+    Encode,
 }
 
 /// A stretch of the source, in seconds from its start, that the export takes.
@@ -83,29 +86,7 @@ pub fn keyframe_before(time: f64, keyframes: &[f64]) -> f64 {
 /// Fails with [`CoreError::InvalidArgument`] when `kept` is empty, a time in it is no finite
 /// number, or its ranges are empty, out of order or overlapping.
 pub fn copy_cut(kept: &[Range], keyframes: &[f64]) -> Result<CutPlan, CoreError> {
-    if kept.is_empty() {
-        return Err(CoreError::InvalidArgument(
-            "An export has to keep something of the film.".to_owned(),
-        ));
-    }
-    if kept
-        .iter()
-        .any(|range| !range.start.is_finite() || !range.end.is_finite())
-    {
-        return Err(CoreError::InvalidArgument(
-            "A cut is at a time that is no number.".to_owned(),
-        ));
-    }
-    // INVARIANT: each range is longer than nothing and starts at or after the end of the one
-    // before (`EditList::kept_ranges` gives them so). Otherwise a joined range could land after
-    // where it was planned.
-    let ordered = kept.iter().all(|range| range.end > range.start)
-        && kept.windows(2).all(|pair| pair[1].start >= pair[0].end);
-    if !ordered {
-        return Err(CoreError::InvalidArgument(
-            "The parts to keep overlap or are out of order.".to_owned(),
-        ));
-    }
+    check_kept(kept)?;
     let mut pieces: Vec<Piece> = Vec::with_capacity(kept.len());
     let mut landings = Vec::with_capacity(kept.len());
     for range in kept {
@@ -132,13 +113,113 @@ pub fn copy_cut(kept: &[Range], keyframes: &[f64]) -> Result<CutPlan, CoreError>
             actual,
         });
     }
-    let output_duration = pieces.iter().map(|piece| piece.end - piece.start).sum();
-    Ok(CutPlan {
+    Ok(plan_of(pieces, landings))
+}
+
+/// The plan of `pieces`, with their length and how much of it is encoded.
+fn plan_of(pieces: Vec<Piece>, landings: Vec<Landing>) -> CutPlan {
+    let length = |how: Option<How>| -> f64 {
+        pieces
+            .iter()
+            .filter(|piece| how.is_none_or(|how| piece.how == how))
+            .map(|piece| piece.end - piece.start)
+            .sum()
+    };
+    CutPlan {
+        output_duration: length(None),
+        encoded_seconds: length(Some(How::Encode)),
         pieces,
         landings,
-        output_duration,
-        encoded_seconds: 0.0,
-    })
+    }
+}
+
+/// Refuses `kept` unless it is one or more ranges of finite times, each longer than nothing and
+/// starting at or after the end of the one before.
+fn check_kept(kept: &[Range]) -> Result<(), CoreError> {
+    if kept.is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "An export has to keep something of the film.".to_owned(),
+        ));
+    }
+    if kept
+        .iter()
+        .any(|range| !range.start.is_finite() || !range.end.is_finite())
+    {
+        return Err(CoreError::InvalidArgument(
+            "A cut is at a time that is no number.".to_owned(),
+        ));
+    }
+    // INVARIANT: each range is longer than nothing and starts at or after the end of the one
+    // before (`EditList::kept_ranges` gives them so). Otherwise a joined range could land after
+    // where it was planned.
+    let ordered = kept.iter().all(|range| range.end > range.start)
+        && kept.windows(2).all(|pair| pair[1].start >= pair[0].end);
+    if !ordered {
+        return Err(CoreError::InvalidArgument(
+            "The parts to keep overlap or are out of order.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The pieces that keep exactly `kept`, the ranges of the source, frame for frame: what lies
+/// between keyframes at either edge of a range is encoded, the rest from keyframe to keyframe is
+/// copied. A range that holds no keyframe is encoded whole. A range that ends at `duration`, the
+/// end of the source, or on a keyframe has its end copied. Neighbouring pieces of a range that
+/// are both encoded become one.
+///
+/// Every landing is where it was planned. Fails like [`copy_cut`].
+pub fn exact_cut(kept: &[Range], keyframes: &[f64], duration: f64) -> Result<CutPlan, CoreError> {
+    check_kept(kept)?;
+    let on_keyframe = |time: f64| keyframes.iter().any(|k| (k - time).abs() < SAME_TIME);
+    let mut pieces = Vec::new();
+    for range in kept {
+        let (start, end) = (range.start, range.end);
+        let inside = |k: &&f64| **k > start - SAME_TIME && **k < end - SAME_TIME;
+        let mut own: Vec<Piece> = Vec::new();
+        let mut add = |piece_start: f64, piece_end: f64, how: How| {
+            if piece_end - piece_start < SAME_TIME {
+                return;
+            }
+            match own.last_mut() {
+                // Two encoded pieces in a row are one encode.
+                Some(before) if before.how == How::Encode && how == How::Encode => {
+                    before.end = piece_end;
+                }
+                _ => own.push(Piece {
+                    start: piece_start,
+                    end: piece_end,
+                    how,
+                }),
+            }
+        };
+        match (
+            keyframes.iter().find(inside),
+            keyframes.iter().rev().find(inside),
+        ) {
+            (Some(&first), Some(&last)) => {
+                add(start, first, How::Encode);
+                // A copy can end anywhere a decoder needs nothing after: on a keyframe, or at
+                // the end of the file. Otherwise the frames from the last keyframe are encoded.
+                if end > duration - SAME_TIME || on_keyframe(end) {
+                    add(first, end, How::Copy);
+                } else {
+                    add(first, last, How::Copy);
+                    add(last, end, How::Encode);
+                }
+            }
+            _ => add(start, end, How::Encode),
+        }
+        pieces.extend(own);
+    }
+    let landings = kept
+        .iter()
+        .map(|range| Landing {
+            planned: range.start,
+            actual: range.start,
+        })
+        .collect();
+    Ok(plan_of(pieces, landings))
 }
 
 /// The plan for exporting `project`, whose source has its keyframes at `keyframes`: `None` when
@@ -181,6 +262,19 @@ mod tests {
     //!    after where it was planned. `CoreError::InvalidArgument`.
     //! 10. A range that starts before the first keyframe starts at 0, the start of the file:
     //!     `pieces`, `landings`, `output_duration`.
+    //! 11. `exact_cut` encodes from a range's start to the next keyframe and from the last
+    //!     keyframe to its end, and copies between, landing every cut where planned: `pieces`,
+    //!     `landings`, `output_duration`, `encoded_seconds`.
+    //! 12. A start on a keyframe has no encoded head; an end on a keyframe or at the source's
+    //!     duration has no encoded tail: `pieces`, `encoded_seconds`.
+    //! 13. A range with no keyframe in it is encoded whole; one whose only keyframe lies inside
+    //!     has its head and tail joined into one encoded piece: `pieces`, `encoded_seconds`.
+    //! 14. Each range gets its own pieces, in order; pieces of different ranges never join, even
+    //!     where they touch: `pieces`, `landings`, `output_duration`, `encoded_seconds`.
+    //! 15. `exact_cut` refuses what `copy_cut` refuses: `CoreError::InvalidArgument`.
+    //! 16. On a 2 h film with a keyframe every 2 s, under 5 % of the export is encoded and every
+    //!     copied piece starts on a keyframe: `encoded_seconds` / `output_duration`, `start` of
+    //!     each copied piece, `output_duration`.
 
     use super::*;
     use crate::project::{Edit, SourceRef, SAME_TIME};
@@ -201,8 +295,24 @@ mod tests {
         }
     }
 
+    fn encode(start: f64, end: f64) -> Piece {
+        Piece {
+            start,
+            end,
+            how: How::Encode,
+        }
+    }
+
     fn landing(planned: f64, actual: f64) -> Landing {
         Landing { planned, actual }
+    }
+
+    /// Asserts that `actual` is `expected` but for rounding.
+    fn assert_close(actual: f64, expected: f64, what: &str) {
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "{what}: {actual}, expected {expected}"
+        );
     }
 
     fn assert_invalid<T: std::fmt::Debug>(result: Result<T, CoreError>, what: &str) {
@@ -318,6 +428,147 @@ mod tests {
             assert_invalid(
                 copy_cut(&[range(start, end)], &EVERY_SECOND),
                 &format!("copy_cut([{start}, {end}])"),
+            );
+        }
+    }
+
+    // --- exact_cut ---
+
+    /// The source of the `exact_cut` tests lasts 6 s, with a keyframe every second.
+    const SIX: f64 = 6.0;
+
+    #[test]
+    fn an_exact_cut_encodes_the_edges_between_keyframes_and_copies_the_middle() {
+        let plan = exact_cut(&[range(1.48, 4.2)], &EVERY_SECOND, SIX).unwrap();
+
+        assert_eq!(
+            plan.pieces,
+            [encode(1.48, 2.0), copy(2.0, 4.0), encode(4.0, 4.2)]
+        );
+        assert_eq!(plan.landings, [landing(1.48, 1.48)]);
+        assert_close(plan.output_duration, 2.72, "output_duration");
+        assert_close(plan.encoded_seconds, 0.72, "encoded_seconds");
+    }
+
+    #[test]
+    fn a_start_on_a_keyframe_has_no_encoded_head() {
+        let plan = exact_cut(&[range(2.0, 4.2)], &EVERY_SECOND, SIX).unwrap();
+
+        assert_eq!(plan.pieces, [copy(2.0, 4.0), encode(4.0, 4.2)]);
+        assert_eq!(plan.landings, [landing(2.0, 2.0)]);
+        assert_close(plan.encoded_seconds, 0.2, "encoded_seconds");
+    }
+
+    #[test]
+    fn an_end_on_a_keyframe_or_at_the_end_of_the_source_has_no_encoded_tail() {
+        let on_keyframe = exact_cut(&[range(1.5, 4.0)], &EVERY_SECOND, SIX).unwrap();
+        let at_end = exact_cut(&[range(1.5, 6.0)], &EVERY_SECOND, SIX).unwrap();
+
+        assert_eq!(on_keyframe.pieces, [encode(1.5, 2.0), copy(2.0, 4.0)]);
+        assert_close(on_keyframe.encoded_seconds, 0.5, "on a keyframe");
+        assert_eq!(at_end.pieces, [encode(1.5, 2.0), copy(2.0, 6.0)]);
+        assert_close(at_end.encoded_seconds, 0.5, "at the end");
+        assert_close(at_end.output_duration, 4.5, "at the end");
+    }
+
+    #[test]
+    fn a_range_without_a_keyframe_is_encoded_whole() {
+        let plan = exact_cut(&[range(2.2, 2.8)], &EVERY_SECOND, SIX).unwrap();
+
+        assert_eq!(plan.pieces, [encode(2.2, 2.8)]);
+        assert_eq!(plan.landings, [landing(2.2, 2.2)]);
+        assert_close(plan.output_duration, 0.6, "output_duration");
+        assert_close(plan.encoded_seconds, 0.6, "encoded_seconds");
+    }
+
+    #[test]
+    fn a_range_whose_only_keyframe_is_inside_it_is_one_encoded_piece() {
+        let plan = exact_cut(&[range(1.5, 2.5)], &EVERY_SECOND, SIX).unwrap();
+
+        // Head 1.5–2 and tail 2–2.5 with nothing to copy between them join.
+        assert_eq!(plan.pieces, [encode(1.5, 2.5)]);
+        assert_close(plan.encoded_seconds, 1.0, "encoded_seconds");
+    }
+
+    #[test]
+    fn each_range_gets_its_own_pieces_in_order() {
+        let plan = exact_cut(&[range(0.5, 1.5), range(3.2, 5.5)], &EVERY_SECOND, SIX).unwrap();
+
+        assert_eq!(
+            plan.pieces,
+            [
+                encode(0.5, 1.5),
+                encode(3.2, 4.0),
+                copy(4.0, 5.0),
+                encode(5.0, 5.5),
+            ]
+        );
+        assert_eq!(plan.landings, [landing(0.5, 0.5), landing(3.2, 3.2)]);
+        assert_close(plan.output_duration, 3.3, "output_duration");
+        assert_close(plan.encoded_seconds, 2.3, "encoded_seconds");
+    }
+
+    #[test]
+    fn encoded_pieces_of_different_ranges_never_join_even_where_they_touch() {
+        let plan = exact_cut(&[range(1.2, 1.5), range(1.5, 1.8)], &EVERY_SECOND, SIX).unwrap();
+
+        assert_eq!(plan.pieces, [encode(1.2, 1.5), encode(1.5, 1.8)]);
+        assert_eq!(plan.landings, [landing(1.2, 1.2), landing(1.5, 1.5)]);
+    }
+
+    #[test]
+    fn an_exact_cut_refuses_what_a_copy_cut_refuses() {
+        assert_invalid(exact_cut(&[], &EVERY_SECOND, SIX), "no ranges");
+        for (start, end) in [
+            (f64::NAN, 3.0),
+            (1.0, f64::NAN),
+            (1.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 3.0),
+        ] {
+            assert_invalid(
+                exact_cut(&[range(start, end)], &EVERY_SECOND, SIX),
+                &format!("exact_cut([{start}, {end}])"),
+            );
+        }
+        for kept in [
+            [range(0.0, 4.0), range(2.5, 3.5)],
+            [range(3.0, 4.0), range(1.0, 2.0)],
+            [range(1.0, 1.0), range(2.0, 3.0)],
+            [range(1.0, 2.0), range(4.0, 3.0)],
+        ] {
+            assert_invalid(exact_cut(&kept, &EVERY_SECOND, SIX), &format!("{kept:?}"));
+        }
+    }
+
+    #[test]
+    fn a_long_film_with_keyframes_every_two_seconds_is_almost_all_copied() {
+        let duration = 7200.0;
+        let keyframes: Vec<f64> = (0..3600).map(|n| f64::from(n) * 2.0).collect();
+
+        let plan = exact_cut(
+            &[range(10.3, 2400.7), range(2500.1, 7000.9)],
+            &keyframes,
+            duration,
+        )
+        .unwrap();
+
+        assert_close(plan.output_duration, 2390.4 + 4500.8, "output_duration");
+        // Heads 10.3–12 and 2500.1–2502, tails 2400–2400.7 and 7000–7000.9.
+        assert!(
+            (plan.encoded_seconds - 5.2).abs() < 1e-6,
+            "encoded_seconds: {}",
+            plan.encoded_seconds
+        );
+        assert!(
+            plan.encoded_seconds / plan.output_duration < 0.05,
+            "{} of {} s encoded",
+            plan.encoded_seconds,
+            plan.output_duration
+        );
+        for piece in plan.pieces.iter().filter(|piece| piece.how == How::Copy) {
+            assert!(
+                keyframes.contains(&piece.start),
+                "copied piece starts off a keyframe: {piece:?}"
             );
         }
     }
