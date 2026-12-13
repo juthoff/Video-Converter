@@ -104,10 +104,15 @@ pub struct Project {
     /// Also holds the length of the source: [`EditList::duration`].
     pub edits: EditList,
     /// The chapters of the result, in source time.
+    // A file may leave out what it has nothing of (`project_file`).
+    #[serde(default)]
     pub chapters: Vec<Chapter>,
+    #[serde(default)]
     pub tags: Vec<TagChange>,
     /// Track choices and export settings.
+    #[serde(default)]
     pub choices: Choices,
+    #[serde(default)]
     pub snap: Snap,
 }
 
