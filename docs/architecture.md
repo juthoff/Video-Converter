@@ -65,9 +65,23 @@ name are limited too, see [Importing files](#importing-files)):
   download on Windows). A script that runs in every frame before the page takes
   `RTCPeerConnection` away and turns DNS prefetching off. On Windows, WebView2 also gets browser
   arguments: WebRTC sends nothing past a proxy, and host names resolve to nothing apart from the
-  app's and the development server's (`guard.rs`). The script does not reach a new, empty frame
-  a page makes, which has its own `RTCPeerConnection`; and on macOS `preconnect` hints are not
-  covered. That no traffic leaves is still to be checked in a running app on each system (#118).
+  app's and the development server's (`guard.rs`). A new, empty frame a page makes starts
+  without that script, so the script also closes the window of every frame of the same origin:
+  when the frame fires `load`, which an empty one does while it is inserted, and whenever its
+  `contentWindow` or `contentDocument` is read (#148).
+- Measured in a WKWebView on macOS 26 with the script loaded as Tauri loads it (every frame):
+  WebRTC is gone in the page, in frames added through the DOM or through HTML, reached through
+  `frames[n]` or `contentWindow`, in their own frames, in frames of a shadow root, after
+  `document.open()`, and after a frame moves to `about:blank` or a `srcdoc`. Two ways stay open
+  on macOS; only WebKit's own switches would close them, which are private API and need
+  `unsafe` code, which the workspace forbids:
+  - A frame with a `src` that has not loaded yet (or never loads) shows its first, empty window
+    through `frames[n]`, and a TURN connection made from there goes out (#148).
+  - `<link rel=preconnect>` opens a connection to its host, whatever the policy says and also
+    when `rel` is set after the link was inserted (#149).
+
+  On Windows the browser arguments above are to stop both. That no traffic leaves is still to be
+  checked in a running app on Windows and Linux (#118).
 
 ### `ui`: the interface
 

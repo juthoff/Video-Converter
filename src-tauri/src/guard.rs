@@ -53,20 +53,57 @@ pub fn browser_args(dev_host: Option<&str>) -> String {
 /// It takes WebRTC away (`RTCPeerConnection` and its old names), which the app does not use, and
 /// turns off DNS prefetching for the document, as `<meta http-equiv="x-dns-prefetch-control">`
 /// does: a hint added later then looks nothing up. Once off, a page cannot turn it on again.
+///
+/// A new frame without `src` starts with an empty document in which no initialization script
+/// runs (#148), so `close` also runs for the window of every frame of the same origin: when the
+/// frame's element fires `load`, which an empty frame does at once, while it is being inserted;
+/// and whenever its `contentWindow` or `contentDocument` is read. Each window it closes closes
+/// its own frames the same way. A foreign frame cannot be reached, but the policy lets none load.
 pub const NO_EXITS_SCRIPT: &str = r#"(() => {
-  for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel"]) {
+  const closed = new WeakSet();
+  const close = (win) => {
+    if (!win || closed.has(win)) return;
     try {
-      Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false });
+      // Throws for a frame of another origin, which is left alone.
+      const document = win.document;
+      closed.add(win);
+      for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "RTCDataChannel"]) {
+        try {
+          Object.defineProperty(win, name, { value: undefined, writable: false, configurable: false });
+        } catch {}
+      }
+      for (const element of ["HTMLIFrameElement", "HTMLFrameElement"]) {
+        const prototype = win[element]?.prototype;
+        for (const name of ["contentWindow", "contentDocument"]) {
+          const own = prototype && Object.getOwnPropertyDescriptor(prototype, name);
+          if (!own?.get) continue;
+          const get = own.get;
+          Object.defineProperty(prototype, name, {
+            ...own,
+            get() {
+              const value = get.call(this);
+              close(name === "contentWindow" ? value : value?.defaultView);
+              return value;
+            },
+          });
+        }
+      }
+      // `load` of an element does not reach the window, only the document.
+      document.addEventListener("load", (event) => {
+        const frame = event.target;
+        if (frame?.localName === "iframe" || frame?.localName === "frame") void frame.contentWindow;
+      }, true);
+      const off = () => {
+        const meta = document.createElement("meta");
+        meta.httpEquiv = "x-dns-prefetch-control";
+        meta.content = "off";
+        (document.head ?? document.documentElement).prepend(meta);
+      };
+      if (document.documentElement) off();
+      else document.addEventListener("readystatechange", off, { once: true });
     } catch {}
-  }
-  const off = () => {
-    const meta = document.createElement("meta");
-    meta.httpEquiv = "x-dns-prefetch-control";
-    meta.content = "off";
-    (document.head ?? document.documentElement).prepend(meta);
   };
-  if (document.documentElement) off();
-  else document.addEventListener("readystatechange", off, { once: true });
+  close(window);
 })();
 "#;
 
@@ -90,8 +127,9 @@ mod tests {
     //! 7. `browser_args` keeps wry's own arguments, limits WebRTC to proxies and resolves only
     //!    `*.localhost`: the arguments, split at spaces outside quotes.
     //! 8. With a development server its host resolves too: the resolver rule.
-    //! 9. `NO_EXITS_SCRIPT` takes every WebRTC name away and turns DNS prefetching off: the
-    //!    names it holds.
+    //! 9. `NO_EXITS_SCRIPT` takes every WebRTC name away and turns DNS prefetching off, also in
+    //!    the frames a page makes (#148): the names it holds. What it does in a webview is
+    //!    measured in a webview; see the `src-tauri` section of `docs/architecture.md`.
 
     use super::*;
     use tauri::Url;
@@ -267,6 +305,12 @@ mod tests {
             "\"RTCDataChannel\"",
             "x-dns-prefetch-control",
             "\"off\"",
+            // The frames a page makes (#148).
+            "\"HTMLIFrameElement\"",
+            "\"HTMLFrameElement\"",
+            "\"contentWindow\"",
+            "\"contentDocument\"",
+            "addEventListener(\"load\"",
         ] {
             assert!(NO_EXITS_SCRIPT.contains(name), "{name} is missing");
         }
