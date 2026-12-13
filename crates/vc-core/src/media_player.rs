@@ -401,6 +401,7 @@ mod tests {
                 bit_depth: Some(8),
                 color_transfer: None,
                 color_primaries: None,
+                color_space: None,
                 cover_art: false,
             }),
             ..stream(index, StreamKind::Video, codec)

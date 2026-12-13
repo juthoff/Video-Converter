@@ -177,6 +177,7 @@ struct RawStream {
     bits_per_raw_sample: Option<Value>,
     color_transfer: Option<Value>,
     color_primaries: Option<Value>,
+    color_space: Option<Value>,
     channels: Option<Value>,
     channel_layout: Option<Value>,
     sample_rate: Option<Value>,
@@ -305,6 +306,7 @@ fn stream_from_raw(raw: RawStream, position: usize) -> Stream {
             pixel_format,
             color_transfer: text(raw.color_transfer.as_ref()),
             color_primaries: text(raw.color_primaries.as_ref()),
+            color_space: text(raw.color_space.as_ref()),
             cover_art,
         }
     });
@@ -878,8 +880,8 @@ mod tests {
     //!     nothing but `…`: characters of all texts, `left_out`.
     //! 53. The encrypted tracks of a file with more streams than are kept still flag theirs:
     //!     number of streams, `encrypted` of the first two.
-    //! 46. Transfer and primaries of a video are read by ffprobe's names: `color_transfer`,
-    //!     `color_primaries`.
+    //! 46. Transfer, primaries and matrix of a video are read by ffprobe's names, and a matrix
+    //!     ffprobe does not name is none: `color_transfer`, `color_primaries`, `color_space`.
 
     use super::*;
     use crate::error::FfmpegError;
@@ -1010,6 +1012,7 @@ mod tests {
                         bit_depth: Some(8),
                         color_transfer: None,
                         color_primaries: None,
+                        color_space: None,
                         cover_art: false,
                     }),
                     audio: None,
@@ -1169,6 +1172,7 @@ mod tests {
                     bit_depth: Some(10),
                     color_transfer: None,
                     color_primaries: None,
+                    color_space: None,
                     cover_art: false,
                 }),
                 audio: None,
@@ -1411,6 +1415,7 @@ mod tests {
                     bit_depth: Some(10),
                     color_transfer: None,
                     color_primaries: None,
+                    color_space: None,
                     cover_art: false,
                 }),
                 audio: None,
@@ -1506,13 +1511,19 @@ mod tests {
 
     #[test]
     fn colors_are_read_by_ffprobes_names() {
-        let json = single_video(r#", "color_transfer": "smpte2084", "color_primaries": "bt2020""#);
+        let json = single_video(
+            r#", "color_transfer": "smpte2084", "color_primaries": "bt2020", "color_space": "bt2020c""#,
+        );
 
         let info = parsed(&json);
 
         let video = stream(&info, 0).video.as_ref().unwrap();
         assert_eq!(video.color_transfer, some("smpte2084"));
         assert_eq!(video.color_primaries, some("bt2020"));
+        assert_eq!(video.color_space, some("bt2020c"));
+        let without = parsed(&single_video(""));
+        let video = stream(&without, 0).video.as_ref().unwrap();
+        assert_eq!(video.color_space, None);
     }
 
     fn frame_rate_of(info: &MediaInfo) -> Option<Rational> {

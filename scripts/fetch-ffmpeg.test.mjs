@@ -97,19 +97,19 @@
  *     open a dialog by itself: `permissions`.
  * 46. The UI has no dialog and no list of video extensions of its own: `VIDEO_EXTENSIONS` in
  *     ui/src/backend.ts, `@tauri-apps/plugin-dialog` in package.json.
- * 47. src-tauri/Cargo.toml enables tauri's `protocol-asset` feature, which thumbnails reach the
- *     UI through: `features` of the `tauri` dependency.
- * 48. src-tauri/tauri.conf.json turns the asset protocol on for the pictures of the thumbnail
- *     cache and for the proxy cache only (what Tauri makes of the patterns is tested in
- *     src-tauri/tests/asset_scope.rs): `app.security.assetProtocol.enable` and `scope`.
- * 49. The CSP still lets images come from the asset protocol (`asset:` and
- *     `http://asset.localhost`): tokens of the `img-src` directive. (The capability list stays
- *     as it is: scenario 45.)
+ * 47. src-tauri/Cargo.toml leaves tauri's `protocol-asset` feature off: files reach the UI through
+ *     the app's own `media` scheme (issue #119): `features` of the `tauri` dependency.
+ * 48. src-tauri/tauri.conf.json has no asset protocol (what the `media` scheme serves is tested
+ *     in src-tauri/src/media_scheme.rs): `app.security.assetProtocol` absent.
+ * 49. The CSP lets images come from the `media` scheme (`media:` and `http://media.localhost`)
+ *     and no longer from the asset protocol: tokens of the `img-src` directive. (The capability
+ *     list stays as it is: scenario 45.)
  * 50. The error kinds are the same in Rust and in the UI, `media_timed_out` among the eleven: wire
  *     names in `ErrorKind::as_str` in crates/vc-core/src/error.rs and the `ErrorKind` union in
  *     ui/src/backend.ts.
- * 51. The CSP lets the preview's `<video>` load from the asset protocol (`asset:` and
- *     `http://asset.localhost`): tokens of the `media-src` directive.
+ * 51. The CSP lets the preview's `<video>` load from the `media` scheme (`media:` and
+ *     `http://media.localhost`) and not from the asset protocol: tokens of the `media-src`
+ *     directive.
  *
  * Only paths the user dropped or picked (issue #78; src-tauri/src/lib.rs is read as text)
  * 52. Every command that takes a `path` or `paths` as text checks it, except the two that only
@@ -1117,7 +1117,7 @@ describe("the repository's files", () => {
     );
   });
 
-  it("src-tauri/Cargo.toml enables tauri's protocol-asset feature", async () => {
+  it("src-tauri/Cargo.toml leaves tauri's protocol-asset feature off", async () => {
     const manifest = await readFile(path.join(REPO, "src-tauri", "Cargo.toml"), "utf8");
 
     const tauri = /^tauri\s*=\s*\{([^}]*)\}/m.exec(manifest);
@@ -1125,35 +1125,38 @@ describe("the repository's files", () => {
     const features = /features\s*=\s*\[([^\]]*)\]/.exec(tauri[1]);
     assert.ok(features, `no features for tauri: ${tauri[0]}`);
     const names = [...features[1].matchAll(/"([^"]*)"/g)].map((match) => match[1]);
-    assert.ok(names.includes("protocol-asset"), `tauri features: ${JSON.stringify(names)}`);
+    assert.ok(!names.includes("protocol-asset"), `tauri features: ${JSON.stringify(names)}`);
   });
 
-  it("src-tauri/tauri.conf.json turns the asset protocol on for the thumbnail and proxy caches only", async () => {
+  it("src-tauri/tauri.conf.json has no asset protocol", async () => {
     const config = JSON.parse(await readFile(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
 
     const assetProtocol = config.app.security.assetProtocol;
-    assert.equal(assetProtocol?.enable, true, `assetProtocol: ${JSON.stringify(assetProtocol) ?? "absent"}`);
-    assert.deepEqual(assetProtocol.scope, ["$APPCACHE/thumbs/*/*.jpg", "$APPCACHE/proxies/*.mp4"]);
+    assert.equal(assetProtocol, undefined, `assetProtocol: ${JSON.stringify(assetProtocol)}`);
   });
 
-  it("the CSP still lets images come from the asset protocol", async () => {
+  it("the CSP lets images come from the media scheme and not from the asset protocol", async () => {
     const config = JSON.parse(await readFile(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
 
     const directives = config.app.security.csp.split(";").map((directive) => directive.trim().split(/\s+/));
     const imgSrc = directives.find(([name]) => name === "img-src");
     assert.ok(imgSrc, `no img-src in ${config.app.security.csp}`);
-    assert.ok(imgSrc.includes("asset:"), imgSrc.join(" "));
-    assert.ok(imgSrc.includes("http://asset.localhost"), imgSrc.join(" "));
+    assert.ok(imgSrc.includes("media:"), imgSrc.join(" "));
+    assert.ok(imgSrc.includes("http://media.localhost"), imgSrc.join(" "));
+    assert.ok(!imgSrc.includes("asset:"), imgSrc.join(" "));
+    assert.ok(!imgSrc.includes("http://asset.localhost"), imgSrc.join(" "));
   });
 
-  it("the CSP lets the preview's video load from the asset protocol", async () => {
+  it("the CSP lets the preview's video load from the media scheme and not from the asset protocol", async () => {
     const config = JSON.parse(await readFile(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
 
     const directives = config.app.security.csp.split(";").map((directive) => directive.trim().split(/\s+/));
     const mediaSrc = directives.find(([name]) => name === "media-src");
     assert.ok(mediaSrc, `no media-src in ${config.app.security.csp}`);
-    assert.ok(mediaSrc.includes("asset:"), mediaSrc.join(" "));
-    assert.ok(mediaSrc.includes("http://asset.localhost"), mediaSrc.join(" "));
+    assert.ok(mediaSrc.includes("media:"), mediaSrc.join(" "));
+    assert.ok(mediaSrc.includes("http://media.localhost"), mediaSrc.join(" "));
+    assert.ok(!mediaSrc.includes("asset:"), mediaSrc.join(" "));
+    assert.ok(!mediaSrc.includes("http://asset.localhost"), mediaSrc.join(" "));
   });
 
   it("the error kinds are the same in Rust and in the UI, export_check_failed among the twelve", async () => {

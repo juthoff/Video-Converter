@@ -6,7 +6,8 @@
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use vc_core::error::ErrorKind;
 
@@ -53,6 +54,62 @@ impl ChosenPaths {
 
     fn lock(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
         // A panic while adding leaves at worst a path out.
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Whether a drag that began in the page is under way, so that its drop chooses nothing (#120).
+///
+/// On Linux, wry takes any `text/uri-list` dropped on the window for paths, wherever the drag
+/// began. A page that was taken over could make an element under the pointer draggable with the
+/// data `file:///`: the user drags the seek bar, and the whole disk would count as chosen. Tauri's
+/// event does not say where a drag came from, so the shell notes the page's own drags as GTK
+/// reports them (`drag-begin` and `drag-end` on the webview).
+///
+/// Clones share the state: one goes with the GTK signal handlers, one is the app's state.
+#[derive(Debug, Clone, Default)]
+pub struct PageDrag(Arc<Mutex<Option<Drag>>>);
+
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    began: Instant,
+    ended: Option<Instant>,
+}
+
+impl PageDrag {
+    /// How long after its end a page drag still counts: GTK may report the end of a drag before
+    /// the drop on the same window.
+    pub const LINGER: Duration = Duration::from_secs(1);
+    /// How long a drag counts at most. A drag whose end was never reported does not keep every
+    /// later drop from the file manager out.
+    pub const MAX: Duration = Duration::from_secs(60);
+
+    pub fn begin(&self, at: Instant) {
+        *self.lock() = Some(Drag {
+            began: at,
+            ended: None,
+        });
+    }
+
+    pub fn end(&self, at: Instant) {
+        if let Some(drag) = self.lock().as_mut() {
+            drag.ended = Some(at);
+        }
+    }
+
+    /// Whether a drop at `at` may come from a drag that began in the page.
+    pub fn is_active(&self, at: Instant) -> bool {
+        self.lock().is_some_and(|drag| {
+            let since = |then: Instant| at.saturating_duration_since(then);
+            since(drag.began) < Self::MAX
+                && drag.ended.is_none_or(|ended| since(ended) < Self::LINGER)
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Drag>> {
+        // A panic while the state was held leaves one of two whole values.
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -114,6 +171,13 @@ mod tests {
     //! 18. Under a chosen folder of a drive its files are accepted; the same folder on another
     //!     drive and as a device path is refused.
     //! 19. A path without a drive, or without the root of one, is refused: a full path is needed.
+    //!
+    //! `PageDrag` (#120): `is_active` throughout
+    //! 20. With no drag noted, a drop is a foreign one.
+    //! 21. A drop while a page drag runs, and up to `LINGER` after its end, is the page's; from
+    //!     `LINGER` on, it is foreign again.
+    //! 22. A drag whose end is never reported counts for `MAX`, not longer.
+    //! 23. A new drag after an ended one counts from its own start; clones share the state.
 
     use super::*;
     use crate::error::CommandError;
@@ -400,5 +464,49 @@ mod tests {
 
         assert_needs_a_full_path(&chosen, r"\films\a.mp4");
         assert_needs_a_full_path(&chosen, r"C:films\a.mp4");
+    }
+
+    #[test]
+    fn with_no_page_drag_a_drop_is_foreign() {
+        assert!(!PageDrag::default().is_active(Instant::now()));
+    }
+
+    #[test]
+    fn a_page_drag_counts_until_linger_after_its_end() {
+        let drag = PageDrag::default();
+        let start = Instant::now();
+        drag.begin(start);
+        assert!(drag.is_active(start + Duration::from_secs(5)));
+
+        let end = start + Duration::from_secs(10);
+        drag.end(end);
+
+        assert!(drag.is_active(end));
+        assert!(drag.is_active(end + PageDrag::LINGER - Duration::from_millis(1)));
+        assert!(!drag.is_active(end + PageDrag::LINGER));
+    }
+
+    #[test]
+    fn a_drag_whose_end_is_never_reported_counts_for_max_only() {
+        let drag = PageDrag::default();
+        let start = Instant::now();
+        drag.begin(start);
+
+        assert!(drag.is_active(start + PageDrag::MAX - Duration::from_millis(1)));
+        assert!(!drag.is_active(start + PageDrag::MAX));
+    }
+
+    #[test]
+    fn a_new_drag_counts_from_its_own_start_and_clones_share_it() {
+        let drag = PageDrag::default();
+        let handler = drag.clone();
+        let start = Instant::now();
+        handler.begin(start);
+        handler.end(start);
+        let later = start + Duration::from_secs(120);
+
+        handler.begin(later);
+
+        assert!(drag.is_active(later + Duration::from_secs(1)));
     }
 }

@@ -261,16 +261,19 @@ export interface ExpandedPaths {
   files: string[];
   /**
    * Why files are missing from `files`, if any are: more were found than one call returns
-   * ("files"; the ones returned are the first), or the search looked at as many directory
-   * entries as it may and stopped ("entries").
+   * ("files"; the ones returned are the first), the search looked at as many directory
+   * entries as it may and stopped ("entries"), the user stopped it ("stopped"), or it took
+   * longer than it may ("timed_out"). All but "files" mean the search is incomplete.
    */
-  leftOut: "files" | "entries" | null;
+  leftOut: "files" | "entries" | "stopped" | "timed_out" | null;
   /** A folder below the depth limit was not searched. */
   skippedDeep: boolean;
   /** The most files one call returns. */
   maxFiles: number;
   /** How many folder levels below a given folder are searched. */
   maxDepth: number;
+  /** How many folders could not be read to their end. */
+  unreadable: number;
 }
 
 /** What an import did not take in, and the limits that say why. */
@@ -278,10 +281,16 @@ export type ImportLimits = Omit<ExpandedPaths, "files">;
 
 /**
  * Turns the files and folders the user dropped or picked into the files to read. Folders are
- * searched for video files; a file given by itself is kept whatever it is.
+ * searched for video files; a file given by itself is kept whatever it is. `search` is a new id
+ * for this search, with which `stopSearch` stops it.
  */
-export function expandPaths(paths: string[]): Promise<ExpandedPaths> {
-  return call<ExpandedPaths>("expand_paths", { paths });
+export function expandPaths(paths: string[], search: number): Promise<ExpandedPaths> {
+  return call<ExpandedPaths>("expand_paths", { paths, search });
+}
+
+/** Stops the search with this id. Its `expandPaths` then resolves with what it found. */
+export function stopSearch(search: number): Promise<void> {
+  return call<void>("stop_search", { search });
 }
 
 /**
@@ -336,11 +345,12 @@ export interface Thumbnails {
 }
 
 /**
- * The URL under which the webview can load the file at `path`. Only files inside the asset
- * protocol's scope (`assetProtocol` in `src-tauri/tauri.conf.json`) are served.
+ * The URL under which the webview can load the file at `path`, through the app's own `media`
+ * scheme. Only the cache's pictures and proxies and the files the backend let in are served
+ * (`src-tauri/src/media_scheme.rs`).
  */
 export function assetUrl(path: string): string {
-  return convertFileSrc(path);
+  return convertFileSrc(path, "media");
 }
 
 /**
@@ -578,6 +588,8 @@ export interface ExportPlan {
   estimate: number | null;
   /** Empty when Media Player will play the result. */
   brokenBy: Broken[];
+  /** One sentence on why the export has its class. */
+  reason: string;
 }
 
 /** What the export of a file would do. Mirrors `ExportPreview` in `src-tauri/src/lib.rs`. */

@@ -39,7 +39,14 @@ vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => true,
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
     if (command === "expand_paths") {
-      return { files: args.paths, leftOut: null, skippedDeep: false, maxFiles: 10000, maxDepth: 16 };
+      return {
+        files: args.paths,
+        leftOut: null,
+        skippedDeep: false,
+        maxFiles: 10000,
+        maxDepth: 16,
+        unreadable: 0,
+      };
     }
     if (command === "probe_file") return probed;
     if (command === "open_preview") return { kind: "direct", path: args.path, reason: null, ticket: null };
@@ -48,6 +55,8 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "cancel_preview") return null;
     // No cover beside the files.
     if (command === "find_cover") return null;
+    // The library's assessment of a read file (issue #20): not the Editor's business.
+    if (command === "plan_export") return new Promise(() => undefined);
     throw new Error(`unexpected command ${command}`);
   }),
   // What Tauri does on macOS and Linux.

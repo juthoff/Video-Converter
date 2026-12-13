@@ -2,9 +2,10 @@
  * Scenarios and the attributes they check (through a probe component that holds `useLibrary()`):
  *
  * Adding
- * 1. `add` expands the given paths, lists every file as "probing" in the order the backend
- *    returned, and each becomes "ready" with its media: arguments of `expand_paths`, each
- *    entry's `path`, `name`, `status`, `media`, `error`, `thumbnails`, `cover`.
+ * 1. `add` expands the given paths (with a search id), lists every file as "probing" in the
+ *    order the backend returned, and each becomes "ready" with its media: arguments of
+ *    `expand_paths`, each entry's `path`, `name`, `status`, `media`, `error`, `thumbnails`,
+ *    `cover`, `assessment`.
  * 2. A path already in the list is ignored and its entry left as it was: entries, the kept
  *    entry's `media` (same object), number of `probe_file` calls for it.
  * 3. `add([])` does nothing and runs no command: calls to `invoke`, entries.
@@ -30,6 +31,11 @@
  *     one keeps the earlier, and `skippedDeep` stays true once it was: `limits` after each import.
  * 9c. A later `leftOut` "files" does not replace an earlier "entries" (an incomplete search
  *     outranks a full list), but does count again after `clear()`: `limits` after each import.
+ * 9d. `unreadable` is summed over the imports, and an import whose only report is unreadable
+ *     folders sets `limits` (issue #115): `limits` after each import, and after `clear()`.
+ * 9e. "stopped" and "timed_out" outrank "files" either way round, and of two incomplete
+ *     reasons ("entries", "stopped", "timed_out") the earlier is kept (issue #115):
+ *     `limits.leftOut` after two imports, for each pair.
  *
  * Removing and clearing
  * 10. `remove` drops one entry and keeps the others in order: entries.
@@ -38,6 +44,13 @@
  *     calls, entries.
  * 13. `clear` empties the list and the queue: entries, calls to `probe_file` after the running
  *     probes settle.
+ * 13a. An `expand_paths` that answers after a `clear` it was pending through adds nothing, even
+ *      with files left out: entries, `limits`, paths of the `probe_file` calls.
+ * 13b. An import after that lists and reads its files as usual: entries' paths and `status`,
+ *      paths of the `probe_file` calls, `limits`.
+ * 13c. Of two imports pending at a `clear` and a third after it, only the third's files are
+ *      listed, though the first two answer after the third, in reverse order: entries' paths,
+ *      paths of the `probe_file` calls, `limits`.
  * 14. A path removed while it waits and then added again is probed exactly once and ends
  *     "ready": number of `probe_file` calls for it, its entry's `status` and `media`.
  * 15. A path removed while its probe runs and then added again ignores the old answer: it stays
@@ -137,6 +150,39 @@
  * 57. It is read again, in its place in the list: entries after adding it again and after the
  *     answer, number of `probe_file` calls. One that is being read again is not read a third
  *     time.
+ *
+ * Stopping a folder search (issue #115)
+ * 58. Every `add` sends its own numeric search id with its paths: `search` of each
+ *     `expand_paths` call, how many distinct ids.
+ * 59. `searching` is false at first, true while any `expand_paths` is pending, true until the
+ *     last of two pending ones answers, and false again after one that fails: `searching` after
+ *     each step.
+ * 60. `stopSearch()` sends `stop_search` once with the id of every search still running, not
+ *     of one that answered: arguments of the `stop_search` calls.
+ * 61. `stopSearch()` with no search running sends nothing: calls to `stop_search`.
+ * 62. The files a stopped search found are listed and read, and `limits` says it was stopped:
+ *     entries' paths, paths of the `probe_file` calls, `limits`.
+ * 63. `clear()` stops the searches still running: arguments of the `stop_search` calls.
+ *
+ * Assessment: what Media Player makes of a file (issue #20; `plan_export` answers only when a
+ * test says so)
+ * 64. A new entry has no assessment, and keeps none while its plan has not answered: `assessment`
+ *     is null (pinned by the whole entries of 1, 4, 14 and 15 too).
+ * 65. Once a file was read, and not before, it is planned once with no choices, each file for
+ *     itself: arguments of the `plan_export` calls, in order.
+ * 66. The plan's class and reason become the entry's assessment; the other entries keep none:
+ *     every entry's `assessment`.
+ * 67. A plan refused with "cannot_convert" makes the assessment say why, and raises no alert:
+ *     `assessment`, role `alert`.
+ * 68. Any other refusal goes to the error banner and leaves the assessment null: role `alert` and
+ *     its text, `assessment`.
+ * 69. A file that could not be read is never planned: calls to `plan_export`, `assessment`.
+ * 70. A plan that answers for a file removed meanwhile changes nothing; for a file removed and
+ *     added again, the old answer is dropped and only its own counts: entries, the entry's
+ *     `assessment` after each answer.
+ * 71. No more than PROBE_CONCURRENCY plans run at once, and the next starts when one answers,
+ *     while every file is read all the same: the paths of the `plan_export` calls.
+ *
  * Without a backend nothing is invoked because nothing can be added: pinned by
  * `Library.test.tsx` (6) and `App.test.tsx` (7).
  */
@@ -145,7 +191,13 @@ import { listen } from "@tauri-apps/api/event";
 import { act, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExpandedPaths, MediaInfo, MediaStream } from "../backend";
+import type {
+  ExpandedPaths,
+  ExportClass,
+  ExportPreview,
+  MediaInfo,
+  MediaStream,
+} from "../backend";
 import { ErrorBanner, ErrorProvider } from "../errors";
 import { type Library, LibraryProvider, PROBE_CONCURRENCY, useLibrary } from "./LibraryProvider";
 
@@ -189,7 +241,9 @@ const backend = vi.hoisted(() => {
         skippedDeep: false,
         maxFiles: 10000,
         maxDepth: 16,
+        unreadable: 0,
       }),
+    stopSearch: accept as (args: Record<string, unknown>) => Promise<unknown>,
     probeFile: (path: string): Promise<unknown> =>
       Promise.reject(new Error(`no media for ${path}`)),
     requestThumbnails: accept as (args: Record<string, unknown>) => Promise<unknown>,
@@ -198,18 +252,25 @@ const backend = vi.hoisted(() => {
     findCover: accept as (path: string) => Promise<unknown>,
     /** No small copy of the cover. */
     smallCover: accept as (path: string) => Promise<unknown>,
+    /** The plan the library asks for to assess a file: none comes unless a test answers it. */
+    planExport: ((): Promise<unknown> => new Promise(() => undefined)) as (
+      args: Record<string, unknown>,
+    ) => Promise<unknown>,
   };
 });
 
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => backend.isTauri,
   invoke: vi.fn(async (command: string, args: Record<string, unknown>) => {
+    // The search id is read from the recorded calls (`searchIds`).
     if (command === "expand_paths") return backend.expandPaths(args.paths as string[]);
+    if (command === "stop_search") return backend.stopSearch(args);
     if (command === "probe_file") return backend.probeFile(args.path as string);
     if (command === "request_thumbnails") return backend.requestThumbnails(args);
     if (command === "cancel_thumbnails") return backend.cancelThumbnails(args);
     if (command === "find_cover") return backend.findCover(args.path as string);
     if (command === "small_cover") return backend.smallCover(args.path as string);
+    if (command === "plan_export") return backend.planExport(args);
     throw new Error(`unexpected command ${command}`);
   }),
   // What Tauri does on macOS and Linux.
@@ -408,7 +469,20 @@ function holdProbes() {
  * limits of `expand_paths`.
  */
 function found(files: string[], hit: Partial<Omit<ExpandedPaths, "files">> = {}): ExpandedPaths {
-  return { files, leftOut: null, skippedDeep: false, maxFiles: 10000, maxDepth: 16, ...hit };
+  return {
+    files,
+    leftOut: null,
+    skippedDeep: false,
+    maxFiles: 10000,
+    maxDepth: 16,
+    unreadable: 0,
+    ...hit,
+  };
+}
+
+/** The search ids `expand_paths` was sent, in order. */
+function searchIds() {
+  return calls("expand_paths").map(([, args]) => (args as { search: unknown }).search);
 }
 
 /** `count` video paths in `/videos`, named so that their order is plain: 001.mp4, 002.mp4 … */
@@ -423,11 +497,13 @@ beforeEach(() => {
   latest = null;
   backend.isTauri = true;
   backend.expandPaths = (paths) => Promise.resolve(found(paths));
+  backend.stopSearch = () => Promise.resolve(null);
   backend.probeFile = (path) => Promise.reject(new Error(`no media for ${path}`));
   backend.requestThumbnails = () => Promise.resolve(null);
   backend.cancelThumbnails = () => Promise.resolve(null);
   backend.findCover = () => Promise.resolve(null);
   backend.smallCover = () => Promise.resolve(null);
+  backend.planExport = () => new Promise(() => undefined);
   vi.mocked(invoke).mockClear();
   subscribed = new Map();
   vi.mocked(listen).mockReset();
@@ -445,7 +521,9 @@ describe("LibraryProvider adding", () => {
 
     await add(["/videos"]);
 
-    expect(calls("expand_paths")).toEqual([["expand_paths", { paths: ["/videos"] }]]);
+    expect(calls("expand_paths")).toEqual([
+      ["expand_paths", { paths: ["/videos"], search: expect.any(Number) }],
+    ]);
     expect(library().entries).toEqual([
       {
         path: "/videos/b/Film (2020).mkv",
@@ -455,6 +533,7 @@ describe("LibraryProvider adding", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
       {
         path: "/videos/a.mp4",
@@ -464,6 +543,7 @@ describe("LibraryProvider adding", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
     ]);
 
@@ -479,6 +559,7 @@ describe("LibraryProvider adding", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
       {
         path: "/videos/a.mp4",
@@ -488,6 +569,7 @@ describe("LibraryProvider adding", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
     ]);
   });
@@ -559,6 +641,7 @@ describe("LibraryProvider adding", () => {
         error: UNREADABLE,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
     ]);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -650,6 +733,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: false,
       maxFiles: 2500,
       maxDepth: 16,
+      unreadable: 0,
     });
 
     backend.expandPaths = () => Promise.resolve(found(["/other/1.mp4"]));
@@ -659,6 +743,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: false,
       maxFiles: 2500,
       maxDepth: 16,
+      unreadable: 0,
     });
 
     act(() => library().clear());
@@ -678,6 +763,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: true,
       maxFiles: 10000,
       maxDepth: 5,
+      unreadable: 0,
     });
   });
 
@@ -696,6 +782,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: true,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     });
 
     backend.expandPaths = () => Promise.resolve(found(["/three/1.mp4"], { skippedDeep: true }));
@@ -706,6 +793,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: true,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     });
   });
 
@@ -725,6 +813,7 @@ describe("LibraryProvider limits", () => {
       skippedDeep: false,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     });
 
     act(() => library().clear());
@@ -735,7 +824,64 @@ describe("LibraryProvider limits", () => {
       skippedDeep: false,
       maxFiles: 10000,
       maxDepth: 16,
+      unreadable: 0,
     });
+  });
+
+  it("sums unreadable folders over the imports, and they alone are a report", async () => {
+    holdProbes();
+    renderLibrary();
+
+    backend.expandPaths = () => Promise.resolve(found(["/one/1.mp4"], { unreadable: 1 }));
+    await add(["/one"]);
+
+    expect(library().limits).toEqual({
+      leftOut: null,
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+      unreadable: 1,
+    });
+
+    backend.expandPaths = () => Promise.resolve(found(["/two/1.mp4"]));
+    await add(["/two"]);
+    backend.expandPaths = () =>
+      Promise.resolve(found(["/three/1.mp4"], { unreadable: 2, leftOut: "files" }));
+    await add(["/three"]);
+
+    expect(library().limits).toEqual({
+      leftOut: "files",
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+      unreadable: 3,
+    });
+
+    act(() => library().clear());
+    expect(library().limits).toBeNull();
+  });
+
+  it.each([
+    ["files", "stopped", "stopped"],
+    ["files", "timed_out", "timed_out"],
+    ["stopped", "files", "stopped"],
+    ["timed_out", "files", "timed_out"],
+    ["entries", "stopped", "entries"],
+    ["stopped", "entries", "stopped"],
+    ["stopped", "timed_out", "stopped"],
+    ["timed_out", "stopped", "timed_out"],
+  ] as const)('after "%s" then "%s" the reason is "%s"', async (earlier, later, reason) => {
+    holdProbes();
+    renderLibrary();
+
+    backend.expandPaths = () => Promise.resolve(found(["/one/1.mp4"], { leftOut: earlier }));
+    await add(["/one"]);
+    backend.expandPaths = () => Promise.resolve(found(["/two/1.mp4"], { leftOut: later }));
+    await add(["/two"]);
+
+    // The premise: the second import took place.
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/one/1.mp4", "/two/1.mp4"]);
+    expect(library().limits?.leftOut).toBe(reason);
   });
 });
 
@@ -794,6 +940,71 @@ describe("LibraryProvider removing and clearing", () => {
     expect(probedPaths()).toEqual(files.slice(0, 4));
   });
 
+  it("adds nothing when an expansion pending through clear answers after it", async () => {
+    const expansion = pending();
+    backend.expandPaths = () => expansion.promise;
+    renderLibrary();
+    await add(["/big"]);
+
+    act(() => library().clear());
+    expansion.resolve(found(["/big/1.mp4", "/big/2.mp4"], { leftOut: "files", maxFiles: 2 }));
+    await settle();
+
+    expect(library().entries).toEqual([]);
+    expect(library().limits).toBeNull();
+    expect(probedPaths()).toEqual([]);
+  });
+
+  it("lists and reads the files of an import after a clear that an expansion was pending through", async () => {
+    const expansion = pending();
+    backend.expandPaths = () => expansion.promise;
+    const probes = holdProbes();
+    renderLibrary();
+    await add(["/big"]);
+    act(() => library().clear());
+    expansion.resolve(found(["/big/1.mp4"], { leftOut: "files" }));
+    await settle();
+
+    backend.expandPaths = (paths) => Promise.resolve(found(paths));
+    await add(["/videos/a.mp4"]);
+
+    expect(statuses()).toEqual([["/videos/a.mp4", "probing"]]);
+    expect(probedPaths()).toEqual(["/videos/a.mp4"]);
+
+    await probes.resolve("/videos/a.mp4", media(2));
+
+    expect(statuses()).toEqual([["/videos/a.mp4", "ready"]]);
+    expect(library().limits).toBeNull();
+  });
+
+  it("lists only the files of the import after a clear that two expansions were pending through", async () => {
+    const one = pending();
+    const two = pending();
+    backend.expandPaths = ([path]) => {
+      if (path === "/one") return one.promise;
+      if (path === "/two") return two.promise;
+      return Promise.resolve(found(["/three/1.mp4"]));
+    };
+    holdProbes();
+    renderLibrary();
+    await add(["/one"]);
+    await add(["/two"]);
+
+    act(() => library().clear());
+    await add(["/three"]);
+    // The premise: the third import is listed before the earlier two answer.
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/three/1.mp4"]);
+
+    two.resolve(found(["/two/1.mp4"], { leftOut: "entries" }));
+    await settle();
+    one.resolve(found(["/one/1.mp4"], { skippedDeep: true }));
+    await settle();
+
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/three/1.mp4"]);
+    expect(probedPaths()).toEqual(["/three/1.mp4"]);
+    expect(library().limits).toBeNull();
+  });
+
   it("probes a path removed while it waited and added again exactly once, and it ends ready", async () => {
     const files = videos(5);
     const last = files[4]!;
@@ -817,6 +1028,7 @@ describe("LibraryProvider removing and clearing", () => {
       error: null,
       thumbnails: null,
       cover: null,
+      assessment: null,
     });
   });
 
@@ -843,6 +1055,7 @@ describe("LibraryProvider removing and clearing", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
     ]);
 
@@ -857,6 +1070,7 @@ describe("LibraryProvider removing and clearing", () => {
         error: null,
         thumbnails: null,
         cover: null,
+        assessment: null,
       },
     ]);
   });
@@ -910,6 +1124,114 @@ describe("LibraryProvider removing and clearing", () => {
     expect(probes.mostUnsettled()).toBe(PROBE_CONCURRENCY);
     expect(probedPaths()).toEqual([...first, ...second]);
     expect(statuses()).toEqual(second.map((path) => [path, "ready"]));
+  });
+});
+
+describe("LibraryProvider stopping a search", () => {
+  it("sends a new numeric search id with every add", async () => {
+    holdProbes();
+    renderLibrary();
+
+    await add(["/one"]);
+    await add(["/two"]);
+    await add(["/one"]);
+
+    const ids = searchIds();
+    expect(ids).toEqual([expect.any(Number), expect.any(Number), expect.any(Number)]);
+    expect(new Set(ids).size).toBe(3);
+  });
+
+  it("is searching while any expansion is pending, and not after the last one ends", async () => {
+    const one = pending();
+    const two = pending();
+    backend.expandPaths = ([path]) => (path === "/one" ? one.promise : two.promise);
+    holdProbes();
+    renderLibrary();
+    expect(library().searching).toBe(false);
+
+    await add(["/one"]);
+    expect(library().searching).toBe(true);
+    await add(["/two"]);
+
+    one.resolve(found(["/one/1.mp4"]));
+    await settle();
+    expect(library().searching).toBe(true);
+
+    two.reject({ kind: "io", message: "The folder could not be read.", detail: null });
+    await settle();
+    expect(library().searching).toBe(false);
+  });
+
+  it("stops every search still running, and not one that answered", async () => {
+    const one = pending();
+    const two = pending();
+    backend.expandPaths = ([path]) => {
+      if (path === "/one") return one.promise;
+      if (path === "/two") return two.promise;
+      return Promise.resolve(found(["/three/1.mp4"]));
+    };
+    holdProbes();
+    renderLibrary();
+    await add(["/one"]);
+    await add(["/three"]);
+    await add(["/two"]);
+    const [oneId, threeId, twoId] = searchIds();
+    // The premise: the third search answered and is no longer running.
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/three/1.mp4"]);
+
+    act(() => library().stopSearch());
+    await settle();
+
+    const stopped = calls("stop_search").map(([, args]) => (args as { search: unknown }).search);
+    expect([...stopped].sort()).toEqual([oneId, twoId].sort());
+    expect(stopped).not.toContain(threeId);
+  });
+
+  it("sends no stop when no search is running", async () => {
+    holdProbes();
+    renderLibrary();
+    await add(["/one"]);
+
+    act(() => library().stopSearch());
+    await settle();
+
+    expect(calls("stop_search")).toEqual([]);
+  });
+
+  it("lists and reads the files a stopped search found, and says it was stopped", async () => {
+    const expansion = pending();
+    backend.expandPaths = () => expansion.promise;
+    holdProbes();
+    renderLibrary();
+    await add(["/big"]);
+
+    act(() => library().stopSearch());
+    expansion.resolve(found(["/big/1.mp4", "/big/2.mp4"], { leftOut: "stopped" }));
+    await settle();
+
+    expect(library().entries.map((entry) => entry.path)).toEqual(["/big/1.mp4", "/big/2.mp4"]);
+    expect(probedPaths()).toEqual(["/big/1.mp4", "/big/2.mp4"]);
+    expect(library().limits).toEqual({
+      leftOut: "stopped",
+      skippedDeep: false,
+      maxFiles: 10000,
+      maxDepth: 16,
+      unreadable: 0,
+    });
+    expect(library().searching).toBe(false);
+  });
+
+  it("stops the searches still running on clear", async () => {
+    const expansion = pending();
+    backend.expandPaths = () => expansion.promise;
+    renderLibrary();
+    await add(["/big"]);
+    const [id] = searchIds();
+
+    act(() => library().clear());
+    await settle();
+
+    expect(calls("stop_search")).toEqual([["stop_search", { search: id }]]);
   });
 });
 
@@ -1615,6 +1937,199 @@ describe("LibraryProvider cover", () => {
     expect(entry(FILM).thumbnails).toEqual(THUMBNAILS);
     expect(entry(HOLIDAY).cover).toEqual({ url: asset(HOLIDAY_COVER), name: "cover.webp" });
     expect(entry(HOLIDAY).thumbnails).toEqual(THUMBNAILS);
+  });
+});
+
+describe("LibraryProvider assessment", () => {
+  const FILM = "/videos/Film (2020).mkv";
+  const HOLIDAY = "/holiday/Holiday.mov";
+  const NOTES = "/videos/notes.txt";
+
+  /** What `plan_export` answers for a plan of `kind` that says `reason`. */
+  function preview(kind: ExportClass, reason: string): ExportPreview {
+    return {
+      plan: { class: kind, reason, streams: [], addSilence: false, estimate: 1, brokenBy: [] },
+      target: "/videos/Film (2020).mp4",
+    };
+  }
+
+  function assessmentOf(path: string) {
+    const found = library().entries.find((candidate) => candidate.path === path);
+    if (found === undefined) throw new Error(`${path} is not listed`);
+    return found.assessment;
+  }
+
+  function plannedPaths() {
+    return calls("plan_export").map(([, args]) => (args as { path: string }).path);
+  }
+
+  /** Answers `plan_export` with a promise per call that the test settles; records them in order. */
+  function holdPlans() {
+    const held: { path: string; answer: Pending }[] = [];
+    backend.planExport = (args) => {
+      const answer = pending();
+      held.push({ path: args.path as string, answer });
+      return answer.promise;
+    };
+    /** The oldest unsettled plan of `path`. A path removed and added again can have two. */
+    const oldest = (path: string) => {
+      const plan = held.find((candidate) => candidate.path === path && !candidate.answer.settled);
+      if (plan === undefined) throw new Error(`no unsettled plan of ${path}`);
+      return plan;
+    };
+    return {
+      async resolve(path: string, value: ExportPreview) {
+        oldest(path).answer.resolve(value);
+        await settle();
+      },
+      async reject(path: string, error: unknown) {
+        oldest(path).answer.reject(error);
+        await settle();
+      },
+    };
+  }
+
+  it("plans at most PROBE_CONCURRENCY files at once, and the next when one answers", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const plans = holdPlans();
+    const paths = Array.from({ length: PROBE_CONCURRENCY + 2 }, (_, index) => `/v/${index}.mp4`);
+    renderLibrary();
+    await add(paths);
+    await settle();
+    // The premise: every file is read; the plans wait their turn.
+    expect(statuses().every(([, status]) => status === "ready")).toBe(true);
+
+    expect(plannedPaths()).toEqual(paths.slice(0, PROBE_CONCURRENCY));
+
+    await plans.resolve(paths[0] ?? "", preview("remux", "Why."));
+
+    expect(plannedPaths()).toEqual(paths.slice(0, PROBE_CONCURRENCY + 1));
+  });
+
+  it("has no assessment at first, nor once the file is read while its plan has not answered", async () => {
+    const probes = holdProbes();
+    holdPlans();
+    renderLibrary();
+    await add([FILM]);
+
+    expect(assessmentOf(FILM)).toBeNull();
+
+    await probes.resolve(FILM, film(60));
+
+    expect(statuses()).toEqual([[FILM, "ready"]]);
+    expect(assessmentOf(FILM)).toBeNull();
+  });
+
+  it("plans each file once with no choices once it is read, and not before", async () => {
+    const probes = holdProbes();
+    holdPlans();
+    renderLibrary();
+    await add([FILM, HOLIDAY]);
+
+    expect(calls("plan_export")).toEqual([]);
+
+    await probes.resolve(FILM, film(60));
+
+    expect(calls("plan_export")).toEqual([["plan_export", { path: FILM, choices: {} }]]);
+
+    await probes.resolve(HOLIDAY, AUDIO_ONLY);
+
+    expect(calls("plan_export")).toEqual([
+      ["plan_export", { path: FILM, choices: {} }],
+      ["plan_export", { path: HOLIDAY, choices: {} }],
+    ]);
+  });
+
+  it("takes the plan's class and reason as the assessment, and leaves the other entries without", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const plans = holdPlans();
+    renderLibrary();
+    await add([FILM, HOLIDAY]);
+    // The premise: both files are being planned.
+    expect(plannedPaths()).toEqual([FILM, HOLIDAY]);
+
+    await plans.resolve(FILM, preview("remux", "Media Player does not play Matroska files."));
+
+    expect(assessmentOf(FILM)).toEqual({
+      class: "remux",
+      reason: "Media Player does not play Matroska files.",
+    });
+    expect(assessmentOf(HOLIDAY)).toBeNull();
+  });
+
+  it("says why a file cannot be converted when the plan is refused so, without an alert", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const plans = holdPlans();
+    renderLibrary();
+    await add([FILM]);
+    expect(plannedPaths()).toEqual([FILM]);
+
+    await plans.reject(FILM, {
+      kind: "cannot_convert",
+      message: "The video is copy-protected (DRM) and cannot be converted.",
+      detail: null,
+    });
+
+    expect(assessmentOf(FILM)).toEqual({
+      cannot: "The video is copy-protected (DRM) and cannot be converted.",
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("reports any other refusal in the error banner and keeps the assessment null", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const plans = holdPlans();
+    renderLibrary();
+    await add([FILM]);
+    expect(plannedPaths()).toEqual([FILM]);
+
+    await plans.reject(FILM, {
+      kind: "io",
+      message: "The file could not be planned.",
+      detail: "os error 5",
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent("The file could not be planned.");
+    expect(assessmentOf(FILM)).toBeNull();
+  });
+
+  it("never plans a file that could not be read", async () => {
+    backend.probeFile = () => Promise.reject(UNREADABLE);
+    holdPlans();
+    renderLibrary();
+
+    await add([NOTES]);
+
+    expect(statuses()).toEqual([[NOTES, "failed"]]);
+    expect(calls("plan_export")).toEqual([]);
+    expect(assessmentOf(NOTES)).toBeNull();
+  });
+
+  it("drops the plan of a file removed meanwhile, and the old plan of one added again", async () => {
+    backend.probeFile = () => Promise.resolve(film(60));
+    const plans = holdPlans();
+    renderLibrary();
+    await add([FILM, HOLIDAY]);
+    expect(plannedPaths()).toEqual([FILM, HOLIDAY]);
+
+    act(() => library().remove(FILM));
+    const before = library().entries;
+    await plans.resolve(FILM, preview("remux", "Media Player does not play Matroska files."));
+
+    expect(library().entries).toEqual(before);
+
+    act(() => library().remove(HOLIDAY));
+    await add([HOLIDAY]);
+    // The removed listing's plan still runs; the new listing has one of its own.
+    expect(plannedPaths()).toEqual([FILM, HOLIDAY, HOLIDAY]);
+
+    await plans.resolve(HOLIDAY, preview("full_transcode", "The old answer."));
+
+    expect(assessmentOf(HOLIDAY)).toBeNull();
+
+    await plans.resolve(HOLIDAY, preview("audio_transcode", "The new answer."));
+
+    expect(assessmentOf(HOLIDAY)).toEqual({ class: "audio_transcode", reason: "The new answer." });
   });
 });
 

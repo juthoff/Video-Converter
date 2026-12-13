@@ -142,18 +142,10 @@ impl Queue {
         self.jobs.iter().any(|job| !job.has_ended())
     }
 
-    /// Whether a job that has not ended goes to `path`.
-    pub fn is_target(&self, path: &Path) -> bool {
-        self.jobs
-            .iter()
-            .any(|job| !job.has_ended() && Path::new(&job.target) == path)
-    }
-
-    /// Whether a job that has not ended exports `path`.
-    pub fn is_unfinished_source(&self, path: &Path) -> bool {
-        self.jobs
-            .iter()
-            .any(|job| !job.has_ended() && Path::new(&job.source) == path)
+    /// The jobs that wait or run. Whether two of their paths name the same file is for the
+    /// caller to say: it takes the file system, which this crate does not touch (#143).
+    pub fn unfinished_jobs(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().filter(|job| !job.has_ended())
     }
 
     /// How many jobs wait or run.
@@ -317,7 +309,7 @@ mod tests {
     //! 5. Jobs are moved to a place, or to the end: order.
     //! 6. A job that runs cannot be removed; others can: return value, order.
     //! 7. The queue is busy while a job waits or runs, and targets and sources of such jobs are
-    //!    taken: `is_busy`, `is_target`, `is_unfinished_source`, `unfinished`.
+    //!    taken: `is_busy`, `unfinished_jobs`, `unfinished`.
     //!    7a. Only a job that has ended gets another target: targets.
     //! 8. `end` changes only a running job: states.
     //! 9. The default target is `<name>.mp4` beside the source or in the chosen folder; a taken
@@ -491,20 +483,23 @@ mod tests {
     #[test]
     fn the_queue_is_busy_while_a_job_has_not_ended() {
         let mut queue = queue(&[Remux]);
+        let paths = |queue: &Queue| -> Vec<(String, String)> {
+            queue
+                .unfinished_jobs()
+                .map(|job| (job.source.clone(), job.target.clone()))
+                .collect()
+        };
         assert!(queue.is_busy());
-        assert!(queue.is_target(Path::new("/v/0.mp4")));
-        assert!(!queue.is_target(Path::new("/v/1.mp4")));
-
-        assert!(queue.is_unfinished_source(Path::new("/v/0.mkv")));
+        assert_eq!(paths(&queue), [("/v/0.mkv".into(), "/v/0.mp4".into())]);
         assert_eq!(queue.unfinished(), 1);
 
         queue.start_next();
         assert!(queue.is_busy());
+        assert_eq!(paths(&queue).len(), 1);
         queue.end(1, done());
 
         assert!(!queue.is_busy());
-        assert!(!queue.is_target(Path::new("/v/0.mp4")));
-        assert!(!queue.is_unfinished_source(Path::new("/v/0.mkv")));
+        assert!(paths(&queue).is_empty());
         assert_eq!(queue.unfinished(), 0);
     }
 

@@ -31,6 +31,12 @@
 //!    directly, and shows a grey that is neither black nor white and a red that is red; also
 //!    through tone mapping, where this FFmpeg can do that (issue #100): color tags, `playback()`,
 //!    mean brightness and colours.
+//! 11. PQ video stored with another matrix than BT.2020 non-constant luminance (`bt2020c`,
+//!     `bt709`) or as RGB (`gbrp10le`, `gbr`) gets a proxy that plays directly; one that says it
+//!     is BT.709 and shows a grey and a red as scenario 8 does, with and without tone mapping
+//!     (issue #130), except RGB without tone mapping, which `colorspace` cannot take; and,
+//!     except for `bt2020c`, whose clip holds non-constant-luminance values, colours within 3 of
+//!     the same clip stored as `bt2020nc`: `playback()`, color tags, mean colours.
 //! 9. A second without any sound in the middle of it is filled with silence, so that no player
 //!    has to, and the sound after it stays where it was (issue #101): the longest time between
 //!    two audio packets, the time at which a tone sets in.
@@ -445,14 +451,24 @@ fn can_map_tones() -> bool {
         .all(|name| filters.contains(name))
 }
 
-/// Writes a few frames of `color` as 10-bit BT.2020 video with the transfer `transfer`, without
-/// loss, as a Matroska file to `path`.
-fn write_wide_color(path: &Path, color: &str, transfer: &str) {
+/// Writes a few frames of `color` as 10-bit BT.2020 video with the transfer `transfer`, stored
+/// with the matrix `matrix`, without loss, as a Matroska file to `path`.
+///
+/// `gbr` stores the picture as RGB (`gbrp10le`, full range). `bt2020c` is only the tag: neither
+/// `scale` nor `colorspace` can write constant luminance, so its values are those of `bt2020nc`.
+fn write_wide_color(path: &Path, color: &str, transfer: &str, matrix: &str) {
     let source = format!("color=c={color}:duration=0.4:size=320x180:rate=25");
-    let filters = format!(
-        "scale=out_color_matrix=bt2020:out_range=tv,format=yuv420p10le,\
-         setparams=color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc:range=tv"
-    );
+    let tags = format!("color_primaries=bt2020:color_trc={transfer}:colorspace={matrix}");
+    let filters = match matrix {
+        "gbr" => format!("format=gbrp10le,setparams={tags}:range=pc"),
+        _ => {
+            let written = if matrix == "bt709" { "bt709" } else { "bt2020" };
+            format!(
+                "scale=out_color_matrix={written}:out_range=tv,format=yuv420p10le,\
+                 setparams={tags}:range=tv"
+            )
+        }
+    };
     #[rustfmt::skip] // one option and its value per line
     let args = [
         "-f", "lavfi", "-i", &source,
@@ -576,7 +592,7 @@ fn hdr_and_wide_gamut_video_gets_a_proxy_in_normal_colors() {
                 let what = format!("{color} as {transfer}, tone mapping: {tone_mapping}");
                 let dir = tempfile::tempdir().unwrap();
                 let source = dir.path().join("wide.mkv");
-                write_wide_color(&source, color, transfer);
+                write_wide_color(&source, color, transfer, "bt2020nc");
                 let out = out_in(dir.path());
                 let read = probed(&source);
                 let video = read.main_video().and_then(|stream| stream.video.as_ref());
@@ -605,6 +621,102 @@ fn hdr_and_wide_gamut_video_gets_a_proxy_in_normal_colors() {
             }
         }
     }
+}
+
+/// The mean colour of the proxy of `color` written as PQ video with the matrix `matrix`, built
+/// in `dir` with or without tone mapping, and the probed source; the build has to succeed.
+fn proxy_color_of(
+    dir: &Path,
+    color: &str,
+    matrix: &str,
+    tone_mapping: bool,
+) -> (PathBuf, MediaInfo, [u8; 3]) {
+    let source = dir.join(format!("{matrix}.mkv"));
+    write_wide_color(&source, color, "smpte2084", matrix);
+    let out = dir.join(matrix).join("0123456789abcdef.mp4");
+    let read = probed(&source);
+
+    let (result, _) = make(ffmpeg(tone_mapping), &source, &out);
+
+    let what = format!("{color} in {matrix}, tone mapping: {tone_mapping}");
+    result.unwrap_or_else(|error| panic!("{what}: {error}: {:?}", error.detail()));
+    (out.clone(), read, mean_color(&out))
+}
+
+/// Checks scenario 11 for PQ video stored with `matrix`: with and without tone mapping (with only
+/// where this FFmpeg can), a grey and a red each get a proxy that plays directly, says it is
+/// BT.709 and shows the colour within the bounds of scenario 8. Where the clip holds what its tag
+/// says (all but `bt2020c`), it also looks like the same colour stored as `bt2020nc`, the matrix
+/// the proxy has always read right, to within 3 per channel: the bounds alone cannot tell
+/// matrices apart (the red of `bt709` read as `bt2020nc` is 7 to 10 off, read as itself 0).
+/// An RGB source without tone mapping only has to play: `colorspace` takes YUV alone.
+fn assert_hdr_in_matrix_gets_a_proxy_in_its_colors(matrix: &str) {
+    let ways = if can_map_tones() {
+        &[false, true][..]
+    } else {
+        eprintln!("this ffmpeg cannot map tones: only tried without");
+        &[false][..]
+    };
+    for &tone_mapping in ways {
+        for color in ["0x808080", "0xB04040"] {
+            let what = format!("{color} in {matrix}, tone mapping: {tone_mapping}");
+            let dir = tempfile::tempdir().unwrap();
+            let (_, _, expected) = proxy_color_of(dir.path(), color, "bt2020nc", tone_mapping);
+
+            let (out, read, shown) = proxy_color_of(dir.path(), color, matrix, tone_mapping);
+
+            let video = read.main_video().and_then(|stream| stream.video.as_ref());
+            assert!(
+                video.is_some_and(|video| video.is_hdr()),
+                "premise: {what}: {video:?}"
+            );
+            let format = video.and_then(|video| video.pixel_format.as_deref());
+            assert_eq!(
+                format.is_some_and(|format| format.starts_with("gbr")),
+                matrix == "gbr",
+                "premise: {what}: {format:?}"
+            );
+            assert_eq!(playback(&probed(&out)), Playback::Direct, "{what}");
+            if matrix == "gbr" && !tone_mapping {
+                continue;
+            }
+            let tags = "stream=color_space,color_transfer,color_primaries";
+            let said = ffprobe(&out, "v:0", &["-show_entries", tags]);
+            assert_eq!(said.trim(), "bt709,bt709,bt709", "{what}");
+            let [red, green, blue] = shown;
+            let shown = format!("{what}: {red}, {green}, {blue}; as bt2020nc: {expected:?}");
+            if color == "0x808080" {
+                assert!((50..=220).contains(&green), "{shown}");
+                assert!(red.abs_diff(green) < 12, "{shown}");
+                assert!(blue.abs_diff(green) < 12, "{shown}");
+            } else {
+                assert!(red > green.saturating_add(40), "{shown}");
+                assert!(red > blue.saturating_add(40), "{shown}");
+            }
+            if matrix != "bt2020c" {
+                let close = [red, green, blue]
+                    .iter()
+                    .zip(expected)
+                    .all(|(shown, expected)| shown.abs_diff(expected) < 4);
+                assert!(close, "{shown}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hdr_with_constant_luminance_gets_a_proxy_in_normal_colors() {
+    assert_hdr_in_matrix_gets_a_proxy_in_its_colors("bt2020c");
+}
+
+#[test]
+fn hdr_with_the_bt709_matrix_gets_a_proxy_in_its_own_colors() {
+    assert_hdr_in_matrix_gets_a_proxy_in_its_colors("bt709");
+}
+
+#[test]
+fn hdr_stored_as_rgb_gets_a_proxy_that_plays_and_in_its_own_colors_when_tone_mapped() {
+    assert_hdr_in_matrix_gets_a_proxy_in_its_colors("gbr");
 }
 
 /// Writes a file in `format` to `path` whose video, 2.4 seconds of it, starts `lead` seconds

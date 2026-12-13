@@ -15,6 +15,8 @@
   --danger-border: #a8444a;
   --notice-bg: #33290f;
   --notice-border: #a07a1c;
+  --ok-bg: #16301f;
+  --ok-border: #3d8a55;
   --focus: var(--accent);
 
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -35,6 +37,8 @@
     --danger-border: #c2444b;
     --notice-bg: #fdf3d7;
     --notice-border: #a87b0a;
+    --ok-bg: #e3f4e8;
+    --ok-border: #2f7d47;
   }
 }
 
@@ -257,11 +261,40 @@ button {
 }
 
 .library-table thead th:nth-child(3) {
-  width: 35%;
+  width: 30%;
 }
 
+/* Status: as wide as the longest badge, "Cannot convert". */
 .library-table thead th:nth-child(4) {
+  width: 120px;
+}
+
+.library-table thead th:nth-child(5) {
   width: 90px;
+}
+
+/* A badge says what it is in words; the colour only groups them. */
+.badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.badge-nothing {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+}
+
+.badge-full_transcode {
+  border-color: var(--notice-border);
+  background: var(--notice-bg);
+}
+
+.badge-cannot {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
 }
 
 .library-table th,

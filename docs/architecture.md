@@ -61,7 +61,27 @@ name are limited too, see [Importing files](#importing-files)):
   therefore opens the window itself (`"create": false` in `tauri.conf.json`), refuses every
   address that is not the app's own (`src-tauri/src/guard.rs`) and opens no further window. It
   refuses downloads as well.
-- Not done yet: WebRTC and the like, which neither of the two covers (#118).
+- Neither of the two covers WebRTC, nor a host name that is looked up (`dns-prefetch`, or a
+  download on Windows). A script that runs in every frame before the page takes
+  `RTCPeerConnection` away and turns DNS prefetching off. On Windows, WebView2 also gets browser
+  arguments: WebRTC sends nothing past a proxy, and host names resolve to nothing apart from the
+  app's and the development server's (`guard.rs`). A new, empty frame a page makes starts
+  without that script, so the script also closes the window of every frame of the same origin:
+  when the frame fires `load`, which an empty one does while it is inserted, and whenever its
+  `contentWindow` or `contentDocument` is read (#148).
+- Measured in a WKWebView on macOS 26 with the script loaded as Tauri loads it (every frame):
+  WebRTC is gone in the page, in frames added through the DOM or through HTML, reached through
+  `frames[n]` or `contentWindow`, in their own frames, in frames of a shadow root, after
+  `document.open()`, and after a frame moves to `about:blank` or a `srcdoc`. Two ways stay open
+  on macOS; only WebKit's own switches would close them, which are private API and need
+  `unsafe` code, which the workspace forbids:
+  - A frame with a `src` that has not loaded yet (or never loads) shows its first, empty window
+    through `frames[n]`, and a TURN connection made from there goes out (#148).
+  - `<link rel=preconnect>` opens a connection to its host, whatever the policy says and also
+    when `rel` is set after the link was inserted (#149).
+
+  On Windows the browser arguments above are to stop both. That no traffic leaves is still to be
+  checked in a running app on Windows and Linux (#118).
 
 ### `ui`: the interface
 
@@ -132,6 +152,12 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    file again: the queue never takes a plan from the UI. A failed job keeps what FFmpeg said, in
    the job and in `<log folder>/jobs/export-<id>.log`.
 
+   The same queue runs the background work: thumbnails and small covers in one lane, proxies
+   in another (`exports::Background`, #98). Each lane runs one piece at a time, on a thread of
+   its own, beside the other lane and the exports, first in first out; a piece is keyed (a
+   file's path) and can be cancelled by its key. Background pieces are no jobs: they are not in
+   the list, its events or the quit question. Stopping the queue as the app exits stops them too.
+
    The Export view asks `plan_export` for the plan and the suggested target whenever a choice
    changes; that adds nothing. An export goes to the suggested target (numbered when the name is
    taken) unless the user names another in the Save dialog, which `pick_output` opens from Rust.
@@ -159,7 +185,7 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
    webview has no permission for either.
 
 7. **Nothing large crosses the bridge.** Video frames never pass through Tauri's command channel.
-   The UI gets file URLs (asset protocol) for previews and thumbnails, and small JSON for
+   The UI gets file URLs (the app's `media` scheme) for previews and thumbnails, and small JSON for
    everything else.
 
 8. **A long list costs no more than a short one.** Of the Library's rows only those on screen and
@@ -273,6 +299,7 @@ Either way the UI holds a list of paths, and these commands turn it into the lib
 |---|---|
 | `pick_files`, `pick_folders` | show the dialog and return what was picked |
 | `expand_paths` | turns files and folders into the files to read (`src-tauri/src/import.rs`) |
+| `stop_search` | stops the `expand_paths` call with the UI's id; it returns what it found by then |
 | `probe_file` | reads one file as described under [Reading a file](#reading-a-file) |
 
 `expand_paths` keeps a file that was given by itself whatever its name, so that reading it can
@@ -285,6 +312,7 @@ disk cannot run away:
 | folder levels searched below a given folder | 16 |
 | files returned by one call | 10,000 |
 | directory entries looked at by one call | 200,000 |
+| time one call may take | 60 seconds |
 | hidden entries (name starts with `.`) | skipped |
 | links to folders | not followed, since one could lead back up the tree; a link the user names is searched |
 | `.ts` files found in a folder | kept only if they start as an MPEG transport stream does (sync byte `0x47` at 0 and, if the file is that long, at 188), since TypeScript files have the same extension; one the user names is always kept |
@@ -292,10 +320,13 @@ disk cannot run away:
 | names that are not valid text | skipped, since they cannot be sent to the UI or to FFmpeg |
 
 When more files are found than one call returns, the first in the order of the list are kept.
-At the entry limit the search stops and keeps what it found by then.
+At the entry limit, at the time limit or when the user stops it (`stop_search`), the search stops
+and keeps what it found by then. The walk runs on a thread of its own, and the command waits for
+it no longer than the time limit and two seconds more: a folder listing on a network share that
+went away can hang in the system, where no check reaches it. Such a walk returns nothing.
 The answer says which limit cut it short (`leftOut`), whether folders below the depth limit were
-passed over (`skippedDeep`), and what the limits are, so that the UI can say what is missing
-without a copy of the numbers.
+passed over (`skippedDeep`), how many folders could not be read to their end (`unreadable`), and
+what the limits are, so that the UI can say what is missing without a copy of the numbers.
 
 **Only what the user chose.** The webview sends paths as text, and one that was taken over could
 send any. The shell therefore keeps what the user dropped or picked (`ChosenPaths` in
@@ -305,6 +336,12 @@ Rust. Every command that uses a file (`expand_paths`, `probe_file`, `request_thu
 folder, and any path with `..` in it. Network paths the user chose are accepted, since films on a
 NAS are a normal source; Windows device paths (`\\.\`) never are. A choice counts until the app
 ends.
+
+A drop counts only when the drag began outside the page. On Linux, wry takes any `text/uri-list`
+dropped on the window for paths, also one a page put on an element of its own. So the shell
+notes the drags GTK reports as beginning on the webview (`PageDrag`), and their drops choose
+nothing until a second after the drag ended. A drag whose end never comes stops counting after a
+minute. Whether macOS needs the same is still to be tried in a running app (#120).
 
 The UI reads at most four files at a time (`PROBE_CONCURRENCY` in
 `ui/src/library/LibraryProvider.tsx`). Each read is one ffprobe process on a blocking thread, so
@@ -336,7 +373,7 @@ film runs for two minutes or two hours.
 
 | Rule | How |
 |---|---|
-| never slows an export or the window | one worker thread for all thumbnails (`KeyedWorker` in the shell), one FFmpeg at a time, at low priority (`nice` on macOS and Linux, by its full path and left out where there is none; a priority class on Windows), one decoder thread |
+| never slows an export or the window | one lane of the export queue for all thumbnails (`Background::Thumbnails` in the shell), one FFmpeg at a time, at low priority (`nice` on macOS and Linux, by its full path and left out where there is none; a priority class on Windows), one decoder thread |
 | can be cancelled | `cancel_thumbnails` drops a waiting file and stops the FFmpeg of the one in work; removing a file from the Library does that, and so does the exit of the app, which waits up to two seconds for it |
 | a flood stays cheap | at most 10,000 files wait, as many as one import takes in; a request past that is dropped, and its file keeps the placeholder |
 | made once | the pictures live in `<cache>/thumbs/<key>/`, the key a hash of the file's path, size and modification time; a `complete` file marks a folder as finished and names the file, so that one with the same hash does not get its pictures |
@@ -345,10 +382,12 @@ film runs for two minutes or two hours.
 
 `request_thumbnails` returns at once. The answer is an event, `thumbnails://ready` with the
 paths of the picture files or `thumbnails://failed` with the error, and the UI loads the files
-through Tauri's asset protocol. The protocol serves only what is in its
-scope: `$APPCACHE/thumbs/*/*.jpg`, `$APPCACHE/proxies/*.mp4`, the single covers and videos the
-shell adds, and whatever the user drops on the window, which Tauri adds by itself, a folder with all it holds
-(#119).
+through the app's own `media` scheme (`src-tauri/src/media_scheme.rs`, in place of Tauri's
+asset protocol, #119). It serves only the names the cache writes (`thumbs/<key>/poster.jpg`,
+`cover.jpg` and `strip-<n>.jpg`, `proxies/<key>.mp4`, with hexadecimal keys) and the single
+covers and videos the shell lets in. It compares the
+path as text first and opens only a path that passes, so an address naming a network share or
+a device makes no connection. It answers range requests, in parts of at most 4 MiB.
 
 One picture gets 30 seconds. A poster that takes longer fails the file with `ffmpeg_failed`; a
 strip frame that takes longer ends the strip there, so that one odd file cannot hold up the
@@ -366,14 +405,15 @@ for all files of a folder.
   spellings (`cover.jpg`, `Cover.jpg`, `COVER.JPG`, …; `vc_core::media::cover_file_names`).
   With several, JPEG wins over PNG and PNG over WebP. It counts for every file in its folder.
 - The names are tried one by one. The folder is not listed: it may hold thousands of files.
-- The inspector shows the picture as it is, under "File": the shell adds that one file to the
-  asset protocol's scope.
+- The inspector shows the picture as it is, under "File": the shell lets that one file into
+  the `media` scheme.
 - The Library row shows a small copy in place of the frame from the video, since a cover may
-  have megabytes. `small_cover(path)` makes it on the thumbnail worker, in the folder that the
+  have megabytes. `small_cover(path)` makes it in the lane of the thumbnails, in the folder that the
   cover's own key names (`<cache>/thumbs/<key>/cover.jpg`), at most 128 pixels wide and high.
-  Until it is made, and where the file named like a cover is no picture, the row shows the
-  frame. Removing a file from the Library does not stop the copy of its cover, which is the
-  work of a moment.
+  Beside it, `cover.jpg.source` names the cover it was made from, as a proxy's mark does: a
+  copy whose mark names another cover is made again (#128). Until it is made, and where the
+  file named like a cover is no picture, the row shows the frame. Removing a file from the
+  Library does not stop the copy of its cover, which is the work of a moment.
 - Any file may be named like a cover. FFmpeg gets only one that starts like a JPEG, PNG or WebP
   picture, is told which of them it is, and may open files only: a playlist by that name cannot
   make it load something else.
@@ -386,9 +426,9 @@ The Editor plays the file that was opened from the Library. Why it works this wa
 | Step | Where | What happens |
 |---|---|---|
 | Open | `open_preview(path)` in the shell | The file is read again with ffprobe, and `vc_core::preview::playback` decides: play it as it is, or through a proxy |
-| Direct | shell | That one file is added to the asset protocol's scope; the answer is `{ kind: "direct", path }` |
+| Direct | shell | That one file is let into the `media` scheme; the answer is `{ kind: "direct", path }` |
 | Proxy in the cache | shell | The answer is `{ kind: "proxy", path, reason }` with the proxy file |
-| Proxy to make | proxy worker | The answer has no path, and a `ticket`. `vc_ffmpeg::proxy::build` runs FFmpeg at low priority; the UI gets `proxy://progress`, then `proxy://ready` or `proxy://failed` |
+| Proxy to make | lane of the proxies | The answer has no path, and a `ticket`. `vc_ffmpeg::proxy::build` runs FFmpeg at low priority; the UI gets `proxy://progress`, then `proxy://ready` or `proxy://failed` |
 | Cancel | `cancel_preview(path, ticket)` | FFmpeg is stopped and the unfinished file removed, unless the file was opened again since: that opening has a newer ticket and waits for the same proxy. No event follows |
 
 - A file is played directly only when it is in the MP4 family with 8-bit 4:2:0 H.264 and AAC
@@ -408,8 +448,12 @@ The Editor plays the file that was opened from the Library. Why it works this wa
 - A proxy has normal colours (BT.709). HDR video (PQ or HLG) is tone-mapped if FFmpeg has the
   filters `zscale` and `tonemap`, which is looked up with its version; Homebrew's has no `zscale`.
   Without them, HDR gets the right colours but stays flat and dim, and BT.2020 video that is not
-  HDR needs no more than that. Such video is taken to have the usual BT.2020 matrix, whatever the
-  file says about it; the rare other ones get wrong colours.
+  HDR needs no more than that. Such video is read with the matrix the file names (#130): BT.709,
+  the usual BT.2020 one, or RGB, which tone mapping reads as such and which keeps its colours
+  without it (the `colorspace` filter takes no RGB). FFmpeg's filters cannot read constant
+  luminance (`bt2020c`) with HDR, so such a file is read as the usual BT.2020 and is a little
+  off; any other matrix is taken for the usual one too. Dolby Vision profile 5 and Display-P3
+  are not recognised and are left as they are.
 - A file may hold far more than it says. A proxy may take 4 MiB for every second of the file's
   length, at least 64 MiB and at most 4 GiB (`vc_core::preview::proxy_max_bytes`), and may be a
   tenth and five seconds longer than the file says, up to a day (`proxy_max_duration`). One that
@@ -420,9 +464,9 @@ The Editor plays the file that was opened from the Library. Why it works this wa
   same time, and the sound before the first picture is left out. The player shows the start time
   of the frame on screen and steps by seeking to the middle of a frame
   (`ui/src/player/timecode.ts`).
-- The proxy worker is a second `KeyedWorker`, apart from the one for thumbnails: a proxy takes
-  minutes for a film and must not keep the Library's pictures waiting. Both will move into the
-  job queue of M3.
+- Proxies are made in a lane of the export queue of their own (`Background::Proxies`), apart
+  from the thumbnails': a proxy takes minutes for a film and must not keep the Library's
+  pictures waiting. `src-tauri/src/proxy_queue.rs` adds the tickets on top of that lane.
 - Not done yet: the cache is never emptied (#41).
 
 ## Errors and logging

@@ -18,13 +18,16 @@ import {
   type BackendError,
   cancelThumbnails,
   expandPaths,
+  type ExportClass,
   hasBackend,
   type ImportLimits,
   type MediaInfo,
   onThumbnails,
+  planExport,
   probeFile,
   requestThumbnails,
   smallCover,
+  stopSearch as stopSearchById,
   type Thumbnails,
   toBackendError,
 } from "../backend";
@@ -57,7 +60,15 @@ export interface LibraryEntry {
    * A cover inside the file is a stream of `media` instead.
    */
   cover: { url: string; name: string; smallUrl?: string } | null;
+  /** What an export with the default choices would do to the file, once that is known. */
+  assessment: Assessment | null;
 }
+
+/**
+ * How much work the file needs to play in Media Player, and why in one sentence; or why no
+ * export makes it playable.
+ */
+export type Assessment = { class: ExportClass; reason: string } | { cannot: string };
 
 /** The paths of a folder's cover and of its small copy, once they are known. */
 interface FolderCover {
@@ -87,7 +98,12 @@ export interface Library {
    */
   add(paths: string[]): Promise<void>;
   remove(path: string): void;
+  /** Empties the library and stops the folder searches that are under way. */
   clear(): void;
+  /** Whether a folder search of an `add` is under way. */
+  searching: boolean;
+  /** Stops the folder searches under way. Each lists what it found by then. */
+  stopSearch(): void;
 }
 
 const LibraryContext = createContext<Library | null>(null);
@@ -101,6 +117,11 @@ export function useLibrary(): Library {
   return library;
 }
 
+/** Whether a search that ended for this reason did not look at everything. */
+function isIncomplete(leftOut: ImportLimits["leftOut"] | undefined): boolean {
+  return leftOut === "entries" || leftOut === "stopped" || leftOut === "timed_out";
+}
+
 /** Holds the library. Wrap the app in it once, inside the `ErrorProvider`. */
 export function LibraryProvider({ children }: { children: ReactNode }) {
   const reportError = useReportError();
@@ -108,6 +129,13 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const [limits, setLimits] = useState<ImportLimits | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [opened, setOpened] = useState<string | null>(null);
+  // The ids of the folder searches under way. Their number is the state that renders.
+  const searches = useRef(new Set<number>());
+  // Counted from the clock, not from 0: after a reload of the page, the searches of the page
+  // before may still run in the backend under their ids. A thousand ids per millisecond stay
+  // below `Number.MAX_SAFE_INTEGER` for centuries.
+  const nextSearch = useRef(Date.now() * 1000);
+  const [searchCount, setSearchCount] = useState(0);
 
   // The reading queue is kept outside React's state: it changes many times between two
   // renders, and every decision ("is this path listed?", "is a place free?") needs its value
@@ -120,6 +148,11 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const waiting = useRef<string[]>([]);
   const running = useRef(0);
   const nextTicket = useRef(0);
+  // Raised by every Clear. An import whose search was under way then lists nothing (#116).
+  const clears = useRef(0);
+  // The files read whose export is still to be planned, and how many plans are under way.
+  const toAssess = useRef<{ path: string; ticket: number }[]>([]);
+  const assessing = useRef(0);
   // The listed paths that could not be read. Adding one of them again reads it again.
   const failed = useRef(new Set<string>());
 
@@ -184,12 +217,53 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     return asked;
   }, []);
 
+  /**
+   * Plans the export of files that were read, `PROBE_CONCURRENCY` at a time, for the badge in
+   * the list. Each plan reads its file again (the colour fields of `media` do not reach the UI),
+   * so an import of thousands must not start them all at once. A lane of its own: a plan that
+   * takes long does not hold up the reading of the next files.
+   */
+  const assessNext = useCallback(() => {
+    while (assessing.current < PROBE_CONCURRENCY) {
+      const next = toAssess.current.shift();
+      if (next === undefined) return;
+      const { path, ticket } = next;
+      // Removed, or added again, while it waited.
+      if (listed.current.get(path) !== ticket) continue;
+      assessing.current += 1;
+      planExport(path, {})
+        .then(
+          ({ plan }) => {
+            if (listed.current.get(path) === ticket) {
+              change(path, { assessment: { class: plan.class, reason: plan.reason } });
+            }
+          },
+          (error: unknown) => {
+            if (listed.current.get(path) !== ticket) return;
+            const failure = toBackendError(error);
+            // A file no export makes playable is an outcome to show, not an error of the app.
+            if (failure.kind === "cannot_convert") {
+              change(path, { assessment: { cannot: failure.message } });
+            } else {
+              reportError(error);
+            }
+          },
+        )
+        .finally(() => {
+          assessing.current -= 1;
+          assessNext();
+        });
+    }
+  }, [change, reportError]);
+
   const finish = useCallback(
     (path: string, ticket: number, result: Pick<LibraryEntry, "status" | "media" | "error">) => {
       if (listed.current.get(path) !== ticket) return;
       change(path, result);
       if (result.status === "failed") failed.current.add(path);
       if (result.media === null) return;
+      toAssess.current.push({ path, ticket });
+      assessNext();
       // Every file that was read may have a cover beside it, music included.
       const { full, small } = coverBeside(path);
       full.then(async (found) => {
@@ -213,7 +287,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         reportError(error);
       });
     },
-    [change, coverBeside, reportError],
+    [assessNext, change, coverBeside, reportError],
   );
 
   useEffect(() => {
@@ -278,13 +352,22 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const add = useCallback(
     async (paths: string[]) => {
       if (paths.length === 0) return;
+      const cleared = clears.current;
+      const search = nextSearch.current++;
+      searches.current.add(search);
+      setSearchCount(searches.current.size);
       let expanded;
       try {
-        expanded = await expandPaths(paths);
+        expanded = await expandPaths(paths, search);
       } catch (error) {
-        reportError(error);
+        if (clears.current === cleared) reportError(error);
         return;
+      } finally {
+        searches.current.delete(search);
+        setSearchCount(searches.current.size);
       }
+      // Cleared while the search ran: the user no longer wants what it found.
+      if (clears.current !== cleared) return;
       const added: LibraryEntry[] = [];
       for (const path of expanded.files) {
         const again = failed.current.delete(path);
@@ -303,21 +386,24 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           error: null,
           thumbnails: null,
           cover: null,
+          assessment: null,
         });
       }
       if (added.length > 0) setEntries((current) => [...current, ...added]);
-      const { leftOut, skippedDeep, maxFiles, maxDepth } = expanded;
+      const { leftOut, skippedDeep, maxFiles, maxDepth, unreadable } = expanded;
       // An import that took in all it found says nothing new: what an earlier one left out
       // is still missing from the list.
-      if (leftOut !== null || skippedDeep) {
+      if (leftOut !== null || skippedDeep || unreadable > 0) {
         setLimits((earlier) => ({
           // As within one search (`Search::keep` in `src-tauri/src/import.rs`), an incomplete
-          // search ("entries") outranks a full list.
-          leftOut:
-            earlier?.leftOut === "entries" ? "entries" : (leftOut ?? earlier?.leftOut ?? null),
+          // search outranks a full list. Of two incomplete ones, the first is kept.
+          leftOut: isIncomplete(earlier?.leftOut)
+            ? (earlier?.leftOut ?? null)
+            : (leftOut ?? earlier?.leftOut ?? null),
           skippedDeep: skippedDeep || (earlier?.skippedDeep ?? false),
           maxFiles,
           maxDepth,
+          unreadable: unreadable + (earlier?.unreadable ?? 0),
         }));
       }
       readNext();
@@ -351,23 +437,44 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     if (path === null || listed.current.has(path)) setSelected(path);
   }, []);
 
+  const stopSearch = useCallback(() => {
+    // Nothing depends on the stop: at worst the search ends on its own.
+    for (const search of searches.current) stopSearchById(search).catch(() => undefined);
+  }, []);
+
   const clear = useCallback(() => {
+    stopSearch();
+    clears.current += 1;
     listed.current.clear();
     failed.current.clear();
     covers.current.clear();
     changes.current.clear();
     waiting.current = [];
+    toAssess.current = [];
     for (const path of [...awaited.current]) cancelAwaited(path);
     // `running` stays as it is: the reads under way still end and count themselves down.
     setEntries([]);
     setLimits(null);
     setSelected(null);
     setOpened(null);
-  }, [cancelAwaited]);
+  }, [cancelAwaited, stopSearch]);
 
+  const searching = searchCount > 0;
   const library = useMemo(
-    () => ({ entries, limits, selected, opened, add, remove, clear, select, open }),
-    [entries, limits, selected, opened, add, remove, clear, select, open],
+    () => ({
+      entries,
+      limits,
+      selected,
+      opened,
+      searching,
+      add,
+      remove,
+      clear,
+      select,
+      open,
+      stopSearch,
+    }),
+    [entries, limits, selected, opened, searching, add, remove, clear, select, open, stopSearch],
   );
   return <LibraryContext value={library}>{children}</LibraryContext>;
 }

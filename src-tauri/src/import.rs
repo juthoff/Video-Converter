@@ -7,10 +7,15 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use vc_core::error::ErrorKind;
 use vc_core::media::has_video_extension;
+use vc_ffmpeg::job::CancelToken;
 
 use crate::error::CommandError;
 
@@ -24,6 +29,13 @@ pub const MAX_FILES: usize = 10_000;
 /// The most directory entries one call looks at, so that a folder with millions of other files
 /// ends the search in seconds, not minutes.
 pub const MAX_ENTRIES: usize = 200_000;
+
+/// How long a search may take. Past it, the search returns what it found and says so.
+pub const TIME_LIMIT: Duration = Duration::from_secs(60);
+
+/// How long a search that was stopped, or ran out of time, may take to notice. A walk that hangs
+/// in the system (a network share that went away) is not waited for longer.
+pub const GRACE: Duration = Duration::from_secs(2);
 
 /// The limits of one search. [`expand_paths`] uses the constants; tests use small ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,11 +57,13 @@ pub struct Expanded {
     /// The limits in force, so that the UI can name them and holds no copy of the numbers.
     pub max_files: usize,
     pub max_depth: usize,
+    /// How many folders could not be read to their end: listing them failed, at once or part-way.
+    pub unreadable: usize,
 }
 
 /// Which limit cut the result short.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum LeftOut {
     /// More files were found than one call returns. The ones returned are the first, in the
     /// order of the list.
@@ -57,11 +71,41 @@ pub enum LeftOut {
     /// The search looked at as many directory entries as it may and stopped: what else the
     /// folders hold is not known.
     Entries,
+    /// The user stopped the search.
+    Stopped,
+    /// The search took longer than it may ([`TIME_LIMIT`]).
+    TimedOut,
+}
+
+/// What ends a search early: the user, or the clock.
+#[derive(Debug, Clone, Default)]
+pub struct Stop {
+    pub cancel: CancelToken,
+    /// No deadline: the search takes as long as it takes.
+    pub deadline: Option<Instant>,
+}
+
+impl Stop {
+    /// Why the search must end now, if it must.
+    fn reason(&self) -> Option<LeftOut> {
+        if self.cancel.is_cancelled() {
+            Some(LeftOut::Stopped)
+        } else if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Some(LeftOut::TimedOut)
+        } else {
+            None
+        }
+    }
 }
 
 /// The state of one search: what was found, and how much of the limits is used.
-struct Search {
+struct Search<'a> {
     limits: Limits,
+    stop: &'a Stop,
+    unreadable: usize,
     files: Vec<String>,
     /// What the paths in `files` are (see [`identity`]), to keep each file only once.
     seen: HashSet<PathBuf>,
@@ -103,7 +147,16 @@ fn sort_key(path: &str) -> (String, String) {
     (path.to_lowercase(), path.to_owned())
 }
 
-impl Search {
+impl Search<'_> {
+    /// Whether the search was stopped or is out of time. Notes why: that outranks every limit.
+    fn halted(&mut self) -> bool {
+        let reason = self.stop.reason();
+        if reason.is_some() {
+            self.left_out = reason;
+        }
+        reason.is_some()
+    }
+
     /// Adds `file`, which on disk is `identity`, unless it is there already, or notes that the
     /// file limit is reached.
     fn keep(&mut self, identity: PathBuf, file: String) {
@@ -112,7 +165,7 @@ impl Search {
             return;
         }
         if self.files.len() >= self.limits.max_files {
-            // An unfinished search says more than a full list: it stays the reason.
+            // An incomplete search says more than a full list: it stays the reason.
             self.left_out.get_or_insert(LeftOut::Files);
             return;
         }
@@ -128,19 +181,30 @@ impl Search {
         // Folders still to read, with their level below `folder`.
         let mut pending: Vec<(PathBuf, usize)> = vec![(folder.to_owned(), 0)];
         'search: while let Some((dir, depth)) = pending.pop() {
-            // A folder that cannot be read (no permission, gone meanwhile) holds nothing for
-            // the user; the rest of the search goes on.
+            if self.halted() {
+                break;
+            }
+            // A folder that cannot be read (no permission, gone meanwhile) is counted; the rest
+            // of the search goes on.
             let Ok(entries) = fs::read_dir(&dir) else {
+                self.unreadable += 1;
                 continue;
             };
             let real_dir = identity(&dir);
-            // INVARIANT: the first error ends the folder. When a network share goes away, Windows
-            // reports the error again for every entry asked for: passing over errors would never
-            // end, since they do not count against the entry limit.
-            for entry in entries.map_while(Result::ok) {
+            for entry in entries {
+                // INVARIANT: the first error ends the folder. When a network share goes away,
+                // Windows reports the error again for every entry asked for: passing over errors
+                // would never end, since they do not count against the entry limit.
+                let Ok(entry) = entry else {
+                    self.unreadable += 1;
+                    break;
+                };
                 self.entries += 1;
                 if self.entries > self.limits.max_entries {
                     self.left_out = Some(LeftOut::Entries);
+                    break 'search;
+                }
+                if self.halted() {
                     break 'search;
                 }
                 // Hidden by name. This also passes over the `._film.mp4` companions macOS writes
@@ -212,20 +276,36 @@ impl Search {
     }
 }
 
-/// [`expand_paths`] with limits of the caller's choosing.
-pub fn expand_with(paths: &[PathBuf], limits: &Limits) -> Result<Expanded, CommandError> {
-    if let Some(relative) = paths.iter().find(|path| !path.is_absolute()) {
-        return Err(CommandError::new(
+/// Refuses a path that is not absolute, naming it.
+pub fn require_absolute(paths: &[PathBuf]) -> Result<(), CommandError> {
+    match paths.iter().find(|path| !path.is_absolute()) {
+        Some(relative) => Err(CommandError::new(
             ErrorKind::InvalidArgument,
             format!(
                 "\"{}\" cannot be added: a full path is needed.",
                 relative.display()
             ),
-        ));
+        )),
+        None => Ok(()),
     }
+}
 
+/// [`expand_paths`] with limits of the caller's choosing.
+pub fn expand_with(
+    paths: &[PathBuf],
+    limits: &Limits,
+    stop: &Stop,
+) -> Result<Expanded, CommandError> {
+    require_absolute(paths)?;
+    Ok(search(paths, limits, stop))
+}
+
+/// [`expand_with`] for paths that are known to be absolute.
+pub fn search(paths: &[PathBuf], limits: &Limits, stop: &Stop) -> Expanded {
     let mut search = Search {
         limits: *limits,
+        stop,
+        unreadable: 0,
         files: Vec::new(),
         seen: HashSet::new(),
         entries: 0,
@@ -233,6 +313,9 @@ pub fn expand_with(paths: &[PathBuf], limits: &Limits) -> Result<Expanded, Comma
         skipped_deep: false,
     };
     for path in paths {
+        if search.halted() {
+            break;
+        }
         // The work ends early only when the list is full and something is known to be left out.
         // After the entry limit alone, a file the user named is still kept (it costs no entry);
         // a folder then stops at its first entry.
@@ -248,38 +331,171 @@ pub fn expand_with(paths: &[PathBuf], limits: &Limits) -> Result<Expanded, Comma
             search.keep(identity(path), text.to_owned());
         }
     }
-    Ok(Expanded {
+    Expanded {
         files: search.files,
         left_out: search.left_out,
         skipped_deep: search.skipped_deep,
         max_files: limits.max_files,
         max_depth: limits.max_depth,
-    })
+        unreadable: search.unreadable,
+    }
 }
+
+/// The limits [`expand_paths`] searches under.
+pub const LIMITS: Limits = Limits {
+    max_depth: MAX_DEPTH,
+    max_files: MAX_FILES,
+    max_entries: MAX_ENTRIES,
+};
 
 /// Turns the files and folders the user gave into the files to read, in the order given.
 ///
 /// A file is kept as it is. A folder is replaced by the video files in it and below it, sorted
 /// by path; hidden entries and links to folders are passed over. Every path must be absolute.
-pub fn expand_paths(paths: &[PathBuf]) -> Result<Expanded, CommandError> {
-    expand_with(
-        paths,
-        &Limits {
-            max_depth: MAX_DEPTH,
-            max_files: MAX_FILES,
-            max_entries: MAX_ENTRIES,
-        },
-    )
+pub fn expand_paths(paths: &[PathBuf], stop: &Stop) -> Result<Expanded, CommandError> {
+    expand_with(paths, &LIMITS, stop)
+}
+
+/// The answer of a search that found nothing because it ended for `reason`.
+pub fn nothing_found(limits: &Limits, reason: LeftOut) -> Expanded {
+    Expanded {
+        files: Vec::new(),
+        left_out: Some(reason),
+        skipped_deep: false,
+        max_files: limits.max_files,
+        max_depth: limits.max_depth,
+        unreadable: 0,
+    }
+}
+
+/// Runs `walk` on a thread of its own and waits for it, but not for ever: a walk can hang in a
+/// system call (listing a folder on a share that went away) where no token is looked at.
+///
+/// Returns what `walk` returns, unless `cancel` is cancelled and no answer comes within `grace`
+/// (empty, [`LeftOut::Stopped`]), or no answer comes within `limit` and `grace` (`cancel` is
+/// then cancelled; empty, [`LeftOut::TimedOut`]). A walk left behind ends on its own when the
+/// system answers it, and finds its token cancelled.
+pub fn wait_for(
+    walk: impl FnOnce() -> Expanded + Send + 'static,
+    cancel: &CancelToken,
+    limit: Duration,
+    grace: Duration,
+    limits: &Limits,
+) -> Expanded {
+    // How often the wait looks whether the search was stopped.
+    const LOOK: Duration = Duration::from_millis(20);
+    let (answer, answered) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        // The waiter may have given up: then nobody wants the answer.
+        let _ = answer.send(walk());
+    });
+    let given_up = |reason| nothing_found(limits, reason);
+    let end = Instant::now() + limit + grace;
+    let mut stopped_at: Option<Instant> = None;
+    loop {
+        match answered.recv_timeout(LOOK) {
+            Ok(expanded) => return expanded,
+            // The walk panicked: it found nothing that can be shown.
+            Err(mpsc::RecvTimeoutError::Disconnected) => return given_up(LeftOut::Stopped),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        if cancel.is_cancelled() {
+            let since = *stopped_at.get_or_insert(now);
+            // A stop that comes late does not extend the bound of `limit` and `grace`.
+            if now >= since + grace || now >= end {
+                return given_up(LeftOut::Stopped);
+            }
+        } else if now >= end {
+            cancel.cancel();
+            return given_up(LeftOut::TimedOut);
+        }
+    }
+}
+
+/// How many ids [`Searches`] holds before it drops a stop for a search it does not know.
+const MAX_SEARCHES: usize = 1024;
+
+/// How many walks may be under way at once, counting those left behind hanging in the system.
+/// Each holds a thread until the system answers it, which on a share that went away may be
+/// never: without a bound, adding such a folder again and again would pile threads up.
+pub const MAX_WALKS: usize = 8;
+
+/// The searches that run, by the id the UI gave each, so that the UI can stop one.
+#[derive(Debug, Default)]
+pub struct Searches {
+    running: Mutex<HashMap<u64, CancelToken>>,
+    walks: Arc<AtomicUsize>,
+}
+
+/// One of the [`MAX_WALKS`] places for a walk. Goes with the walk's thread and frees the place
+/// when that thread ends, not when its search was given up.
+pub struct WalkSlot(Arc<AtomicUsize>);
+
+impl Drop for WalkSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Forgets its search when dropped.
+pub struct SearchGuard<'a> {
+    searches: &'a Searches,
+    id: u64,
+}
+
+impl Drop for SearchGuard<'_> {
+    fn drop(&mut self) {
+        self.searches.lock().remove(&self.id);
+    }
+}
+
+impl Searches {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, CancelToken>> {
+        // A panic while the map was held leaves it whole: each step is one insert or remove.
+        self.running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A place for one more walk, or nothing while [`MAX_WALKS`] are under way.
+    pub fn walk_slot(&self) -> Option<WalkSlot> {
+        // Taken first and given back when there was none: the place is counted from here on.
+        let slot = WalkSlot(Arc::clone(&self.walks));
+        (self.walks.fetch_add(1, Ordering::SeqCst) < MAX_WALKS).then_some(slot)
+    }
+
+    /// Notes the search `id` and gives the token that stops it, cancelled already if a stop for
+    /// it came first.
+    pub fn start(&self, id: u64) -> (CancelToken, SearchGuard<'_>) {
+        let token = self.lock().entry(id).or_default().clone();
+        (token, SearchGuard { searches: self, id })
+    }
+
+    /// Stops the search `id`. Commands run in no fixed order, so a stop may come before its
+    /// search starts: the token waits for it. One that comes after its search ended is kept
+    /// too; the UI gives each search a new id, so at worst a few are kept for nothing. A webview
+    /// that was taken over could send any id, so no more than [`MAX_SEARCHES`] are kept: past
+    /// that, a stop for a search that is not running is dropped.
+    pub fn stop(&self, id: u64) {
+        let mut searches = self.lock();
+        if let Some(token) = searches.get(&id) {
+            token.cancel();
+        } else if searches.len() < MAX_SEARCHES {
+            searches.entry(id).or_default().cancel();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     //! Scenarios and the attributes they check (real files in temporary folders). "The whole
-    //! result" is `files`, `left_out`, `skipped_deep`, `max_files` and `max_depth` together.
+    //! result" is `files`, `left_out`, `skipped_deep`, `max_files`, `max_depth` and `unreadable`
+    //! together. Searches that are not stopped pass `Stop::default()`.
     //! 1. The limits are 16 folder levels, 10 000 files and 200 000 entries: `MAX_DEPTH`,
     //!    `MAX_FILES`, `MAX_ENTRIES`.
-    //! 2. `Expanded` reaches the UI as `files`, `leftOut`, `skippedDeep`, `maxFiles` and
-    //!    `maxDepth`: JSON value (see also 43).
+    //! 2. `Expanded` reaches the UI as `files`, `leftOut`, `skippedDeep`, `maxFiles`, `maxDepth`
+    //!    and `unreadable`: JSON value (see also 43).
     //! 3. Nothing given is nothing found, under the limits of `expand_paths`: the whole result.
     //! 4. A relative or empty path is an invalid argument naming it, also next to valid paths:
     //!    `kind`, `message`.
@@ -298,7 +514,8 @@ mod tests {
     //!     `files`, `skipped_deep`, `max_depth`.
     //! 12. A symbolic link to a folder is not followed, which is no folder skipped for depth;
     //!     one to a video file is kept (Unix only): `files`, `skipped_deep`.
-    //! 13. An unreadable sub-folder is skipped silently (Unix only): the whole result.
+    //! 13. An unreadable sub-folder is skipped, the files elsewhere are still found, and it is
+    //!     counted in `unreadable` (Unix only; issue #115): the whole result.
     //! 14. A name found in a folder that is not UTF-8 is skipped (Unix only, where the file
     //!     system allows such names): `files`.
     //! 15. Reaching `max_files` keeps the first files in sorted order and says files were left
@@ -365,8 +582,8 @@ mod tests {
     //! 41. `expand_with` reports the `max_files` and `max_depth` it was given: `max_files`,
     //!     `max_depth`, the whole result.
     //! 42. `expand_paths` reports 10 000 files and 16 levels: `max_files`, `max_depth`.
-    //! 43. In JSON `leftOut` is null, `"files"` or `"entries"`, and there are no other keys than
-    //!     the five: JSON value for each.
+    //! 43. In JSON `leftOut` is null, `"files"`, `"entries"`, `"stopped"` or `"timed_out"`, and
+    //!     there are no other keys than the six: JSON value for each.
     //! 44. After a folder hit the entry limit, a file the user names later in the list is still
     //!     kept, and a second folder, before or after it, adds nothing: the whole result.
     //! 45. After a folder hit the entry limit, a named file that finds the list full is left out
@@ -384,12 +601,45 @@ mod tests {
     //!     system that ignores case (nothing is asserted where it does not): the whole result.
     //! 49. In a folder, a link named like a video that leads to a folder or nowhere, and a link
     //!     to a video that is not named like one, are not listed (Unix only): the whole result.
+    //!
+    //! Stopping a search (issue #115)
+    //! 50. `Stop::default()` has a token that is not cancelled and no deadline: `cancel`,
+    //!     `deadline`.
+    //! 51. A token cancelled before the call: a folder with videos yields none of them and the
+    //!     search says it was stopped: the whole result.
+    //! 52. With a cancelled token the files of two folders are a subset of what an unstopped
+    //!     search finds: `left_out`, members of `files`.
+    //! 53. A deadline already past says the search timed out: `left_out`, `files`.
+    //! 54. `Stopped` and `TimedOut` outrank `Files`: with room for one file, two videos and a
+    //!     cancelled token or a past deadline: `left_out`.
+    //!
+    //! `wait_for` (the walk runs on a thread of its own)
+    //! 55. A walk that returns at once is returned unchanged: the whole result.
+    //! 56. A walk that never returns, with `limit` and `grace` of 50 ms, ends timed out after
+    //!     at least 100 ms and within a second, empty under the given limits, and the token is
+    //!     cancelled afterwards: the whole result, time taken, `is_cancelled`.
+    //! 57. A walk that never returns, whose token is cancelled from another thread after 50 ms,
+    //!     ends stopped within a second, empty under the given limits: the whole result, time
+    //!     taken.
+    //! 58. A walk that sees the cancel and returns what it found within `grace` is returned as
+    //!     it returned it: the whole result.
+    //!
+    //! `Searches` (the running searches, by the UI's id)
+    //! 62. No more than `MAX_WALKS` walks get a place at once, and a place that is dropped is free
+    //!     again: `walk_slot` being `Some`.
+    //! 59. `stop(id)` cancels the token `start(id)` gave; stopping another id does not:
+    //!     `is_cancelled` of each token.
+    //! 60. After the guard is dropped, `stop(id)` does not panic.
+    //! 61. A stop that comes before its start makes the token the start gives cancelled
+    //!     already: `is_cancelled`.
 
     use super::*;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
     use vc_core::error::ErrorKind;
+    use vc_ffmpeg::job::CancelToken;
 
     /// A new empty folder. Named without a leading dot (tempfile's default is `.tmp…`), so that
     /// skipping hidden entries inside folders cannot be confused with the given folder itself.
@@ -439,7 +689,7 @@ mod tests {
     }
 
     fn expanded(paths: &[PathBuf]) -> Expanded {
-        expand_paths(paths).unwrap_or_else(|error| panic!("{error:?}"))
+        expand_paths(paths, &Stop::default()).unwrap_or_else(|error| panic!("{error:?}"))
     }
 
     fn limits(max_depth: usize, max_files: usize, max_entries: usize) -> Limits {
@@ -463,6 +713,7 @@ mod tests {
             skipped_deep,
             max_files: limits.max_files,
             max_depth: limits.max_depth,
+            unreadable: 0,
         }
     }
 
@@ -475,6 +726,23 @@ mod tests {
             skipped_deep: false,
             max_files: 10_000,
             max_depth: 16,
+            unreadable: 0,
+        }
+    }
+
+    /// A stop whose token is cancelled already.
+    fn cancelled() -> Stop {
+        let stop = Stop::default();
+        stop.cancel.cancel();
+        stop
+    }
+
+    /// A stop whose deadline has passed already.
+    fn past_deadline() -> Stop {
+        let now = Instant::now();
+        Stop {
+            cancel: CancelToken::default(),
+            deadline: Some(now.checked_sub(Duration::from_secs(1)).unwrap_or(now)),
         }
     }
 
@@ -494,6 +762,7 @@ mod tests {
             skipped_deep: true,
             max_files: 10_000,
             max_depth: 16,
+            unreadable: 2,
         };
 
         assert_eq!(
@@ -504,6 +773,7 @@ mod tests {
                 "skippedDeep": true,
                 "maxFiles": 10_000,
                 "maxDepth": 16,
+                "unreadable": 2,
             })
         );
     }
@@ -520,7 +790,7 @@ mod tests {
         for relative in ["Movies/film.mp4", "film.mp4", ""] {
             let given = [video.clone(), PathBuf::from(relative)];
 
-            let error = expand_paths(&given).expect_err("a relative path");
+            let error = expand_paths(&given, &Stop::default()).expect_err("a relative path");
 
             assert_eq!(error.kind, ErrorKind::InvalidArgument, "{relative:?}");
             assert!(
@@ -622,7 +892,7 @@ mod tests {
         touch(r, "d1/d2/d3/d4/4.mp4");
         let shallow = limits(2, 100, 1000);
 
-        let result = expand_with(&[r.to_owned()], &shallow).unwrap();
+        let result = expand_with(&[r.to_owned()], &shallow, &Stop::default()).unwrap();
 
         // Files were not left out by a limit on files or entries: only a folder was skipped.
         assert_eq!(
@@ -679,7 +949,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_unreadable_sub_folder_is_skipped_silently() {
+    fn an_unreadable_sub_folder_is_skipped_and_counted() {
         use std::os::unix::fs::PermissionsExt;
         let root = folder();
         let readable = touch(root.path(), "a.mp4");
@@ -695,7 +965,13 @@ mod tests {
 
         let result = expanded(&[root.path().to_owned()]);
 
-        assert_eq!(result, complete(texts(&[readable, after])));
+        assert_eq!(
+            result,
+            Expanded {
+                unreadable: 1,
+                ..complete(texts(&[readable, after]))
+            }
+        );
     }
 
     #[cfg(unix)]
@@ -721,7 +997,7 @@ mod tests {
             .collect();
         let three = limits(16, 3, 1000);
 
-        let result = expand_with(&[root.path().to_owned()], &three).unwrap();
+        let result = expand_with(&[root.path().to_owned()], &three, &Stop::default()).unwrap();
 
         assert_eq!(
             result,
@@ -737,7 +1013,7 @@ mod tests {
             .collect();
         let three = limits(16, 3, 1000);
 
-        let result = expand_with(&given, &three).unwrap();
+        let result = expand_with(&given, &three, &Stop::default()).unwrap();
 
         assert_eq!(
             result,
@@ -756,7 +1032,12 @@ mod tests {
             touch(root.path(), &format!("note {n}.txt"));
         }
 
-        let result = expand_with(&[root.path().to_owned()], &limits(16, 100, 3)).unwrap();
+        let result = expand_with(
+            &[root.path().to_owned()],
+            &limits(16, 100, 3),
+            &Stop::default(),
+        )
+        .unwrap();
 
         assert_eq!(result.left_out, Some(LeftOut::Entries), "{result:?}");
         for file in &result.files {
@@ -793,9 +1074,9 @@ mod tests {
             .collect();
         let room = limits(16, 3, 1000);
 
-        let exactly = expand_with(&[root.path().to_owned()], &room).unwrap();
+        let exactly = expand_with(&[root.path().to_owned()], &room, &Stop::default()).unwrap();
         touch(root.path(), "4.mp4");
-        let one_more = expand_with(&[root.path().to_owned()], &room).unwrap();
+        let one_more = expand_with(&[root.path().to_owned()], &room, &Stop::default()).unwrap();
 
         assert_eq!(exactly, outcome(&room, texts(&three), None, false));
         assert_eq!(
@@ -812,8 +1093,8 @@ mod tests {
             .collect();
         let room = limits(16, 3, 1000);
 
-        let exactly = expand_with(&four[..3], &room).unwrap();
-        let one_more = expand_with(&four, &room).unwrap();
+        let exactly = expand_with(&four[..3], &room, &Stop::default()).unwrap();
+        let one_more = expand_with(&four, &room, &Stop::default()).unwrap();
 
         assert_eq!(exactly, outcome(&room, texts(&four[..3]), None, false));
         assert_eq!(
@@ -830,7 +1111,12 @@ mod tests {
         // Two distinct files and room for two.
         let room = limits(16, 2, 1000);
 
-        let result = expand_with(&[a.clone(), root.path().to_owned()], &room).unwrap();
+        let result = expand_with(
+            &[a.clone(), root.path().to_owned()],
+            &room,
+            &Stop::default(),
+        )
+        .unwrap();
 
         assert_eq!(result, outcome(&room, texts(&[a, b]), None, false));
     }
@@ -1008,7 +1294,12 @@ mod tests {
         // Two distinct files and room for two.
         let room = limits(16, 2, 1000);
 
-        let result = expand_with(&[dotted_a.clone(), root.path().to_owned()], &room).unwrap();
+        let result = expand_with(
+            &[dotted_a.clone(), root.path().to_owned()],
+            &room,
+            &Stop::default(),
+        )
+        .unwrap();
 
         assert_eq!(result, outcome(&room, texts(&[dotted_a, b]), None, false));
     }
@@ -1047,7 +1338,7 @@ mod tests {
         }
         let three = limits(16, 3, 1000);
 
-        let result = expand_with(&[root.path().to_owned()], &three).unwrap();
+        let result = expand_with(&[root.path().to_owned()], &three, &Stop::default()).unwrap();
 
         let first = ["a.mp4", "b.mp4", "C.mp4"].map(|name| root.path().join(name));
         assert_eq!(
@@ -1066,8 +1357,12 @@ mod tests {
         }
         let three = limits(16, 3, 1000);
 
-        let result =
-            expand_with(&[first.path().to_owned(), second.path().to_owned()], &three).unwrap();
+        let result = expand_with(
+            &[first.path().to_owned(), second.path().to_owned()],
+            &three,
+            &Stop::default(),
+        )
+        .unwrap();
 
         let kept = [
             only,
@@ -1089,9 +1384,11 @@ mod tests {
             .collect();
         let three_entries = limits(16, 100, 3);
 
-        let exactly = expand_with(&[root.path().to_owned()], &three_entries).unwrap();
+        let exactly =
+            expand_with(&[root.path().to_owned()], &three_entries, &Stop::default()).unwrap();
         touch(root.path(), "notes.txt");
-        let one_more = expand_with(&[root.path().to_owned()], &three_entries).unwrap();
+        let one_more =
+            expand_with(&[root.path().to_owned()], &three_entries, &Stop::default()).unwrap();
 
         assert_eq!(
             exactly,
@@ -1115,7 +1412,12 @@ mod tests {
             .collect();
 
         // Five entries looked at, all of them videos: more than the two that fit.
-        let result = expand_with(&[root.path().to_owned()], &limits(16, 2, 5)).unwrap();
+        let result = expand_with(
+            &[root.path().to_owned()],
+            &limits(16, 2, 5),
+            &Stop::default(),
+        )
+        .unwrap();
 
         assert_eq!(result.left_out, Some(LeftOut::Entries), "{result:?}");
         assert_eq!(result.files.len(), 2, "{:?}", result.files);
@@ -1136,7 +1438,7 @@ mod tests {
         let level2 = touch(r, "d1/d2/2.mp4");
         let two_levels = limits(2, 100, 1000);
 
-        let result = expand_with(&[r.to_owned()], &two_levels).unwrap();
+        let result = expand_with(&[r.to_owned()], &two_levels, &Stop::default()).unwrap();
 
         assert_eq!(
             result,
@@ -1151,7 +1453,7 @@ mod tests {
         let level2 = touch(r, "d1/d2/2.mp4");
         fs::create_dir_all(r.join("d1").join("d2").join("d3")).unwrap();
 
-        let result = expand_with(&[r.to_owned()], &limits(2, 100, 1000)).unwrap();
+        let result = expand_with(&[r.to_owned()], &limits(2, 100, 1000), &Stop::default()).unwrap();
 
         assert_eq!(result.files, texts(&[level2]));
         assert!(result.skipped_deep, "{result:?}");
@@ -1164,7 +1466,7 @@ mod tests {
         let film = touch(root.path(), "film.mp4");
         let given = limits(5, 7, 100);
 
-        let result = expand_with(&[root.path().to_owned()], &given).unwrap();
+        let result = expand_with(&[root.path().to_owned()], &given, &Stop::default()).unwrap();
 
         assert_eq!(result.max_files, 7);
         assert_eq!(result.max_depth, 5);
@@ -1183,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn in_json_left_out_is_null_files_or_entries_and_there_are_only_the_five_keys() {
+    fn in_json_left_out_is_null_files_entries_stopped_or_timed_out_and_there_are_only_six_keys() {
         for (label, left_out, json) in [
             ("None", None, serde_json::Value::Null),
             ("Files", Some(LeftOut::Files), serde_json::json!("files")),
@@ -1192,6 +1494,16 @@ mod tests {
                 Some(LeftOut::Entries),
                 serde_json::json!("entries"),
             ),
+            (
+                "Stopped",
+                Some(LeftOut::Stopped),
+                serde_json::json!("stopped"),
+            ),
+            (
+                "TimedOut",
+                Some(LeftOut::TimedOut),
+                serde_json::json!("timed_out"),
+            ),
         ] {
             let value = Expanded {
                 files: Vec::new(),
@@ -1199,6 +1511,7 @@ mod tests {
                 skipped_deep: false,
                 max_files: 2_500,
                 max_depth: 5,
+                unreadable: 0,
             };
 
             assert_eq!(
@@ -1209,6 +1522,7 @@ mod tests {
                     "skippedDeep": false,
                     "maxFiles": 2_500,
                     "maxDepth": 5,
+                    "unreadable": 0,
                 }),
                 "{label}"
             );
@@ -1237,10 +1551,15 @@ mod tests {
         let file_then_folder = expand_with(
             &[first.clone(), named.clone(), second.clone()],
             &three_entries,
+            &Stop::default(),
         )
         .unwrap();
-        let folder_then_file =
-            expand_with(&[first, second, named.clone()], &three_entries).unwrap();
+        let folder_then_file = expand_with(
+            &[first, second, named.clone()],
+            &three_entries,
+            &Stop::default(),
+        )
+        .unwrap();
 
         let only_named = outcome(
             &three_entries,
@@ -1263,6 +1582,7 @@ mod tests {
         let result = expand_with(
             &[notes.path().to_owned(), kept.clone(), too_many],
             &one_file,
+            &Stop::default(),
         )
         .unwrap();
 
@@ -1361,5 +1681,244 @@ mod tests {
         let result = expanded(&[root.path().to_owned()]);
 
         assert_eq!(result, complete(texts(&[own])));
+    }
+
+    // ----- stopping a search (issue #115) -----
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn a_default_stop_is_not_cancelled_and_has_no_deadline() {
+        let stop = Stop::default();
+
+        assert!(!stop.cancel.is_cancelled());
+        assert_eq!(stop.deadline, None);
+    }
+
+    #[test]
+    fn a_token_cancelled_before_the_call_finds_nothing_in_a_folder_and_says_stopped() {
+        let root = folder();
+        touch(root.path(), "a.mp4");
+        touch(root.path(), "season/b.mkv");
+        let room = limits(16, 100, 1000);
+
+        let result = expand_with(&[root.path().to_owned()], &room, &cancelled()).unwrap();
+
+        assert_eq!(
+            result,
+            outcome(&room, Vec::new(), Some(LeftOut::Stopped), false)
+        );
+    }
+
+    #[test]
+    fn a_cancelled_search_of_two_folders_finds_a_subset_of_an_unstopped_one() {
+        let first = folder();
+        touch(first.path(), "a.mp4");
+        touch(first.path(), "b.mp4");
+        let second = folder();
+        touch(second.path(), "c.mp4");
+        let given = [first.path().to_owned(), second.path().to_owned()];
+        let all = expanded(&given).files;
+
+        let stopped = expand_with(&given, &limits(16, 100, 1000), &cancelled()).unwrap();
+
+        assert_eq!(stopped.left_out, Some(LeftOut::Stopped), "{stopped:?}");
+        for file in &stopped.files {
+            assert!(all.contains(file), "{file:?} is not found unstopped");
+        }
+    }
+
+    #[test]
+    fn a_deadline_already_past_says_the_search_timed_out() {
+        let root = folder();
+        let video = text(&touch(root.path(), "a.mp4"));
+
+        let result = expand_with(
+            &[root.path().to_owned()],
+            &limits(16, 100, 1000),
+            &past_deadline(),
+        )
+        .unwrap();
+
+        assert_eq!(result.left_out, Some(LeftOut::TimedOut), "{result:?}");
+        for file in &result.files {
+            assert_eq!(file, &video);
+        }
+    }
+
+    #[test]
+    fn stopped_and_timed_out_outrank_files() {
+        let root = folder();
+        let a = touch(root.path(), "a.mp4");
+        let b = touch(root.path(), "b.mp4");
+        // Room for one file, two named and the folder that holds them.
+        let given = [a, b, root.path().to_owned()];
+        let one_file = limits(16, 1, 1000);
+
+        let stopped = expand_with(&given, &one_file, &cancelled()).unwrap();
+        let timed_out = expand_with(&given, &one_file, &past_deadline()).unwrap();
+
+        assert_eq!(stopped.left_out, Some(LeftOut::Stopped), "{stopped:?}");
+        assert_eq!(timed_out.left_out, Some(LeftOut::TimedOut), "{timed_out:?}");
+    }
+
+    // ----- wait_for -----
+
+    /// A walk that hangs, as one in a system call on a share that went away.
+    fn never() -> Expanded {
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn wait_for_returns_a_walk_that_returns_at_once_unchanged() {
+        let room = limits(5, 7, 100);
+        let walked = Expanded {
+            files: vec!["/videos/a.mp4".to_owned()],
+            left_out: Some(LeftOut::Files),
+            skipped_deep: true,
+            max_files: 7,
+            max_depth: 5,
+            unreadable: 3,
+        };
+        let returned = walked.clone();
+
+        let result = wait_for(
+            move || returned,
+            &CancelToken::default(),
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            &room,
+        );
+
+        assert_eq!(result, walked);
+    }
+
+    #[test]
+    fn wait_for_a_walk_that_never_returns_times_out_and_cancels_the_token() {
+        let room = limits(5, 7, 100);
+        let cancel = CancelToken::default();
+        let started = Instant::now();
+
+        let result = wait_for(never, &cancel, ms(50), ms(50), &room);
+
+        let took = started.elapsed();
+        assert_eq!(
+            result,
+            outcome(&room, Vec::new(), Some(LeftOut::TimedOut), false)
+        );
+        assert!(took >= ms(100), "returned after {took:?}");
+        assert!(took < Duration::from_secs(1), "returned after {took:?}");
+        assert!(cancel.is_cancelled());
+    }
+
+    #[test]
+    fn wait_for_a_walk_that_never_returns_ends_stopped_when_its_token_is_cancelled() {
+        let room = limits(5, 7, 100);
+        let cancel = CancelToken::default();
+        let canceller = cancel.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(ms(50));
+            canceller.cancel();
+        });
+        let started = Instant::now();
+
+        let result = wait_for(never, &cancel, Duration::from_secs(60), ms(50), &room);
+
+        let took = started.elapsed();
+        stopper.join().unwrap();
+        assert_eq!(
+            result,
+            outcome(&room, Vec::new(), Some(LeftOut::Stopped), false)
+        );
+        assert!(took < Duration::from_secs(1), "returned after {took:?}");
+    }
+
+    #[test]
+    fn wait_for_returns_what_a_walk_found_when_it_sees_the_cancel_in_time() {
+        let room = limits(5, 7, 100);
+        let partial = Expanded {
+            files: vec!["/videos/a.mp4".to_owned()],
+            left_out: Some(LeftOut::Stopped),
+            skipped_deep: false,
+            max_files: 7,
+            max_depth: 5,
+            unreadable: 1,
+        };
+        let returned = partial.clone();
+        let cancel = CancelToken::default();
+        let seen = cancel.clone();
+        let walk = move || {
+            while !seen.is_cancelled() {
+                std::thread::sleep(ms(5));
+            }
+            returned
+        };
+        let canceller = cancel.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(ms(20));
+            canceller.cancel();
+        });
+
+        let result = wait_for(
+            walk,
+            &cancel,
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            &room,
+        );
+
+        stopper.join().unwrap();
+        assert_eq!(result, partial);
+    }
+
+    // ----- Searches -----
+
+    #[test]
+    fn no_more_than_max_walks_get_a_slot_and_a_dropped_one_frees_its_place() {
+        let searches = Searches::default();
+        let mut slots: Vec<WalkSlot> = (0..MAX_WALKS)
+            .map(|_| searches.walk_slot().expect("a free place"))
+            .collect();
+
+        assert!(searches.walk_slot().is_none());
+        slots.pop();
+        assert!(searches.walk_slot().is_some());
+    }
+
+    #[test]
+    fn stop_cancels_the_token_start_gave_and_no_other() {
+        let searches = Searches::default();
+        let (one, _one) = searches.start(1);
+        let (two, _two) = searches.start(2);
+
+        searches.stop(1);
+
+        assert!(one.is_cancelled());
+        assert!(!two.is_cancelled());
+    }
+
+    #[test]
+    fn stop_after_the_guard_is_dropped_does_not_panic() {
+        let searches = Searches::default();
+        let (_token, guard) = searches.start(1);
+        drop(guard);
+
+        searches.stop(1);
+    }
+
+    #[test]
+    fn a_stop_before_its_start_makes_the_token_cancelled_already() {
+        let searches = Searches::default();
+
+        searches.stop(3);
+        let (early, _early) = searches.start(3);
+        let (other, _other) = searches.start(4);
+
+        assert!(early.is_cancelled());
+        assert!(!other.is_cancelled());
     }
 }

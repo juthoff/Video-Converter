@@ -14,7 +14,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-tauri = { version = "2", features = ["protocol-asset"] }
+# Without the asset protocol: files are served through `media_scheme.rs` (#119).
+percent-encoding = "2"
+tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 # Both called from Rust only; the webview has no permission for them.
 tauri-plugin-notification = "2"
@@ -24,6 +26,16 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 vc-core = { path = "../crates/vc-core" }
 vc-ffmpeg = { path = "../crates/vc-ffmpeg" }
+
+# The webview's GTK signals, to tell the page's own drags from the file manager's (#120). The
+# version wry uses, so nothing new is built.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+
+# APFS takes the NFC and NFD spellings of a file name for one file; export targets are compared
+# as it does (#146).
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 serde_json = "1"

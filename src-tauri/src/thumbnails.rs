@@ -1,7 +1,7 @@
 //! Thumbnails for the Library: where they are cached, and what the UI is told about them.
 //!
 //! The pictures are made on the preview worker (see `lib.rs`) and reach the UI as events
-//! that carry file paths; the UI loads the files through the asset protocol.
+//! that carry file paths; the UI loads the files through the `media` scheme (`media_scheme.rs`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,8 +21,8 @@ pub const READY_EVENT: &str = "thumbnails://ready";
 /// [`ThumbnailsFailed`].
 pub const FAILED_EVENT: &str = "thumbnails://failed";
 
-/// The folder of the app's cache directory that holds all thumbnails. The asset protocol's
-/// scope in `tauri.conf.json` names the same folder.
+/// The folder of the app's cache directory that holds all thumbnails. `media_scheme.rs` serves
+/// the pictures in it by the same name.
 const THUMBS_DIR: &str = "thumbs";
 
 /// Mirrored in `onThumbnails` in `ui/src/backend.ts`.

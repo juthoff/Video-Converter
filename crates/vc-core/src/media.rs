@@ -189,6 +189,10 @@ pub struct VideoProps {
     /// sent to the UI.
     #[serde(skip)]
     pub color_primaries: Option<String>,
+    /// ffprobe's name for the matrix the colours are stored with, for example `bt709`,
+    /// `bt2020nc`, or `gbr` for RGB. Not sent to the UI.
+    #[serde(skip)]
+    pub color_space: Option<String>,
     /// The stream is a cover picture, not video to play.
     pub cover_art: bool,
 }
@@ -408,6 +412,7 @@ mod tests {
                 bit_depth: Some(8),
                 color_transfer: None,
                 color_primaries: None,
+                color_space: None,
                 cover_art: false,
             }),
             ..bare(index, StreamKind::Video)
@@ -428,6 +433,7 @@ mod tests {
                 bit_depth: Some(8),
                 color_transfer: None,
                 color_primaries: None,
+                color_space: None,
                 cover_art: true,
             }),
             ..bare(index, StreamKind::Video)
@@ -535,6 +541,7 @@ mod tests {
                         bit_depth: Some(10),
                         color_transfer: None,
                         color_primaries: None,
+                        color_space: None,
                         cover_art: false,
                     }),
                     audio: None,

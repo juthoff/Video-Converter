@@ -1,8 +1,8 @@
 //! The preview of a file: whether the webview plays it as it is or through a proxy, where
 //! proxies are cached, and what the UI is told while one is made.
 //!
-//! The rule is `vc_core::preview::playback`; the proxy is made by `vc_ffmpeg::proxy` on the
-//! proxy worker (see `lib.rs`).
+//! The rule is `vc_core::preview::playback`; the proxy is made by `vc_ffmpeg::proxy` in the
+//! lane of the proxies of the export queue (see `lib.rs`).
 
 use std::path::{Path, PathBuf};
 
@@ -23,8 +23,8 @@ pub const READY_EVENT: &str = "proxy://ready";
 /// The event that says a proxy could not be made. Its payload is [`ProxyFailed`].
 pub const FAILED_EVENT: &str = "proxy://failed";
 
-/// The folder of the app's cache directory that holds all proxies. The asset protocol's scope
-/// in `tauri.conf.json` names the same folder.
+/// The folder of the app's cache directory that holds all proxies. `media_scheme.rs` serves the
+/// proxies in it by the same name.
 pub const PROXIES_DIR: &str = "proxies";
 
 /// Which file the player is given.
@@ -229,6 +229,7 @@ mod tests {
                 bit_depth: Some(8),
                 color_transfer: None,
                 color_primaries: None,
+                color_space: None,
                 cover_art: false,
             }),
             ..bare(0, StreamKind::Video, "h264")
