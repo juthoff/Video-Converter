@@ -42,22 +42,27 @@ use crate::import::{Expanded, Searches, Stop};
 use crate::media_scheme::Served;
 use crate::picked::PickedTargets;
 use crate::preview::{PreviewKind, PreviewSource, ProxyFailed, ProxyProgress, ProxyReady};
+use crate::projects::{Opened, ProjectState, Projects};
 use crate::proxy_queue::ProxyQueue;
 use crate::settings_store::SettingsStore;
 use crate::thumbnails::{ThumbnailsFailed, ThumbnailsReady};
 use crate::toolchain::ToolchainCache;
+use vc_core::project::{Edit, Project, SourceRef};
+use vc_core::project_file::{self, SourceState};
 
 pub mod chosen;
 pub mod cover;
 pub mod encoders;
 pub mod error;
 pub mod exports;
+pub mod files;
 pub mod guard;
 pub mod import;
 pub mod logging;
 pub mod media_scheme;
 pub mod picked;
 pub mod preview;
+pub mod projects;
 pub mod proxy_queue;
 pub mod settings_store;
 pub mod thumbnails;
@@ -1124,35 +1129,306 @@ fn remove_export(exports: tauri::State<'_, Exports>, id: JobId) {
     exports.remove(id);
 }
 
-/// Set once the user said that the app may quit while exports run.
+/// Starts the project list in the OS config directory, beside the settings.
+fn load_projects(app: &tauri::App) {
+    app.manage(Projects::new(app.path().app_config_dir().ok()));
+}
+
+/// Asks whether the unsaved changes of the open project may be thrown away, and says whether
+/// they may. Without unsaved changes it asks nothing. Blocks: call it on a blocking thread.
+fn may_discard(app: &tauri::AppHandle, window: &tauri::WebviewWindow) -> bool {
+    !app.state::<Projects>().is_dirty()
+        || app
+            .dialog()
+            .message("The open project has changes that are not saved. They are lost if you go on.")
+            .title("Discard the changes?")
+            .parent(window)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Discard changes".to_owned(),
+                "Cancel".to_owned(),
+            ))
+            .blocking_show()
+}
+
+/// Opens a project for the file at `path`, which keeps all of it. `None` when the user kept
+/// the unsaved changes of the open project instead.
+#[tauri::command]
+async fn project_new(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<Option<ProjectState>, CommandError> {
+    app.state::<ChosenPaths>().check(&path)?;
+    blocking("Starting the project", move || {
+        let source = Path::new(&path);
+        let media = probe_with(
+            &app.state::<ToolchainCache>(),
+            || find_current_ffmpeg(&app),
+            &probe_runner(&app),
+            source,
+        )?;
+        let Some(duration) = media.duration else {
+            return Err(CommandError::new(
+                ErrorKind::CannotConvert,
+                "The length of this file is not known, so it cannot be edited.",
+            ));
+        };
+        let (size, modified_ms) = files::stamp(source)?;
+        let reference = SourceRef {
+            path: source.to_owned(),
+            size,
+            modified_ms,
+        };
+        let project = Project::new(reference, duration, media.chapters)?;
+        // Asked only once the new project exists: a file that cannot be edited fails above
+        // without the user having agreed to lose the open project's changes.
+        if !may_discard(&app, &window) {
+            return Ok(None);
+        }
+        Ok(Some(app.state::<Projects>().start(project)))
+    })
+    .await?
+}
+
+/// The open project, `None` when there is none.
+#[tauri::command]
+fn project_current(projects: tauri::State<'_, Projects>) -> Option<ProjectState> {
+    projects.current()
+}
+
+/// Applies an edit to the open project. Instant: only the edit list changes.
+#[tauri::command]
+fn project_edit(
+    projects: tauri::State<'_, Projects>,
+    edit: Edit,
+) -> Result<ProjectState, CommandError> {
+    projects.edit(&edit)
+}
+
+#[tauri::command]
+fn project_undo(projects: tauri::State<'_, Projects>) -> Result<ProjectState, CommandError> {
+    projects.undo()
+}
+
+#[tauri::command]
+fn project_redo(projects: tauri::State<'_, Projects>) -> Result<ProjectState, CommandError> {
+    projects.redo()
+}
+
+/// Saves the open project to its file, or asks for one when it has none. `None` when the user
+/// cancelled.
+#[tauri::command]
+async fn project_save(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Option<ProjectState>, CommandError> {
+    let has_file = app
+        .state::<Projects>()
+        .current()
+        .is_some_and(|state| state.file.is_some());
+    if has_file {
+        // Writing the file waits for the disk, so it is not done on the thread of the command.
+        return blocking("Saving the project", move || {
+            app.state::<Projects>().save().map(Some)
+        })
+        .await?;
+    }
+    project_save_as(app, window).await
+}
+
+/// Saves the open project to a file the user names in the Save dialog. `None` when they
+/// cancelled.
+#[tauri::command]
+async fn project_save_as(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Option<ProjectState>, CommandError> {
+    let Some(state) = app.state::<Projects>().current() else {
+        return Err(CommandError::new(
+            ErrorKind::InvalidArgument,
+            "No project is open.",
+        ));
+    };
+    blocking("The Save dialog", move || {
+        let source = &state.project.source.path;
+        let suggested = state
+            .file
+            .map(PathBuf::from)
+            .unwrap_or_else(|| source.with_extension(project_file::EXTENSION));
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Save the project")
+            .add_filter("Video Converter project", &[project_file::EXTENSION]);
+        if let Some(folder) = suggested.parent() {
+            dialog = dialog.set_directory(folder);
+        }
+        if let Some(name) = suggested.file_name() {
+            dialog = dialog.set_file_name(name.to_string_lossy());
+        }
+        let Some(file) = dialog
+            .blocking_save_file()
+            .and_then(|picked| picked.into_path().ok())
+        else {
+            return Ok(None);
+        };
+        app.state::<Projects>().save_as(&file).map(Some)
+    })
+    .await?
+}
+
+/// Opens a project file the user picks. `None` when they cancelled, or kept the unsaved
+/// changes of the open project.
+#[tauri::command]
+async fn project_open(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Option<Opened>, CommandError> {
+    blocking("The Open dialog", move || {
+        if !may_discard(&app, &window) {
+            return Ok(None);
+        }
+        let Some(file) = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Open a project")
+            .add_filter("Video Converter project", &[project_file::EXTENSION])
+            .blocking_pick_file()
+            .and_then(|picked| picked.into_path().ok())
+        else {
+            return Ok(None);
+        };
+        open_project(&app, &file).map(Some)
+    })
+    .await?
+}
+
+/// Opens the recent project at `index` of [`project_recent`]. `None` when the user kept the
+/// unsaved changes of the open project.
+#[tauri::command]
+async fn project_open_recent(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    index: usize,
+) -> Result<Option<Opened>, CommandError> {
+    // INVARIANT: the webview names an entry, never a path: the list is written by the app alone.
+    let Some(file) = app.state::<Projects>().recent_at(index) else {
+        return Err(CommandError::new(
+            ErrorKind::InvalidArgument,
+            "There is no such recent project.",
+        ));
+    };
+    blocking("Opening the project", move || {
+        if !may_discard(&app, &window) {
+            return Ok(None);
+        }
+        open_project(&app, &file).map(Some)
+    })
+    .await?
+}
+
+/// Opens the project in `file`. Its source may be used by the commands only when it is the file
+/// the project was made from; otherwise the user locates it first ([`project_locate_source`]).
+fn open_project(app: &tauri::AppHandle, file: &Path) -> Result<Opened, CommandError> {
+    let opened = app.state::<Projects>().open(file)?;
+    let source = &opened.state.project.source.path;
+    // The file names the source, so it gets the same refusals as a path from the webview.
+    if opened.source == SourceState::Same && chosen::is_plain(source) {
+        // The user picked the project, and so the file it was made from.
+        app.state::<ChosenPaths>().add([source.clone()]);
+    }
+    Ok(opened)
+}
+
+/// The recent project files, the most recent first.
+#[tauri::command]
+fn project_recent(projects: tauri::State<'_, Projects>) -> Vec<String> {
+    projects.recent()
+}
+
+/// Lets the user pick the source of the open project when it moved or changed. `None` when
+/// they cancelled.
+#[tauri::command]
+async fn project_locate_source(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<Option<ProjectState>, CommandError> {
+    blocking("The file dialog", move || {
+        let Some(source) = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Locate the video of the project")
+            .add_filter("Video", &VIDEO_EXTENSIONS)
+            .add_filter("All files", &["*"])
+            .blocking_pick_file()
+            .and_then(|picked| picked.into_path().ok())
+        else {
+            return Ok(None);
+        };
+        let state = app.state::<Projects>().relocate(&source)?;
+        app.state::<ChosenPaths>().add([source]);
+        Ok(Some(state))
+    })
+    .await?
+}
+
+/// Set once the user said that the app may quit while exports run or a project is unsaved.
 static MAY_QUIT: AtomicBool = AtomicBool::new(false);
 /// Set while the question is open, so that it is asked once.
 static ASKING: AtomicBool = AtomicBool::new(false);
 
-/// Whether the app has to ask before it quits: exports wait or run.
-fn must_ask(app: &tauri::AppHandle) -> bool {
-    !MAY_QUIT.load(Ordering::SeqCst)
-        && app
-            .try_state::<Exports>()
-            .is_some_and(|exports| exports.is_busy())
+/// Whether exports wait or run.
+fn exports_busy(app: &tauri::AppHandle) -> bool {
+    app.try_state::<Exports>()
+        .is_some_and(|exports| exports.is_busy())
 }
 
-/// Asks whether to quit while exports run, and quits when the user says so. Returns at once.
+/// Whether the open project has changes that are not saved.
+fn project_unsaved(app: &tauri::AppHandle) -> bool {
+    app.try_state::<Projects>()
+        .is_some_and(|projects| projects.is_dirty())
+}
+
+/// Whether the app has to ask before it quits: exports wait or run, or the project is unsaved.
+fn must_ask(app: &tauri::AppHandle) -> bool {
+    !MAY_QUIT.load(Ordering::SeqCst) && (exports_busy(app) || project_unsaved(app))
+}
+
+/// Asks whether to quit while exports run or the project is unsaved, and quits when the user
+/// says so. Returns at once.
 fn ask_to_quit(app: &tauri::AppHandle) {
     if ASKING.swap(true, Ordering::SeqCst) {
         return;
     }
     let app = app.clone();
-    app.dialog()
-        .message(
+    let (message, stay) = match (exports_busy(&app), project_unsaved(&app)) {
+        (true, true) => (
+            "Exports are still running, and the project has changes that are not saved. If you \
+             quit now, the exports stop, their unfinished files are removed, and the changes \
+             are lost.",
+            "Cancel",
+        ),
+        (false, true) => (
+            "The project has changes that are not saved. If you quit now, they are lost.",
+            "Cancel",
+        ),
+        _ => (
             "Exports are still running. If you quit now, they stop and their unfinished files \
              are removed.",
-        )
+            "Keep exporting",
+        ),
+    };
+    app.dialog()
+        .message(message)
         .title("Quit Video Converter?")
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
             "Quit".to_owned(),
-            "Keep exporting".to_owned(),
+            stay.to_owned(),
         ))
         .show(move |quit| {
             ASKING.store(false, Ordering::SeqCst);
@@ -1177,6 +1453,28 @@ fn quit(app: &tauri::AppHandle) {
 /// The id of the app's own Quit item.
 #[cfg(target_os = "macos")]
 const QUIT_ITEM: &str = "quit";
+#[cfg(target_os = "macos")]
+const OPEN_PROJECT_ITEM: &str = "open_project";
+#[cfg(target_os = "macos")]
+const SAVE_PROJECT_ITEM: &str = "save_project";
+#[cfg(target_os = "macos")]
+const SAVE_PROJECT_AS_ITEM: &str = "save_project_as";
+
+/// The event that tells the UI a project item of the menu was chosen. Its payload is the
+/// action: `open`, `save` or `save_as`.
+#[cfg(target_os = "macos")]
+const PROJECT_MENU_EVENT: &str = "menu://project";
+
+/// The action of a project item of the menu, by its id.
+#[cfg(target_os = "macos")]
+fn project_menu_action(id: &str) -> Option<&'static str> {
+    match id {
+        OPEN_PROJECT_ITEM => Some("open"),
+        SAVE_PROJECT_ITEM => Some("save"),
+        SAVE_PROJECT_AS_ITEM => Some("save_as"),
+        _ => None,
+    }
+}
 
 /// The menu bar of macOS: what Tauri gives by default, but with a Quit of the app's own.
 // EXTERNAL: Tauri's Quit ends the app without `RunEvent::ExitRequested`, so it could not ask.
@@ -1198,6 +1496,21 @@ fn set_menu(app: &tauri::App) -> tauri::Result<()> {
         .separator()
         .item(&quit_item)
         .build()?;
+    let open_item = MenuItemBuilder::with_id(OPEN_PROJECT_ITEM, "Open Project…")
+        .accelerator("CmdOrCtrl+O")
+        .build(app)?;
+    let save_item = MenuItemBuilder::with_id(SAVE_PROJECT_ITEM, "Save Project")
+        .accelerator("CmdOrCtrl+S")
+        .build(app)?;
+    let save_as_item = MenuItemBuilder::with_id(SAVE_PROJECT_AS_ITEM, "Save Project As…")
+        .accelerator("CmdOrCtrl+Shift+S")
+        .build(app)?;
+    let file = SubmenuBuilder::new(app, "File")
+        .item(&open_item)
+        .separator()
+        .item(&save_item)
+        .item(&save_as_item)
+        .build()?;
     let edit = SubmenuBuilder::new(app, "Edit")
         .undo()
         .redo()
@@ -1215,12 +1528,18 @@ fn set_menu(app: &tauri::App) -> tauri::Result<()> {
         .close_window()
         .build()?;
     let menu = MenuBuilder::new(app)
-        .items(&[&app_menu, &edit, &view, &window])
+        .items(&[&app_menu, &file, &edit, &view, &window])
         .build()?;
     app.set_menu(menu)?;
     app.on_menu_event(|app, event| {
-        if event.id() == QUIT_ITEM {
+        let id = event.id().as_ref();
+        if id == QUIT_ITEM {
             quit(app);
+        } else if let Some(action) = project_menu_action(id) {
+            // The UI runs the same commands as its own buttons, so it learns of the result.
+            if let Err(error) = app.emit(PROJECT_MENU_EVENT, action) {
+                tracing::warn!(%error, "A project menu item could not reach the UI");
+            }
         }
     });
     Ok(())
@@ -1384,6 +1703,7 @@ pub fn run() {
             // Logging first, so that what the settings have to report is recorded.
             start_logging(app);
             load_settings(app);
+            load_projects(app);
             start_exports(app);
             start_encoder_test(app);
             #[cfg(target_os = "macos")]
@@ -1419,7 +1739,18 @@ pub fn run() {
             retry_export,
             move_export,
             remove_export,
-            show_export
+            show_export,
+            project_new,
+            project_current,
+            project_edit,
+            project_undo,
+            project_redo,
+            project_save,
+            project_save_as,
+            project_open,
+            project_open_recent,
+            project_recent,
+            project_locate_source
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Video Converter")

@@ -4,6 +4,8 @@
 //! text into a project and back, and says whether the source is still the file the project was
 //! made from.
 
+use std::path::PathBuf;
+
 use serde_json::{Map, Value};
 
 use crate::error::CoreError;
@@ -25,7 +27,8 @@ pub struct Loaded {
 }
 
 /// Whether the source of a project is the file it was made from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SourceState {
     /// Same size and modification time.
     Same,
@@ -96,6 +99,27 @@ pub fn from_json(text: &str) -> Result<Loaded, CoreError> {
     }
 }
 
+/// The text of the recent-projects file for `files`: a JSON array of paths.
+pub fn recent_to_json(files: &[PathBuf]) -> String {
+    serde_json::to_string_pretty(files).expect("paths serialise as text")
+}
+
+/// Reads the recent-projects file: the full paths in it, at most `limit`. What cannot be used
+/// (another kind of value, a relative path, text that is no list) is left out.
+pub fn recent_from_json(text: &str, limit: usize) -> Vec<PathBuf> {
+    let Ok(Value::Array(entries)) = serde_json::from_str(text) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(Value::as_str)
+        .map(PathBuf::from)
+        // Only a full path names a file wherever the app was started.
+        .filter(|path| path.is_absolute())
+        .take(limit)
+        .collect()
+}
+
 /// Compares the source a project was made from with what is at its path now: `found` is the
 /// size and modification time (milliseconds since the Unix epoch) of that file, `None` when there
 /// is none.
@@ -132,6 +156,13 @@ mod tests {
     //!    message: `CoreError::InvalidArgument`, its text contains "The edit list is broken".
     //! 9. `check_source` says `Same` for equal size and time, `Changed` when either differs, and
     //!    `Missing` when there is no file: the `SourceState`.
+    //! 10. `SourceState` serialises as `"same"`, `"changed"` and `"missing"`: the JSON value.
+    //! 11. A recent list read back from `recent_to_json` is the list written, in order: the
+    //!     returned paths.
+    //! 12. Text that is no JSON array gives no paths; entries that are not text, and relative or
+    //!     empty paths, are left out: the returned paths.
+    //! 13. At most `limit` paths are read, the first usable ones; a limit of 0 gives none: the
+    //!     returned paths.
 
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -435,5 +466,83 @@ mod tests {
         for (what, found, expected) in cases {
             assert_eq!(check_source(&saved, found), expected, "{what}");
         }
+    }
+
+    #[test]
+    fn source_state_serialises_in_snake_case() {
+        for (state, expected) in [
+            (SourceState::Same, "same"),
+            (SourceState::Changed, "changed"),
+            (SourceState::Missing, "missing"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), json!(expected));
+        }
+    }
+
+    // --- Recent projects ---
+
+    /// A full path on this OS, for `name` (written with `/`).
+    fn full(name: &str) -> PathBuf {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        name.split('/')
+            .fold(PathBuf::from(root), |path, part| path.join(part))
+    }
+
+    fn text_of(path: &std::path::Path) -> String {
+        path.to_str().expect("test paths are UTF-8").to_owned()
+    }
+
+    #[test]
+    fn a_recent_list_reads_back_as_it_was_written() {
+        let files = vec![
+            full("projects/b.vcproj"),
+            full("projects/a.vcproj"),
+            full("Ünïcødé/c (1).vcproj"),
+        ];
+
+        let read = recent_from_json(&recent_to_json(&files), 10);
+
+        assert_eq!(read, files);
+        assert_eq!(
+            recent_from_json(&recent_to_json(&[]), 10),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_used_is_left_out_of_the_recent_list() {
+        for text in ["", "not json", "{}", r#""/a.vcproj""#, "42", "null"] {
+            assert_eq!(
+                recent_from_json(text, 10),
+                Vec::<PathBuf>::new(),
+                "{text:?}"
+            );
+        }
+        let (a, b) = (full("a.vcproj"), full("b.vcproj"));
+        let list = json!([
+            text_of(&a),
+            "relative/c.vcproj",
+            "",
+            42,
+            null,
+            ["x"],
+            {},
+            text_of(&b)
+        ]);
+
+        assert_eq!(recent_from_json(&list.to_string(), 10), [a, b]);
+    }
+
+    #[test]
+    fn at_most_limit_recent_paths_are_read() {
+        let files: Vec<PathBuf> = (0..5).map(|n| full(&format!("p{n}.vcproj"))).collect();
+        let text = recent_to_json(&files);
+
+        assert_eq!(recent_from_json(&text, 3), files[..3]);
+        assert_eq!(recent_from_json(&text, 5), files);
+        assert_eq!(recent_from_json(&text, 0), Vec::<PathBuf>::new());
+        // Only usable paths count towards the limit.
+        let mixed = json!(["relative.vcproj", 1, text_of(&files[0]), text_of(&files[1])]);
+        assert_eq!(recent_from_json(&mixed.to_string(), 1), files[..1]);
     }
 }

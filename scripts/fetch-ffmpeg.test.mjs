@@ -1248,11 +1248,18 @@ describe("only paths the user dropped or picked", () => {
     const code = await shellSource();
     const commands = tauriCommands(code);
 
-    const picking = commands.filter(({ name }) => ["pick_files", "pick_folders"].includes(name));
-    assert.deepEqual(names(picking), ["pick_files", "pick_folders"]);
-    for (const { name, params } of picking) {
+    // Each adds what the user picked in a dialog it opens itself, and takes no path.
+    const pickers = ["pick_files", "pick_folders", "project_locate_source"];
+    const picking = commands.filter(({ name }) => pickers.includes(name));
+    assert.deepEqual(names(picking), pickers);
+    for (const { name, params, body } of picking) {
       assert.doesNotMatch(params, /\b(?:String|str|PathBuf|Path)\b/, `${name} takes a path`);
+      assert.match(body, /\.blocking_pick_(?:files?|folders)\(\)/, `${name} opens no dialog`);
     }
+    // An opened project names its source: it is added only with the shape a dialog's answer has.
+    const openProject = code.slice(code.indexOf("fn open_project("));
+    const added = openProject.slice(0, openProject.indexOf("\n}"));
+    assert.match(added, /SourceState::Same && chosen::is_plain\(/, "open_project adds any source");
     const adding = commands.filter(
       ({ name, body }) => body.includes(".add(") && !names(picking).includes(name),
     );

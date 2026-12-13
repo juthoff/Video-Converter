@@ -43,10 +43,8 @@ impl ChosenPaths {
         if !full.is_absolute() {
             return refused("a full path is needed");
         }
-        // `..` leads out of the folder the path seems to lie in.
-        let climbs = full.components().any(|part| part == Component::ParentDir);
         let chosen = self.lock();
-        if is_device_path(path) || climbs || !full.ancestors().any(|part| chosen.contains(part)) {
+        if !is_plain(full) || !full.ancestors().any(|part| chosen.contains(part)) {
             return refused("it was not dropped or picked");
         }
         Ok(())
@@ -116,6 +114,14 @@ impl PageDrag {
     }
 }
 
+/// Whether `path` has a shape a command may use: no device path, and no `..`, which leads out of
+/// the folder the path seems to lie in. A path from anywhere but a dialog or a drop, such as one
+/// in a project file, must have it before it is added.
+pub fn is_plain(path: &Path) -> bool {
+    !is_device_path(&path.to_string_lossy())
+        && !path.components().any(|part| part == Component::ParentDir)
+}
+
 /// Whether Windows takes `path` for a device and not for a file: `\\.\PhysicalDrive0`, or
 /// `\\?\` followed by anything but a drive or a share. Windows takes `/` for `\` in the first.
 pub fn is_device_path(path: &str) -> bool {
@@ -178,6 +184,12 @@ mod tests {
     //!     `LINGER` on, it is foreign again.
     //! 22. A drag whose end is never reported counts for `MAX`, not longer.
     //! 23. A new drag after an ended one counts from its own start; clones share the state.
+    //!
+    //! `is_plain` (`check` refusing the same paths is scenarios 7 and 13)
+    //! 24. An ordinary full path, also one with names that only contain two dots, is plain: return
+    //!     value.
+    //! 25. A path with a `..` component, and a Windows device or NT namespace path, is not: return
+    //!     value.
 
     use super::*;
     use crate::error::CommandError;
@@ -430,6 +442,37 @@ mod tests {
             "",
         ] {
             assert!(!is_device_path(path), "{path:?}");
+        }
+    }
+
+    // ----- is_plain -----
+
+    #[test]
+    fn an_ordinary_full_path_is_plain() {
+        for path in [
+            at("films/a.mp4"),
+            at("films/season 1/Ünïcødé (2020).mkv"),
+            at("films/..a.mp4"),
+            at("films/a..b.mp4"),
+            root(),
+        ] {
+            assert!(is_plain(&path), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_parent_component_or_a_device_path_is_not_plain() {
+        for path in [
+            at("films/../other/x.mp4"),
+            at("films/.."),
+            at("films/../films/a.mp4"),
+            PathBuf::from(r"\\.\PhysicalDrive0"),
+            PathBuf::from("//./pipe/x"),
+            PathBuf::from(r"\\?\GLOBALROOT\x"),
+            PathBuf::from("//?/GLOBALROOT/Device/x"),
+            PathBuf::from(r"\\?\Volume{26a21bda-a627-11d7-9931-806e6f6e6963}\x"),
+        ] {
+            assert!(!is_plain(&path), "{path:?}");
         }
     }
 
