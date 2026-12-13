@@ -63,6 +63,7 @@ pub fn make(
     };
     let dir = keyframes_dir(cache_dir, source)?;
     let stamp = stamp_of(source)?;
+    // INVARIANT: `vc_ffmpeg::export::export` adds the same start back to the pieces of a cut.
     let start = media.start_time.unwrap_or(0.0);
     Ok(vc_ffmpeg::keyframes::make(
         ffprobe,

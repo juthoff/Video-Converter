@@ -335,16 +335,16 @@ pub fn numbered_name(path: &Path, number: u32) -> PathBuf {
 }
 
 /// Checks the file an export made, read as `output`, before it gets the name `name`: Media Player
-/// plays it, it starts at once (faststart), and it is as long as the film `source` (ADR 0004:
-/// "done" means "will play"). Gives what the verdict still warns about, as sentences.
+/// plays it, it starts at once (faststart), and it lasts `expected` seconds (ADR 0004: "done"
+/// means "will play"). Gives what the verdict still warns about, as sentences.
 ///
-/// The length is the source's because no plan trims or cuts yet; once one does (M4), the plan's
-/// length takes its place. A source of unknown length leaves the length unchecked.
+/// `expected` is the source's length, or the length of the pieces a cut keeps
+/// ([`crate::cut::CutPlan::output_duration`]). An unknown length is not checked.
 ///
 /// Fails with [`CoreError::ExportCheckFailed`], whose text says what is wrong.
 pub fn check_export(
     name: &Path,
-    source: &MediaInfo,
+    expected: Option<f64>,
     output: &MediaInfo,
 ) -> Result<Vec<String>, CoreError> {
     let failed = |why: String| Err(CoreError::ExportCheckFailed(why));
@@ -361,7 +361,7 @@ pub fn check_export(
         );
     }
     let usable = |seconds: Option<f64>| seconds.filter(|s| s.is_finite() && *s > 0.0);
-    if let Some(film) = usable(source.duration) {
+    if let Some(film) = usable(expected) {
         // A second covers a frame or two and what containers round; a long film may differ by a
         // thousandth (tracks of unequal length), at most 5 s. Lost minutes are never fine.
         let tolerance = (film / 1000.0).clamp(1.0, 5.0);
@@ -369,7 +369,7 @@ pub fn check_export(
             Some(made) if (made - film).abs() <= tolerance => {}
             Some(made) => {
                 return failed(format!(
-                    "The finished file is {made:.1} s long, but the film is {film:.1} s."
+                    "The finished file is {made:.1} s long, but it should be {film:.1} s."
                 ))
             }
             None => return failed("The finished file does not say how long it is.".to_owned()),
@@ -945,7 +945,8 @@ mod tests {
     //!     `Capabilities::of()`, `hevc()`, `can_use()`.
     //! 26. A finished file passes its check when it plays, has faststart and is as long as the
     //!     film within a second (a thousandth of a long film, at most 5 s); otherwise the check says what is wrong; the
-    //!     verdict's warnings are kept: `check_export()` result, message.
+    //!     verdict's warnings are kept. A cut is held to its own length: `check_export()` result,
+    //!     message.
     //!
     //! Why
     //! 27. A plan says in one sentence why it has its class: a file that plays, the verdict's
@@ -1753,13 +1754,13 @@ mod tests {
             change(&mut output);
             output
         };
-        let why = |output: &MediaInfo| match check_export(name, &source, output) {
+        let why = |output: &MediaInfo| match check_export(name, source.duration, output) {
             Err(CoreError::ExportCheckFailed(why)) => why,
             other => panic!("{other:?}"),
         };
 
         // The verdict's warnings stay: the audio says no language.
-        let warnings = check_export(name, &source, &good()).unwrap();
+        let warnings = check_export(name, source.duration, &good()).unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("language"), "{warnings:?}");
         assert!(why(&with(
@@ -1776,18 +1777,16 @@ mod tests {
         .contains("index"));
         assert_eq!(
             why(&with(|output| output.duration = Some(3.0))),
-            "The finished file is 3.0 s long, but the film is 3600.0 s."
+            "The finished file is 3.0 s long, but it should be 3600.0 s."
         );
         assert!(why(&with(|output| output.duration = None)).contains("how long"));
         assert!(why(&with(|output| output.duration = Some(0.0))).contains("how long"));
         assert!(why(&with(|output| output.duration = Some(f64::NAN))).contains("how long"));
         // Off by a second for a short film, by a thousandth (at most 5 s) for a long one.
         let lasting = |film: f64, made: f64| {
-            let mut source = source.clone();
-            source.duration = Some(film);
             let mut output = good();
             output.duration = Some(made);
-            check_export(name, &source, &output).is_ok()
+            check_export(name, Some(film), &output).is_ok()
         };
         assert!(lasting(100.0, 101.0));
         assert!(!lasting(100.0, 101.1));
@@ -1796,12 +1795,18 @@ mod tests {
         assert!(!lasting(3600.0, 3603.7));
         assert!(lasting(10_000.0, 9_995.0));
         assert!(!lasting(10_000.0, 9_994.9));
+        // A cut is checked against its own length, not the source's.
+        assert!(lasting(4.0, 4.02));
+        match check_export(name, Some(4.0), &with(|output| output.duration = Some(6.0))) {
+            Err(CoreError::ExportCheckFailed(why)) => {
+                assert!(why.contains("should be 4.0 s"), "{why}")
+            }
+            other => panic!("{other:?}"),
+        }
         // Without a length of the film there is nothing to compare.
-        let mut unknown = source.clone();
-        unknown.duration = None;
-        assert!(check_export(name, &unknown, &with(|output| output.duration = None)).is_ok());
+        assert!(check_export(name, None, &with(|output| output.duration = None)).is_ok());
         // The name counts: Media Player looks at .mp4 and .m4v only.
-        assert!(check_export(Path::new("v/Film.part"), &source, &good()).is_err());
+        assert!(check_export(Path::new("v/Film.part"), source.duration, &good()).is_err());
     }
 
     #[test]

@@ -93,7 +93,16 @@ fn export_plan(
         path: dir.join("film.mp4"),
         replace: false,
     };
-    export(ffmpeg(), source, media, plan, &target, cancel, on_line)
+    export(
+        ffmpeg(),
+        source,
+        media,
+        plan,
+        None,
+        &target,
+        cancel,
+        on_line,
+    )
 }
 
 fn exported(source: &Path, dir: &Path) -> PathBuf {

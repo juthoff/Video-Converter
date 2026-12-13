@@ -723,6 +723,14 @@ export function addExport(
 }
 
 /**
+ * Adds the export of the open project to the queue: the parts it keeps, each cut moved to the
+ * keyframe before it. The backend holds the project, so nothing is sent.
+ */
+export function addProjectExport(): Promise<ExportJob> {
+  return call<ExportJob>("add_project_export");
+}
+
+/**
  * The FFmpeg names of the video encoders that work on this computer: `libx264` always, `libx265`
  * when FFmpeg has it, and the hardware encoders that passed a test encode. The first call after
  * the start may wait for that test.

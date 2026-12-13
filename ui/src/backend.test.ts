@@ -135,6 +135,8 @@
  * 59. `onKeyframes` hands on `keyframes://ready` with the times and `keyframes://failed` with a
  *     `BackendError`; its stop ends both subscriptions, and a failed second subscription ends
  *     the first: events received, unlisten calls, rejection value.
+ * 60. `addProjectExport` calls `add_project_export` with nothing (the backend holds the
+ *     project), resolves with the job and rejects with the normalised error.
  */
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -204,6 +206,7 @@ import {
   cancelKeyframes,
   onKeyframes,
   requestKeyframes,
+  addProjectExport,
 } from "./backend";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -1295,6 +1298,31 @@ describe("onProjectMenu", () => {
     await expect(onProjectMenu(() => undefined)).rejects.toEqual({
       kind: "internal",
       message: "event.listen not allowed",
+      detail: null,
+    });
+  });
+});
+
+describe("addProjectExport", () => {
+  it("calls add_project_export without arguments and resolves with the job", async () => {
+    const job = { id: 7, source: FILM, target: "/Users/me/Movies/Film (2020).mp4" };
+    vi.mocked(invoke).mockResolvedValueOnce(job);
+
+    await expect(addProjectExport()).resolves.toEqual(job);
+
+    expect(vi.mocked(invoke).mock.lastCall).toEqual(["add_project_export", undefined]);
+  });
+
+  it("rejects with the normalised error", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce({
+      kind: "invalid_argument",
+      message: "There is no project to export.",
+      detail: null,
+    });
+
+    await expect(addProjectExport()).rejects.toEqual({
+      kind: "invalid_argument",
+      message: "There is no project to export.",
       detail: null,
     });
   });

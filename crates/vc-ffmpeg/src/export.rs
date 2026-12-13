@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use vc_core::cut::{CutPlan, Piece};
 use vc_core::export::{
     check_export, numbered_name, Action, Encoder, ExportPlan, StreamPlan, VideoCodec,
 };
@@ -40,7 +41,51 @@ const KEPT_DISPOSITIONS: [&str; 9] = [
     "lyrics",
 ];
 
-/// The arguments that export `source`, which holds `media`, to `out` as `plan` says.
+/// The name of the concat list of a cut in the export's work folder.
+const CUT_LIST_NAME: &str = "cut.ffconcat";
+
+/// What an export reads when it keeps only parts of the source.
+#[derive(Debug, Clone, Copy)]
+pub struct CutInput<'a> {
+    /// The concat list of the pieces ([`concat_list`]).
+    pub list: &'a Path,
+    /// How long the export is, in seconds.
+    pub duration: f64,
+}
+
+/// The `ffconcat` list that reads `pieces` of `source` one after the other. `start` is where
+/// the file's timeline starts ([`MediaInfo::start_time`]): the pieces count from it, the list
+/// counts from the file's zero.
+///
+/// `source` must be absolute and valid UTF-8 without line breaks, or this is
+/// [`FfmpegError::InvalidPath`].
+pub fn concat_list(source: &Path, start: f64, pieces: &[Piece]) -> Result<String, FfmpegError> {
+    // INVARIANT: the list is read line by line, so a line break in a name would start a
+    // directive of its own.
+    let name = file_argument(source)?;
+    if name.contains(['\n', '\r']) {
+        return Err(FfmpegError::InvalidPath {
+            path: source.to_owned(),
+        });
+    }
+    // In single quotes nothing is special but the quote itself, which ends them: close, write
+    // an escaped quote, open again.
+    let quoted = name.replace('\'', r"'\''");
+    let mut list = String::from("ffconcat version 1.0\n");
+    for piece in pieces {
+        // EXTERNAL: inpoint and outpoint are timestamps of the file, which begin at its
+        // start_time, not at 0.
+        list.push_str(&format!(
+            "file '{quoted}'\ninpoint {:.6}\noutpoint {:.6}\n",
+            piece.start + start,
+            piece.end + start
+        ));
+    }
+    Ok(list)
+}
+
+/// The arguments that export `source`, which holds `media`, to `out` as `plan` says: all of it,
+/// or the pieces that `cut` lists.
 ///
 /// `tone_mapping` says whether this FFmpeg can turn HDR video into normal video.
 pub fn export_args(
@@ -49,9 +94,31 @@ pub fn export_args(
     plan: &ExportPlan,
     out: &Path,
     tone_mapping: bool,
+    cut: Option<CutInput>,
 ) -> Result<Vec<String>, FfmpegError> {
     let source = input_arguments(source)?;
     let out = file_argument(out)?;
+    // A cut reads its pieces through the concat list, which counts as input 0 like the source
+    // does otherwise, so every `-map 0:<index>` stays as it is.
+    let input = match cut {
+        Some(cut) => {
+            // EXTERNAL: the concat demuxer opens the files of its list under this input's
+            // whitelist, so the source is still read as a file only.
+            let [whitelist, protocol, _, _] = source.clone();
+            vec![
+                whitelist,
+                protocol,
+                "-f".to_owned(),
+                "concat".to_owned(),
+                // The list names the source by its absolute path, which "safe" lists may not.
+                "-safe".to_owned(),
+                "0".to_owned(),
+                "-i".to_owned(),
+                file_argument(cut.list)?,
+            ]
+        }
+        None => source.to_vec(),
+    };
     let kept = |wanted: StreamKind| -> Vec<(&Stream, &StreamPlan)> {
         media
             .streams
@@ -77,8 +144,11 @@ pub fn export_args(
     for setup in videos.iter().filter_map(|(_, plan)| encoder_setup(plan)) {
         args.0.extend(setup.global);
     }
-    args.0.extend(source);
-    let duration = known_duration(media);
+    args.0.extend(input);
+    let duration = match cut {
+        Some(cut) => Some(cut.duration),
+        None => known_duration(media),
+    };
     if plan.add_silence {
         // As long as the film. Where that is not known, `-shortest` below ends it. That is not
         // used where the length is known: it ends the file with its shortest subtitles.
@@ -89,6 +159,11 @@ pub fn export_args(
         args.option("-f", "lavfi");
         args.option("-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
     }
+    if cut.is_some() {
+        // Read for its tags only (see `-map_metadata` below). An input comes before the output
+        // options, which FFmpeg would otherwise take as options of this input.
+        args.0.extend(source);
+    }
     for (stream, _) in videos.iter().chain(&audios).chain(&subtitles) {
         args.option("-map", &format!("0:{}", stream.index));
     }
@@ -98,8 +173,15 @@ pub fn export_args(
             args.add(&["-shortest"]);
         }
     }
-    args.option("-map_metadata", "0");
-    args.option("-map_chapters", "0");
+    let (tags_from, chapters_from) = match cut {
+        // The concat demuxer drops the file's tags and chapters. The tags come from the source
+        // itself, the last input; the chapters are left out, since their times would be wrong
+        // after a cut.
+        Some(_) => (if plan.add_silence { "2" } else { "1" }, "-1"),
+        None => ("0", "0"),
+    };
+    args.option("-map_metadata", tags_from);
+    args.option("-map_chapters", chapters_from);
 
     for (position, (stream, plan)) in videos.iter().enumerate() {
         video_options(&mut args, position, stream, plan, tone_mapping);
@@ -333,6 +415,9 @@ impl Exported {
 /// Exports `source`, which holds `media`, as `plan` says, and returns where the file is, or
 /// `None` when `cancel` was set. `on_line` hears every line of `-progress` that FFmpeg prints.
 ///
+/// With a `cut` only its pieces are exported, one after the other, and the file is checked
+/// against their length. Chapters are left out then: their times would be wrong.
+///
 /// The file is written in a folder of its own beside the target, and gets its name when it is
 /// whole. Whatever happens, no part of it is left behind.
 ///
@@ -341,11 +426,16 @@ impl Exported {
 ///
 /// A file that turns out to hold far more than it says is a [`FfmpegError::JobFailed`]. The
 /// export ends itself then, through `cancel`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a separate input the caller already has; a struct would only rename them"
+)]
 pub fn export(
     ffmpeg: Ffmpeg,
     source: &Path,
     media: &MediaInfo,
     plan: &ExportPlan,
+    cut: Option<&CutPlan>,
     target: &Target,
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(&str),
@@ -366,14 +456,32 @@ pub fn export(
         })?;
     let work = new_work_folder(folder).map_err(io_error)?;
     let part = work.join("export.part");
+    let list = work.join(CUT_LIST_NAME);
     let result = File::create_new(&part).map_err(io_error).and_then(|_| {
+        let cut = match cut {
+            Some(cut) => {
+                // INVARIANT: the start that `keyframes::make` in src-tauri/src/keyframes.rs takes
+                // off the keyframes, so the pieces land on them again.
+                let text = concat_list(source, media.start_time.unwrap_or(0.0), &cut.pieces)?;
+                // In the work folder, which only this user may enter (`new_work_folder`).
+                File::create_new(&list)
+                    .and_then(|mut file| io::Write::write_all(&mut file, text.as_bytes()))
+                    .map_err(io_error)?;
+                Some(CutInput {
+                    list: &list,
+                    duration: cut.output_duration,
+                })
+            }
+            None => None,
+        };
+        let input = Input { source, media, cut };
         let mut instead_of = None;
-        let mut ran = encode(ffmpeg, source, media, plan, &part, cancel, on_line);
+        let mut ran = encode(ffmpeg, &input, plan, &part, cancel, on_line);
         if let (Err(FfmpegError::JobFailed { .. }), Some(software)) = (&ran, in_software(plan)) {
             // INVARIANT: a film longer than it says sets `cancel` too, and is not tried again:
             // software would fail on it the same way, only slower.
             if !cancel.is_cancelled() {
-                let again = encode(ffmpeg, source, media, &software, &part, cancel, on_line);
+                let again = encode(ffmpeg, &input, &software, &part, cancel, on_line);
                 // When software fails too, the first error says more: the film is the trouble,
                 // or the software encoder is not there.
                 if again.is_ok() {
@@ -390,7 +498,13 @@ pub fn export(
         }
         // Before it gets its name: a file that fails leaves nothing, as a failed export does.
         let warnings = match ffmpeg.ffprobe {
-            Some(ffprobe) => check(ffprobe, ffmpeg.questions, &part, &target.path, media)?,
+            Some(ffprobe) => check(
+                ffprobe,
+                ffmpeg.questions,
+                &part,
+                &target.path,
+                input.duration(),
+            )?,
             None => Vec::new(),
         };
         // A cancel that came while the file was checked still wins: nothing is kept.
@@ -404,20 +518,38 @@ pub fn export(
             warnings,
         }))
     });
-    // After the rename the part file is gone, and that is fine.
+    // After the rename the part file is gone, and that is fine. Not every export has a list.
     let _ = fs::remove_file(&part);
+    let _ = fs::remove_file(&list);
     let _ = fs::remove_dir(&work);
     result
 }
 
-/// Reads the finished `part` with `ffprobe` and checks it as the file `name` against the film
-/// `source` ([`vc_core::export::check_export`]). Gives the warnings that remain.
+/// What one FFmpeg run of an export reads.
+struct Input<'a> {
+    source: &'a Path,
+    media: &'a MediaInfo,
+    cut: Option<CutInput<'a>>,
+}
+
+impl Input<'_> {
+    /// How long the export is, if known: the cut's length, or the film's.
+    fn duration(&self) -> Option<f64> {
+        match self.cut {
+            Some(cut) => Some(cut.duration),
+            None => known_duration(self.media),
+        }
+    }
+}
+
+/// Reads the finished `part` with `ffprobe` and checks it as the file `name` that should last
+/// `expected` seconds ([`vc_core::export::check_export`]). Gives the warnings that remain.
 fn check(
     ffprobe: &Path,
     questions: Option<&Questions>,
     part: &Path,
     name: &Path,
-    source: &MediaInfo,
+    expected: Option<f64>,
 ) -> Result<Vec<String>, FfmpegError> {
     let runner = SystemRunner {
         timeout: PROBE_TIMEOUT,
@@ -437,21 +569,27 @@ fn check(
         }
         Err(other) => return Err(other),
     };
-    check_export(name, source, &output).map_err(|error| failed(&error.to_string()))
+    check_export(name, expected, &output).map_err(|error| failed(&error.to_string()))
 }
 
 /// Runs FFmpeg once, writing `part`. Says whether it finished; `false` when it was cancelled.
 fn encode(
     ffmpeg: Ffmpeg,
-    source: &Path,
-    media: &MediaInfo,
+    input: &Input,
     plan: &ExportPlan,
     part: &Path,
     cancel: &CancelToken,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<bool, FfmpegError> {
-    let args = export_args(source, media, plan, part, ffmpeg.tone_mapping)?;
-    let limit = known_duration(media).map(|seconds| seconds * 1.1 + 60.0);
+    let args = export_args(
+        input.source,
+        input.media,
+        plan,
+        part,
+        ffmpeg.tone_mapping,
+        input.cut,
+    )?;
+    let limit = input.duration().map(|seconds| seconds * 1.1 + 60.0);
     let mut too_long = false;
     let mut on_line = |line: &str| {
         let time = progress::out_time(line);
@@ -650,8 +788,28 @@ mod tests {
     //! 20. When FFmpeg fails with a hardware encoder, the export runs again with the software one
     //!     and says so; software that fails is not tried again: `Exported`, the arguments of the
     //!     second run, error variant, files.
+    //!
+    //! `concat_list`
+    //! 21. Each piece becomes a `file` with its `inpoint` and `outpoint`, in order: the whole
+    //!     text.
+    //! 22. The start of the file's timeline is added to every time: `inpoint`/`outpoint` lines.
+    //! 23. A `'` in the name is closed, escaped and opened again: the `file` line.
+    //! 24. A relative name, or one with a line break, is refused: error variant.
+    //!
+    //! `export_args` with a cut
+    //! 25. The concat list is input 0 and the source a further input (after the silence, where
+    //!     the plan adds it); tags come from the source, chapters are left out, the streams are
+    //!     read from the list, and silence lasts as long as the cut: the inputs, `-map`,
+    //!     `-map_metadata`, `-map_chapters`, `-t`.
+    //!
+    //! `export` with a cut (fake FFmpeg)
+    //! 26. FFmpeg reads the concat list from the work folder, beside its part file, and the work
+    //!     folder is gone afterwards, whether it finished or failed: the arguments it saw
+    //!     (`-f concat`), what the work folder held while it ran, result, the entries of the
+    //!     folder for exports.
 
     use super::*;
+    use vc_core::cut::How;
     use vc_core::export::{plan, Capabilities, Choices, StreamChoice};
     use vc_core::media::{AudioProps, VideoProps};
 
@@ -765,6 +923,7 @@ mod tests {
             &planned(media, choices),
             &absolute("/videos/film.part"),
             false,
+            None,
         )
         .unwrap()
     }
@@ -935,7 +1094,15 @@ mod tests {
             )
             .unwrap();
             let out = absolute("/videos/film.part");
-            export_args(&absolute("/videos/film.mkv"), &film, &plan, &out, false).unwrap()
+            export_args(
+                &absolute("/videos/film.mkv"),
+                &film,
+                &plan,
+                &out,
+                false,
+                None,
+            )
+            .unwrap()
         };
 
         let toolbox = with(Encoder::H264VideoToolbox);
@@ -1076,12 +1243,138 @@ mod tests {
         let relative = Path::new("film.mkv");
 
         for (source, out) in [(relative, full.as_path()), (full.as_path(), relative)] {
-            let error = export_args(source, &film, &plan, out, false).unwrap_err();
+            let error = export_args(source, &film, &plan, out, false, None).unwrap_err();
             assert!(
                 matches!(error, FfmpegError::InvalidPath { .. }),
                 "{error:?}"
             );
         }
+    }
+
+    fn copy(start: f64, end: f64) -> Piece {
+        Piece {
+            start,
+            end,
+            how: How::Copy,
+        }
+    }
+
+    #[test]
+    fn each_piece_becomes_a_file_with_its_in_and_out_point() {
+        let film = absolute("/videos/film.mp4");
+
+        let list = concat_list(&film, 0.0, &[copy(1.0, 3.0), copy(4.0, 6.0)]).unwrap();
+
+        let file = file_arg("/videos/film.mp4");
+        assert_eq!(
+            list,
+            format!(
+                "ffconcat version 1.0\n\
+                 file '{file}'\ninpoint 1.000000\noutpoint 3.000000\n\
+                 file '{file}'\ninpoint 4.000000\noutpoint 6.000000\n"
+            )
+        );
+    }
+
+    #[test]
+    fn the_start_of_the_timeline_is_added_to_every_time() {
+        let film = absolute("/videos/film.mp4");
+
+        let list = concat_list(&film, 0.5, &[copy(1.0, 3.0)]).unwrap();
+
+        assert!(list.contains("inpoint 1.500000\n"), "{list}");
+        assert!(list.contains("outpoint 3.500000\n"), "{list}");
+    }
+
+    #[test]
+    fn a_quote_in_the_name_is_escaped() {
+        let film = absolute("/videos/it's.mp4");
+
+        let list = concat_list(&film, 0.0, &[copy(1.0, 3.0)]).unwrap();
+
+        let escaped = file_arg("/videos/it's.mp4").replace('\'', "'\\''");
+        assert!(list.contains(&format!("file '{escaped}'\n")), "{list}");
+        if cfg!(unix) {
+            assert!(
+                list.contains("file 'file:/videos/it'\\''s.mp4'\n"),
+                "{list}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relative_name_or_one_with_a_line_break_is_refused() {
+        let names = [
+            PathBuf::from("film.mp4"),
+            absolute("/videos/a\nb.mp4"),
+            absolute("/videos/a\rb.mp4"),
+        ];
+        for name in names {
+            let error = concat_list(&name, 0.0, &[copy(1.0, 3.0)]).unwrap_err();
+            assert!(
+                matches!(error, FfmpegError::InvalidPath { .. }),
+                "{name:?}: {error:?}"
+            );
+        }
+    }
+
+    /// The arguments for `streams`, cut to the pieces of a 4 s list.
+    fn cut_args_of(streams: Vec<Stream>) -> Vec<String> {
+        let film = media(streams);
+        let list = absolute("/work/cut.ffconcat");
+        let cut = CutInput {
+            list: &list,
+            duration: 4.0,
+        };
+        export_args(
+            &absolute("/videos/film.mkv"),
+            &film,
+            &planned(&film, &Choices::default()),
+            &absolute("/videos/film.part"),
+            false,
+            Some(cut),
+        )
+        .unwrap()
+    }
+
+    /// The arguments between the global options and the first `-map`: the inputs.
+    fn inputs(args: &[String]) -> &[String] {
+        let first = args.iter().position(|arg| arg == "+genpts").unwrap() + 1;
+        let last = args.iter().position(|arg| arg == "-map").unwrap();
+        &args[first..last]
+    }
+
+    #[test]
+    fn a_cut_reads_the_concat_list_and_takes_the_tags_from_the_source() {
+        let args = cut_args_of(vec![video(0, "h264"), audio(1, "aac", 2)]);
+
+        let (list, source) = (file_arg("/work/cut.ffconcat"), file_arg("/videos/film.mkv"));
+        #[rustfmt::skip] // one input per line
+        let expected = [
+            "-protocol_whitelist", "file", "-f", "concat", "-safe", "0", "-i", &list,
+            "-protocol_whitelist", "file", "-i", &source,
+        ];
+        assert_eq!(inputs(&args), expected);
+        assert_eq!(values(&args, "-map"), ["0:0", "0:1"]);
+        assert_eq!(values(&args, "-map_metadata"), ["1"]);
+        assert_eq!(values(&args, "-map_chapters"), ["-1"]);
+    }
+
+    #[test]
+    fn silence_for_a_cut_lasts_as_long_as_the_cut() {
+        let args = cut_args_of(vec![video(0, "h264")]);
+
+        let (list, source) = (file_arg("/work/cut.ffconcat"), file_arg("/videos/film.mkv"));
+        #[rustfmt::skip] // one input per line
+        let expected = [
+            "-protocol_whitelist", "file", "-f", "concat", "-safe", "0", "-i", &list,
+            "-t", "4.000", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-protocol_whitelist", "file", "-i", &source,
+        ];
+        assert_eq!(inputs(&args), expected);
+        assert_eq!(values(&args, "-map"), ["0:0", "1:a"]);
+        assert_eq!(values(&args, "-map_metadata"), ["2"]);
+        assert_eq!(values(&args, "-map_chapters"), ["-1"]);
     }
 
     #[cfg(unix)]
@@ -1193,7 +1486,7 @@ mod tests {
                     ffprobe: None,
                     questions: None,
                 };
-                export(ffmpeg, source, film, plan, target, cancel, on_line)
+                export(ffmpeg, source, film, plan, None, target, cancel, on_line)
             }
 
             /// Exports a film that is encoded with `encoder`.
@@ -1218,6 +1511,77 @@ mod tests {
 
             fn run(&self, replace: bool) -> Result<Option<PathBuf>, FfmpegError> {
                 self.export(replace, &CancelToken::default(), &mut |_| {})
+            }
+
+            /// Exports the piece from 1 s to 3 s of the film.
+            fn run_cut(&self) -> Result<Option<Exported>, FfmpegError> {
+                let film = media(vec![video(0, "h264"), audio(1, "aac", 2)]);
+                let plan = planned(&film, &Choices::default());
+                let cut = CutPlan {
+                    pieces: vec![copy(1.0, 3.0)],
+                    landings: Vec::new(),
+                    output_duration: 2.0,
+                    encoded_seconds: 0.0,
+                };
+                let ffmpeg = Ffmpeg {
+                    path: &self.program,
+                    tone_mapping: false,
+                    ffprobe: None,
+                    questions: None,
+                };
+                let target = Target {
+                    path: self.out("film.mp4"),
+                    replace: false,
+                };
+                let cancel = CancelToken::default();
+                export(
+                    ffmpeg,
+                    &self.source(),
+                    &film,
+                    &plan,
+                    Some(&cut),
+                    &target,
+                    &cancel,
+                    &mut |_| {},
+                )
+            }
+
+            /// The names in the folder for exports, files and folders alike.
+            fn names(&self) -> Vec<String> {
+                let mut names: Vec<String> = fs::read_dir(self.dir.path().join("out"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            }
+
+            fn noted(&self, name: &str) -> String {
+                fs::read_to_string(self.dir.path().join(name)).unwrap()
+            }
+        }
+
+        /// Notes the arguments and what the work folder holds, beside the folder for exports.
+        const NOTES_CUT: &str =
+            "echo \"$*\" > \"$dir/../../args\"; ls \"$dir\" > \"$dir/../../work\"";
+
+        #[test]
+        fn a_cut_reads_its_list_from_the_work_folder_which_is_gone_afterwards() {
+            let finishes = Fake::new(&format!("{NOTES_CUT}; {WRITES}"));
+            let fails = Fake::new(&format!("{NOTES_CUT}; {FAILS}"));
+
+            let done = finishes.run_cut().unwrap().expect("not cancelled");
+            let error = fails.run_cut().unwrap_err();
+
+            assert_eq!(done.path, finishes.out("film.mp4"));
+            assert!(matches!(error, FfmpegError::JobFailed { .. }), "{error:?}");
+            for (fake, left) in [(&finishes, &["film.mp4"][..]), (&fails, &[][..])] {
+                let args = fake.noted("args");
+                assert!(args.contains("-f concat -safe 0 -i file:"), "{args}");
+                assert!(args.contains(&format!("/{CUT_LIST_NAME} ")), "{args}");
+                let work: Vec<String> = fake.noted("work").lines().map(str::to_owned).collect();
+                assert_eq!(work, [CUT_LIST_NAME, "export.part"]);
+                assert_eq!(fake.names(), left);
             }
         }
 

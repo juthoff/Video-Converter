@@ -42,6 +42,7 @@ pub fn keyframe_args(source: &Path, stream: u32) -> Result<Vec<String>, FfmpegEr
 /// other packet, and for a line without a usable time.
 pub fn parse_line(line: &str) -> Option<f64> {
     let (time, flags) = line.trim_end().split_once(',')?;
+    // EXTERNAL: ffprobe writes the flags as letters, `_` where one is unset; `K` (key) is first.
     if !flags.starts_with('K') {
         return None;
     }
@@ -96,7 +97,8 @@ pub fn cached(dir: &Path, stamp: &str) -> Option<Vec<f64>> {
 const MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The keyframes of `source`: from `dir` when [`cached`] has them, otherwise [`read`] and stored
-/// there. `Ok(None)` when `cancel` was set; nothing is stored then.
+/// there. `Ok(None)` when `cancel` was set; nothing is stored then. A list that cannot be stored
+/// is still returned.
 pub fn make(
     ffprobe: &Path,
     source: &Path,
@@ -112,18 +114,30 @@ pub fn make(
     let Some(times) = read(ffprobe, source, stream, start, cancel)? else {
         return Ok(None);
     };
+    // The cache only saves the next listing. A list that cannot be stored is still the answer:
+    // the editor and an export may list the same file at once, and one of the two stores
+    // fails when the other replaces its part file.
+    let _ = store(dir, stamp, &times);
+    Ok(Some(times))
+}
+
+/// Stores `times` in `dir` after `stamp`, unless the list is longer than [`cached`] reads.
+fn store(dir: &Path, stamp: &str, times: &[f64]) -> Result<(), FfmpegError> {
+    let mut text = String::from(stamp);
+    for time in times {
+        text.push('\n');
+        text.push_str(&time.to_string());
+    }
+    // A list longer than `cached` reads would never be used; it is listed again next time.
+    if text.len() as u64 > MAX_CACHE_BYTES {
+        return Ok(());
+    }
     // Its own: this folder, the one of all keyframe lists, and the app's cache folder around it.
     cache::create_folder(dir, 3).map_err(|source| FfmpegError::Io {
         context: format!("Could not create the keyframes folder {}", dir.display()),
         source,
     })?;
-    let mut text = String::from(stamp);
-    for time in &times {
-        text.push('\n');
-        text.push_str(&time.to_string());
-    }
-    cache::store(&dir.join(KEYFRAMES_NAME), text.as_bytes())?;
-    Ok(Some(times))
+    cache::store(&dir.join(KEYFRAMES_NAME), text.as_bytes())
 }
 
 #[cfg(test)]
@@ -156,6 +170,13 @@ mod tests {
     //!     `keyframes.txt` exists.
     //! 12. An ffprobe that cannot be run, without a cache, is an error and stores nothing:
     //!     `is_err()`, `keyframes.txt` exists.
+    //!
+    //! Size rule (`MAX_CACHE_BYTES`)
+    //! 13. A valid `keyframes.txt` longer than the most that is read gives none: `None`.
+    //! 14. `make` with a fake ffprobe (a shell script, Unix only) stores a short list after the
+    //!     stamp, from `start` on: returned times, contents of `keyframes.txt`.
+    //! 15. A list too long to store is returned but not stored: returned times (count, first,
+    //!     last), `keyframes.txt` exists.
 
     use super::*;
     use std::fs;
@@ -351,5 +372,97 @@ mod tests {
 
         assert!(result.is_err(), "{result:?}");
         assert!(!dir.path().join(KEYFRAMES_NAME).exists());
+    }
+
+    // ----- size rule -----
+
+    #[test]
+    fn a_cache_longer_than_the_most_that_is_read_gives_none() {
+        // Every line a valid time: only the length makes it unusable.
+        let mut text = format!("{STAMP}\n");
+        while text.len() as u64 <= MAX_CACHE_BYTES {
+            text.push_str("1234.5\n");
+        }
+        let dir = cache_with(&text);
+
+        assert_eq!(cached(dir.path(), STAMP), None);
+    }
+
+    #[cfg(unix)]
+    mod make_with_a_fake_ffprobe {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        /// A folder with a fake ffprobe that ignores its arguments and runs `act`, and the
+        /// cache folder `cache` in it, which `make` creates.
+        struct Fake {
+            dir: tempfile::TempDir,
+            program: PathBuf,
+        }
+
+        impl Fake {
+            fn new(act: &str) -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let program = dir.path().join("fake-ffprobe");
+                fs::write(&program, format!("#!/bin/sh\n{act}\n")).unwrap();
+                fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+                Self { dir, program }
+            }
+
+            fn cache(&self) -> PathBuf {
+                self.dir.path().join("cache")
+            }
+
+            fn make(&self, start: f64) -> Option<Vec<f64>> {
+                make(
+                    &self.program,
+                    &absolute("/videos/film.mkv"),
+                    0,
+                    start,
+                    &self.cache(),
+                    STAMP,
+                    &CancelToken::default(),
+                )
+                .unwrap_or_else(|error| panic!("{error}"))
+            }
+        }
+
+        #[test]
+        fn a_list_that_cannot_be_stored_is_still_returned() {
+            let fake = Fake::new("printf '1.5,K__\\n2.5,K__\\n'");
+            // The cache folder cannot be made: a file has its name. The same goes for a store
+            // that loses to another writer of the same list.
+            fs::write(fake.cache(), "in the way").unwrap();
+
+            let times = fake.make(0.5);
+
+            assert_eq!(times, Some(vec![1.0, 2.0]));
+        }
+
+        #[test]
+        fn a_short_list_is_stored_after_the_stamp() {
+            let fake = Fake::new("printf '1.5,K__\\n1.54,___\\n2.5,K__\\n3.5,K_\\n'");
+
+            let times = fake.make(0.5);
+
+            assert_eq!(times, Some(vec![1.0, 2.0, 3.0]));
+            let stored = fs::read_to_string(fake.cache().join(KEYFRAMES_NAME)).unwrap();
+            assert_eq!(stored, format!("{STAMP}\n1\n2\n3"));
+        }
+
+        #[test]
+        fn a_list_too_long_to_store_is_returned_but_not_stored() {
+            // 600 000 keyframes, most of them 9 bytes a stored line (`123456.5`): about 4.5 MB,
+            // more than 4 MiB.
+            let fake =
+                Fake::new("awk 'BEGIN { for (i = 0; i < 600000; i++) printf \"%d.5,K__\\n\", i }'");
+
+            let times = fake.make(0.0).expect("not cancelled");
+
+            assert_eq!(times.len(), 600_000);
+            assert_eq!(times.first(), Some(&0.5));
+            assert_eq!(times.last(), Some(&599_999.5));
+            assert!(!fake.cache().join(KEYFRAMES_NAME).exists());
+        }
     }
 }
