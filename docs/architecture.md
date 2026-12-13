@@ -139,6 +139,9 @@ Video work is limited by encoding speed and disk throughput. The design avoids b
 4. **Non-destructive editing.** Trimming, cutting and chapter edits only change the project's
    edit list. Nothing is written until export, so editing is instant at any file size, and the
    source is never modified. ([ADR 0006](decisions/0006-non-destructive-projects.md))
+   `vc_core::project` keeps the edit list as sections that cover the whole source without gaps,
+   each kept or removed, so removed time stays visible and can be restored. Every edit returns a
+   new project, and `History` keeps earlier ones for undo.
 
 5. **Cheap previews.** Thumbnail strips and audio waveforms are generated in the background at low
    resolution and cached on disk, keyed by the source file's path, size and modification time.
