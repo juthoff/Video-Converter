@@ -82,6 +82,12 @@ name are limited too, see [Importing files](#importing-files)):
   - `<link rel=preconnect>` opens a connection to its host, whatever the policy says and also
     when `rel` is set after the link was inserted (#149): `LinkPreconnect`,
     `LinkPreconnectEarlyHintsEnabled` and `LinkDNSPrefetchEnabled` are off.
+  - WebTransport would be a third way: it is on by default (macOS 26.6.2) and
+    `WebTransportEnabled` is off. `LinkPrefetchEnabled` and `SpeculationRulesPrefetchEnabled` are
+    off by default and are switched off too, in case a later WebKit turns them on. WebKit's
+    anchor DNS prefetching preference is off by default; `crates/vc-webkit/tests/switches.rs`
+    pins it in a fresh view (#178). Whether a page's own `x-dns-prefetch-control` meta turns it
+    back on in a frame no script reaches is still a hand check.
 
   On Windows the browser arguments above are to stop both. That no traffic leaves is still to be
   checked in a running app on Windows and Linux; the steps are in [hand-checks.md](hand-checks.md).
