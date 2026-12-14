@@ -3,8 +3,8 @@
 //! What the settings are, how old files are read and what is valid is decided in
 //! `vc_core::settings`. This module only moves the text between that and the disk.
 
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -12,13 +12,12 @@ use vc_core::error::ErrorKind;
 use vc_core::settings::Settings;
 
 use crate::error::CommandError;
+use crate::files;
 
 pub const SETTINGS_FILE: &str = "settings.json";
 /// Where a settings file goes that could not be read at all, so that the next save does not
 /// overwrite what may be a hand-edited file with one typing mistake.
 pub const INVALID_SETTINGS_FILE: &str = "settings.invalid.json";
-/// The unfinished copy of a save. It replaces the settings file only when completely written.
-const PART_FILE: &str = "settings.json.part";
 
 /// The settings of the running app, and the file behind them.
 pub struct SettingsStore {
@@ -115,26 +114,7 @@ fn load(dir: &Path) -> (Settings, Vec<String>) {
 
 fn save(dir: &Path, settings: &Settings) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let part = dir.join(PART_FILE);
-    // A save that was interrupted may have left one behind.
-    let _ = fs::remove_file(&part);
-    let written = write_new(&part, &settings.to_json())
-        .and_then(|()| fs::rename(&part, dir.join(SETTINGS_FILE)));
-    if written.is_err() {
-        // Nothing is left to remove after a successful rename.
-        let _ = fs::remove_file(&part);
-    }
-    written
-}
-
-/// Writes `text` to a file that must not exist yet, and waits until it is on the disk.
-fn write_new(file: &Path, text: &str) -> io::Result<()> {
-    // `create_new` refuses a link that appeared at this name, where a plain write would
-    // overwrite whatever the link points to.
-    let mut new = File::options().write(true).create_new(true).open(file)?;
-    new.write_all(text.as_bytes())?;
-    // Without this, a power cut after the rename can leave an empty settings file.
-    new.sync_all()
+    files::write_whole(&dir.join(SETTINGS_FILE), &settings.to_json())
 }
 
 #[cfg(test)]

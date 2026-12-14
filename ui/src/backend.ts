@@ -730,3 +730,154 @@ export async function onExports(handler: (event: ExportEvent) => void): Promise<
     throw toBackendError(error);
   }
 }
+
+/* Projects (`src-tauri/src/projects.rs`, `vc_core::project`) */
+
+/** The file a project edits, as it was when the project saw it. */
+export interface SourceRef {
+  path: string;
+  size: number;
+  /** Milliseconds since the Unix epoch. */
+  modifiedMs: number;
+}
+
+/** A stretch of the source, kept in the result or removed from it. Times are in seconds. */
+export interface Section {
+  start: number;
+  end: number;
+  kept: boolean;
+}
+
+/** A stretch of time, in seconds. */
+export interface TimeRange {
+  start: number;
+  end: number;
+}
+
+/** Where cuts may land: on keyframes (copied), or on any frame (edges encoded again). */
+export type Snap = "keyframe" | "exact_frame";
+
+/** A change to a tag of the result. `value: null` removes the tag. */
+export interface TagChange {
+  key: string;
+  value: string | null;
+}
+
+/** A source file plus everything that describes the result (`vc_core::project::Project`). */
+export interface Project {
+  source: SourceRef;
+  /** Sections that cover the whole source without gaps, in order. */
+  edits: { sections: Section[] };
+  chapters: Chapter[];
+  tags: TagChange[];
+  choices: Choices;
+  snap: Snap;
+}
+
+/** An edit of the project (`vc_core::project::Edit`). Times are seconds of the source. */
+export type ProjectEdit =
+  | { type: "split"; time: number }
+  | { type: "trim_start"; time: number }
+  | { type: "trim_end"; time: number }
+  | { type: "remove"; start: number; end: number }
+  | { type: "restore"; start: number; end: number }
+  | { type: "set_snap"; snap: Snap };
+
+/** The open project, as every project command returns it. */
+export interface ProjectState {
+  project: Project;
+  /** The project file, `null` until it is first saved. */
+  file: string | null;
+  dirty: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  /** The kept time, with kept neighbours joined. */
+  kept: TimeRange[];
+  /** The length of the result, in seconds. */
+  outputDuration: number;
+}
+
+/** Whether the source of an opened project is the file it was made from. */
+export type SourceState = "same" | "changed" | "missing";
+
+/** A project read from a file. Anything but `same` asks the user to locate the source. */
+export interface OpenedProject {
+  state: ProjectState;
+  source: SourceState;
+  warnings: string[];
+}
+
+/**
+ * Starts a project for the file at `path`. Resolves with `null` when the user kept the unsaved
+ * changes of the open project instead.
+ */
+export function newProject(path: string): Promise<ProjectState | null> {
+  return call<ProjectState | null>("project_new", { path });
+}
+
+/** The open project, `null` when there is none. */
+export function currentProject(): Promise<ProjectState | null> {
+  return call<ProjectState | null>("project_current");
+}
+
+/** Applies `edit` to the open project. */
+export function editProject(edit: ProjectEdit): Promise<ProjectState> {
+  return call<ProjectState>("project_edit", { edit });
+}
+
+export function undoProject(): Promise<ProjectState> {
+  return call<ProjectState>("project_undo");
+}
+
+export function redoProject(): Promise<ProjectState> {
+  return call<ProjectState>("project_redo");
+}
+
+/** Saves the open project, asking for a file the first time. `null` when the user cancelled. */
+export function saveProject(): Promise<ProjectState | null> {
+  return call<ProjectState | null>("project_save");
+}
+
+/** Saves the open project to a file the user names. `null` when they cancelled. */
+export function saveProjectAs(): Promise<ProjectState | null> {
+  return call<ProjectState | null>("project_save_as");
+}
+
+/** Opens a project file the user picks. `null` when they cancelled. */
+export function openProject(): Promise<OpenedProject | null> {
+  return call<OpenedProject | null>("project_open");
+}
+
+/** Opens the recent project at `index` of `recentProjects()`. `null` when the user cancelled. */
+export function openRecentProject(index: number): Promise<OpenedProject | null> {
+  return call<OpenedProject | null>("project_open_recent", { index });
+}
+
+/** The recent project files, the most recent first. */
+export function recentProjects(): Promise<string[]> {
+  return call<string[]>("project_recent");
+}
+
+/** Lets the user locate the moved or changed source of the open project. `null`: cancelled. */
+export function locateProjectSource(): Promise<ProjectState | null> {
+  return call<ProjectState | null>("project_locate_source");
+}
+
+/** A project item of the app menu (macOS only). */
+export type ProjectMenuAction = "open" | "save" | "save_as";
+
+/**
+ * Calls `handler` when the user chooses a project item of the app menu. Resolves with the
+ * function that ends the subscription.
+ */
+export async function onProjectMenu(
+  handler: (action: ProjectMenuAction) => void,
+): Promise<() => void> {
+  try {
+    // The event name is `PROJECT_MENU_EVENT` and the payloads are what `project_menu_action`
+    // returns, both in `src-tauri/src/lib.rs`.
+    return await listen<ProjectMenuAction>("menu://project", ({ payload }) => handler(payload));
+  } catch (error) {
+    throw toBackendError(error);
+  }
+}

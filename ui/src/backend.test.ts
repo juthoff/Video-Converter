@@ -118,6 +118,18 @@
  * Stopping a folder search (issue #115)
  * 52. `stopSearch` sends the search's id to `stop_search` and resolves; a failed stop rejects
  *     with the normalised error: arguments passed to `invoke`, resolution, rejection value.
+ *
+ * Projects (issue #27)
+ * 53. Each project wrapper sends its command and arguments (path, edit, index, or none) to
+ *     `invoke` and resolves with what the backend sent: arguments passed to `invoke`, resolved
+ *     value.
+ * 54. Those that open a dialog resolve with `null` when the user cancelled: resolved value.
+ * 55. A rejected project command rejects with the normalised error: rejection value.
+ * 56. `onProjectMenu` listens to `menu://project`, hands on the payload and resolves with Tauri's
+ *     unlisten function: event name passed to `listen`, actions the handler receives, resolved
+ *     value.
+ * 57. When the subscription fails, `onProjectMenu` rejects with a `BackendError`: rejection
+ *     value.
  */
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -131,7 +143,10 @@ import {
   type ExpandedPaths,
   type FfmpegStatus,
   type MediaInfo,
+  type OpenedProject,
   type PreviewSource,
+  type ProjectMenuAction,
+  type ProjectState,
   type ProxyEvent,
   type Settings,
   type ThumbnailEvent,
@@ -168,6 +183,18 @@ import {
   stopSearch,
   toBackendError,
   updateSettings,
+  currentProject,
+  editProject,
+  locateProjectSource,
+  newProject,
+  onProjectMenu,
+  openProject,
+  openRecentProject,
+  recentProjects,
+  redoProject,
+  saveProject,
+  saveProjectAs,
+  undoProject,
 } from "./backend";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -1145,5 +1172,121 @@ describe("onExports", () => {
       detail: null,
     });
     expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("project commands", () => {
+  const STATE: ProjectState = {
+    project: {
+      source: { path: FILM, size: 1234567, modifiedMs: 1700000000000 },
+      edits: {
+        sections: [
+          { start: 0, end: 2, kept: true },
+          { start: 2, end: 5, kept: false },
+          { start: 5, end: 10, kept: true },
+        ],
+      },
+      chapters: [],
+      tags: [],
+      choices: {},
+      snap: "keyframe",
+    },
+    file: "/Users/me/Projects/film.vcproj",
+    dirty: true,
+    canUndo: true,
+    canRedo: false,
+    kept: [
+      { start: 0, end: 2 },
+      { start: 5, end: 10 },
+    ],
+    outputDuration: 7,
+  };
+  const OPENED: OpenedProject = { state: STATE, source: "changed", warnings: ["newer"] };
+  const RECENT = ["/Users/me/Projects/film.vcproj", "/Users/me/Projects/other.vcproj"];
+
+  it.each<[string, () => Promise<unknown>, string, unknown, unknown]>([
+    ["newProject", () => newProject(FILM), "project_new", { path: FILM }, STATE],
+    ["currentProject", () => currentProject(), "project_current", undefined, STATE],
+    [
+      "editProject",
+      () => editProject({ type: "remove", start: 2, end: 5 }),
+      "project_edit",
+      { edit: { type: "remove", start: 2, end: 5 } },
+      STATE,
+    ],
+    ["undoProject", () => undoProject(), "project_undo", undefined, STATE],
+    ["redoProject", () => redoProject(), "project_redo", undefined, STATE],
+    ["saveProject", () => saveProject(), "project_save", undefined, STATE],
+    ["saveProjectAs", () => saveProjectAs(), "project_save_as", undefined, STATE],
+    ["openProject", () => openProject(), "project_open", undefined, OPENED],
+    ["openRecentProject", () => openRecentProject(1), "project_open_recent", { index: 1 }, OPENED],
+    ["recentProjects", () => recentProjects(), "project_recent", undefined, RECENT],
+    ["locateProjectSource", () => locateProjectSource(), "project_locate_source", undefined, STATE],
+  ])("%s sends %s and resolves with the backend's answer", async (_name, call, command, args, answer) => {
+    vi.mocked(invoke).mockResolvedValueOnce(answer);
+
+    await expect(call()).resolves.toEqual(answer);
+    expect(vi.mocked(invoke).mock.lastCall).toEqual([command, args]);
+  });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ["newProject", () => newProject(FILM)],
+    ["currentProject", () => currentProject()],
+    ["saveProject", () => saveProject()],
+    ["saveProjectAs", () => saveProjectAs()],
+    ["openProject", () => openProject()],
+    ["openRecentProject", () => openRecentProject(0)],
+    ["locateProjectSource", () => locateProjectSource()],
+  ])("%s resolves with null when the user cancelled or nothing is open", async (_name, call) => {
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+
+    await expect(call()).resolves.toBeNull();
+  });
+
+  it("rejects with the normalised error when a project command fails", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce("command project_save not found");
+
+    await expect(saveProject()).rejects.toEqual({
+      kind: "internal",
+      message: "command project_save not found",
+      detail: null,
+    });
+  });
+});
+
+describe("onProjectMenu", () => {
+  type TauriHandler = (event: { event: string; id: number; payload: unknown }) => void;
+
+  beforeEach(() => {
+    vi.mocked(listen).mockReset();
+  });
+
+  it("listens to menu://project, hands on the action and resolves with Tauri's unlisten", async () => {
+    const unlisten = vi.fn();
+    let tauriHandler: TauriHandler | undefined;
+    vi.mocked(listen).mockImplementationOnce(async (_event, handler) => {
+      tauriHandler = handler as unknown as TauriHandler;
+      return unlisten;
+    });
+    const received: ProjectMenuAction[] = [];
+
+    const stop = await onProjectMenu((action) => received.push(action));
+    for (const payload of ["open", "save", "save_as"]) {
+      tauriHandler?.({ event: "menu://project", id: 1, payload });
+    }
+
+    expect(vi.mocked(listen).mock.calls.map(([event]) => event)).toEqual(["menu://project"]);
+    expect(received).toEqual(["open", "save", "save_as"]);
+    expect(stop).toBe(unlisten);
+  });
+
+  it("rejects with a BackendError when the subscription fails", async () => {
+    vi.mocked(listen).mockRejectedValueOnce("event.listen not allowed");
+
+    await expect(onProjectMenu(() => undefined)).rejects.toEqual({
+      kind: "internal",
+      message: "event.listen not allowed",
+      detail: null,
+    });
   });
 });

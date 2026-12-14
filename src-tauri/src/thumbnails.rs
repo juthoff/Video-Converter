@@ -3,9 +3,7 @@
 //! The pictures are made on the preview worker (see `lib.rs`) and reach the UI as events
 //! that carry file paths; the UI loads the files through the `media` scheme (`media_scheme.rs`).
 
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 use vc_core::preview::{cache_key, source_stamp};
@@ -66,16 +64,9 @@ fn identify(
     source: &Path,
     name: impl Fn(&str, u64, u64) -> String,
 ) -> Result<String, CommandError> {
-    let file = fs::metadata(source)?;
-    let modified_ms = file
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        // A system without modification times still gets a key from path and size.
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        });
-    Ok(name(&source.to_string_lossy(), file.len(), modified_ms))
+    // A system without modification times still gets a key from path and size.
+    let (size, modified_ms) = crate::files::stamp(source)?;
+    Ok(name(&source.to_string_lossy(), size, modified_ms))
 }
 
 /// The thumbnails of `source`: from the cache when they are there, otherwise made now with
