@@ -831,18 +831,41 @@ fn start_exports(app: &tauri::App) {
             questions: Some(questions.inner()),
             ..Ffmpeg::from(&toolchain)
         };
-        let done = vc_ffmpeg::export::export(
-            ffmpeg,
-            Path::new(&job.source),
-            &work.media,
-            &work.plan,
-            &target,
-            cancel,
-            on_line,
-        )
-        .map_err(CommandError::from);
+        let source = Path::new(&job.source);
+        let done = (|| {
+            // A project that keeps everything is exported like the file: no keyframes needed,
+            // so a file without video exports too.
+            let cut_from = work
+                .project
+                .as_ref()
+                .filter(|project| !vc_core::cut::keeps_whole(project));
+            let cut = match cut_from {
+                Some(project) => {
+                    let cache = cache_dir(&runner)?;
+                    let ffprobe = &toolchain.ffprobe.path;
+                    let Some(keyframes) =
+                        keyframes::make(ffprobe, source, &work.media, &cache, cancel)?
+                    else {
+                        return Ok(None);
+                    };
+                    vc_core::cut::project_cut(project, &keyframes)?
+                }
+                None => None,
+            };
+            let exported = vc_ffmpeg::export::export(
+                ffmpeg,
+                source,
+                &work.media,
+                &work.plan,
+                cut.as_ref(),
+                &target,
+                cancel,
+                on_line,
+            )?;
+            Ok(exported.map(|exported| (exported, cut)))
+        })();
         match &done {
-            Ok(Some(exported)) if exported.instead_of.is_some() => {
+            Ok(Some((exported, _))) if exported.instead_of.is_some() => {
                 tracing::warn!("A hardware encoder failed; software did the export");
             }
             Ok(_) => {}
@@ -852,8 +875,11 @@ fn start_exports(app: &tauri::App) {
             }
         }
         done.map(|done| {
-            done.map(|exported| exports::Finished {
-                note: exported.note(),
+            done.map(|(exported, cut)| exports::Finished {
+                note: [exported.note(), cut.and_then(|cut| cut.note())]
+                    .into_iter()
+                    .flatten()
+                    .reduce(|first, second| format!("{first} {second}")),
                 warnings: exported.warnings,
                 path: exported.path,
             })
@@ -1081,8 +1107,13 @@ async fn add_export(
                 Some(picked) => (picked.clone(), true),
                 None => (suggested_target(&app, &source), false),
             };
+            let work = Work {
+                media,
+                plan,
+                project: None,
+            };
             app.state::<Exports>()
-                .enqueue(&source, &target, replace, Work { media, plan })
+                .enqueue(&source, &target, replace, work)
         })();
         // The user can still add the export with the name they picked.
         if let (Err(_), Some(picked)) = (&added, picked) {
@@ -1092,6 +1123,40 @@ async fn add_export(
     })
     .await?
     .inspect_err(warn_kind("An export could not be added"))
+}
+
+/// Adds the export of the open project to the queue and returns its job: the parts it keeps,
+/// with its choices, beside its source or into the folder from the settings, as `<name>.mp4`.
+///
+/// Nothing comes from the UI: the project is the one the backend holds, and its source is read
+/// and planned again here. Where the cuts land is worked out when the job runs.
+#[tauri::command]
+async fn add_project_export(app: tauri::AppHandle) -> Result<Job, CommandError> {
+    let Some(state) = app.state::<Projects>().current() else {
+        return Err(CommandError::new(
+            ErrorKind::InvalidArgument,
+            "There is no project to export.",
+        ));
+    };
+    // A copy: edits made after this do not change the export that is queued.
+    let project = state.project;
+    let source = project.source.path.clone();
+    // A project's source is chosen once it is found where the project says (`open_project`).
+    app.state::<ChosenPaths>()
+        .check(&source.to_string_lossy())?;
+    blocking("Adding the export", move || {
+        let (media, plan) = read_and_plan(&app, &source, &project.choices)?;
+        let target = suggested_target(&app, &source);
+        let work = Work {
+            media,
+            plan,
+            project: Some(project),
+        };
+        app.state::<Exports>()
+            .enqueue(&source, &target, false, work)
+    })
+    .await?
+    .inspect_err(warn_kind("A project export could not be added"))
 }
 
 /// Lets the user choose the folder that exports go to in the system's folder dialog, and stores
@@ -1793,6 +1858,7 @@ pub fn run() {
             cancel_thumbnails,
             request_keyframes,
             cancel_keyframes,
+            add_project_export,
             open_preview,
             cancel_preview,
             find_cover,

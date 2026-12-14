@@ -22,6 +22,7 @@ use serde::Serialize;
 use vc_core::error::ErrorKind;
 use vc_core::export::ExportPlan;
 use vc_core::media::MediaInfo;
+use vc_core::project::Project;
 use vc_core::queue::{free_name, Cancelled, Job, JobId, JobState, Queue};
 use vc_ffmpeg::job::CancelToken;
 use vc_ffmpeg::progress;
@@ -60,6 +61,19 @@ pub enum Event {
 pub struct Work {
     pub media: MediaInfo,
     pub plan: ExportPlan,
+    /// The project whose kept parts are exported; `None` for the whole file. Where the cuts
+    /// land is worked out when the job runs, once the keyframes are known.
+    pub project: Option<Project>,
+}
+
+impl Work {
+    /// How long the export is meant to be, in seconds, if known.
+    pub fn duration(&self) -> Option<f64> {
+        match &self.project {
+            Some(project) => Some(project.edits.output_duration()),
+            None => self.media.duration,
+        }
+    }
 }
 
 /// A job that has done its work.
@@ -622,7 +636,7 @@ impl Shared {
         } else if line.trim().starts_with("progress=") {
             // EXTERNAL: every block ends with `progress=continue` or `progress=end`, and the
             // speed comes after the time in it; so both are known only here.
-            let duration = work.media.duration;
+            let duration = work.duration();
             if let Some(time) = running.out_time {
                 running.progress.fraction = progress::fraction(time, duration);
                 running.progress.seconds_left =
@@ -737,6 +751,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn work_lasts_as_long_as_the_film_or_the_kept_parts_of_its_project() {
+        use vc_core::project::{Edit, SourceRef};
+
+        let whole = work(Class::Remux);
+        let source = SourceRef {
+            path: PathBuf::from("/videos/film.mkv"),
+            size: 1,
+            modified_ms: 1,
+        };
+        let project = Project::new(source, 100.0, Vec::new())
+            .and_then(|project| {
+                project.apply(&Edit::Remove {
+                    start: 10.0,
+                    end: 40.0,
+                })
+            })
+            .unwrap();
+        let cut = Work {
+            project: Some(project),
+            ..work(Class::Remux)
+        };
+
+        assert_eq!(whole.duration(), whole.media.duration);
+        assert_eq!(cut.duration(), Some(70.0));
+    }
+
     /// Work of the class: an MPEG-4 film is encoded, an H.264 one in Matroska copied.
     fn work(class: Class) -> Work {
         let video = match class {
@@ -767,7 +808,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.class, class);
-        Work { media, plan }
+        Work {
+            media,
+            plan,
+            project: None,
+        }
     }
 
     /// What a run of the test does.

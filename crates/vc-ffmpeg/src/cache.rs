@@ -82,13 +82,49 @@ pub(crate) fn read_text(path: &Path) -> Option<String> {
     read_text_within(path, MAX_TEXT_BYTES)
 }
 
-/// [`read_text`] for a file that may be longer: at most `max` bytes of it.
+/// [`read_text`] for a file that may be longer: at most `max` bytes. A longer file gives nothing,
+/// since its cut-off last line would read as something it is not.
 pub(crate) fn read_text_within(path: &Path, max: u64) -> Option<String> {
     if !is_file(path) {
         return None;
     }
     let mut text = String::new();
     let file = File::open(path).ok()?;
-    file.take(max).read_to_string(&mut text).ok()?;
-    Some(text)
+    file.take(max.saturating_add(1))
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= max).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Scenarios and the attributes they check:
+    //!
+    //! `read_text_within`
+    //! 1. A file of exactly `max` bytes is read whole: the returned text.
+    //! 2. A file one byte longer than `max` gives nothing: `None`.
+
+    use super::*;
+
+    /// A folder with the file `text.txt`, which holds `bytes` letters.
+    fn file_of(bytes: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("text.txt");
+        fs::write(&path, "a".repeat(bytes)).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_file_of_exactly_the_most_is_read_whole() {
+        let (_dir, path) = file_of(16);
+
+        assert_eq!(read_text_within(&path, 16), Some("a".repeat(16)));
+    }
+
+    #[test]
+    fn a_file_one_byte_longer_than_the_most_gives_nothing() {
+        let (_dir, path) = file_of(17);
+
+        assert_eq!(read_text_within(&path, 16), None);
+    }
 }
