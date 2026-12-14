@@ -998,6 +998,9 @@ mod tests {
                 color_primaries: None,
                 color_space: None,
                 cover_art: false,
+                level: None,
+                field_order: None,
+                variable_frame_rate: false,
             }),
             ..stream(index, StreamKind::Video, codec)
         }

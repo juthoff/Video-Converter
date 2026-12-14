@@ -19,6 +19,8 @@
 //! 8. An MP4 that FFmpeg encrypted (CENC, AES-CTR) has its video and audio flagged, though
 //!    ffprobe names their plain codecs, and the plain MP4 clip has nothing flagged: `kind`,
 //!    `codec` and `encrypted` of every stream.
+//! 9. The clip for cutting (x264, progressive, 25 fps) reports what a smart cut must match: a
+//!    positive `level`, `field_order` `progressive`, `variable_frame_rate` false.
 
 use std::fs;
 use std::path::Path;
@@ -252,6 +254,23 @@ fn a_relative_path_is_an_invalid_argument() {
     let error = try_probe(Path::new("film.mp4")).expect_err("a relative path is refused");
 
     assert_eq!(error.kind(), ErrorKind::InvalidArgument, "{error:?}");
+}
+
+#[test]
+fn the_clip_for_cutting_reports_its_level_field_order_and_steady_frame_rate() {
+    let info = probed(&vc_testkit::clip(Clip::Mp4Gop));
+
+    let video = info
+        .main_video()
+        .and_then(|stream| stream.video.as_ref())
+        .expect("a video stream");
+    assert!(
+        video.level.is_some_and(|level| level > 0),
+        "level {:?}",
+        video.level
+    );
+    assert_eq!(video.field_order.as_deref(), Some("progressive"));
+    assert!(!video.variable_frame_rate, "{video:?}");
 }
 
 /// Writes a one-second MP4 with H.264 video and AAC audio, both encrypted with a fixed test

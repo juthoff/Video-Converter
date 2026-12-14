@@ -165,6 +165,8 @@ struct RawStream {
     codec_type: Option<Value>,
     codec_name: Option<Value>,
     profile: Option<Value>,
+    level: Option<Value>,
+    field_order: Option<Value>,
     codec_tag_string: Option<Value>,
     start_time: Option<Value>,
     duration: Option<Value>,
@@ -249,16 +251,20 @@ const FRAME_RATE_TOLERANCE: f64 = 0.02;
 /// agrees with it, and the average otherwise.
 fn frame_rate(average: Option<Rational>, nominal: Option<Rational>) -> Option<Rational> {
     match (average, nominal) {
-        (Some(average), Some(nominal)) => {
-            let difference = (average.as_f64() - nominal.as_f64()).abs();
-            if difference <= nominal.as_f64() * FRAME_RATE_TOLERANCE {
-                Some(nominal)
-            } else {
-                Some(average)
-            }
-        }
+        (Some(average), Some(nominal)) if !differs(average, nominal) => Some(nominal),
         (average, nominal) => average.or(nominal),
     }
+}
+
+/// Whether `average` is further from `nominal` than [`FRAME_RATE_TOLERANCE`] lets pass.
+fn differs(average: Rational, nominal: Rational) -> bool {
+    (average.as_f64() - nominal.as_f64()).abs() > nominal.as_f64() * FRAME_RATE_TOLERANCE
+}
+
+/// Whether the frames come at no steady rate: the average is further from the nominal rate than
+/// [`frame_rate`] lets pass. Unknown when either is missing, which counts as steady.
+fn varies(average: Option<Rational>, nominal: Option<Rational>) -> bool {
+    matches!((average, nominal), (Some(average), Some(nominal)) if differs(average, nominal))
 }
 
 fn stream_kind(codec_type: Option<&Value>) -> StreamKind {
@@ -308,6 +314,15 @@ fn stream_from_raw(raw: RawStream, position: usize) -> Stream {
             color_primaries: text(raw.color_primaries.as_ref()),
             color_space: text(raw.color_space.as_ref()),
             cover_art,
+            // ffprobe prints -99 (FFmpeg's `AV_LEVEL_UNKNOWN`) where the stream says no level.
+            level: whole::<i32>(raw.level.as_ref()).filter(|level| *level > 0),
+            // `unknown` becomes none, which `vc_core::smart_cut` lets pass as progressive.
+            field_order: text(raw.field_order.as_ref()).filter(|order| order != "unknown"),
+            // A coarse test: a varying stream whose average stays within the tolerance passes.
+            variable_frame_rate: varies(
+                rational(raw.avg_frame_rate.as_ref()),
+                rational(raw.r_frame_rate.as_ref()),
+            ),
         }
     });
     let audio = (kind == StreamKind::Audio).then(|| AudioProps {
@@ -882,6 +897,16 @@ mod tests {
     //!     number of streams, `encrypted` of the first two.
     //! 46. Transfer, primaries and matrix of a video are read by ffprobe's names, and a matrix
     //!     ffprobe does not name is none: `color_transfer`, `color_primaries`, `color_space`.
+    //! 54. A video's codec level is read as ffprobe's number, and ffprobe's `-99` (unknown) or a
+    //!     missing level is none: `level`. The samples' levels are read too (scenarios 5, 6).
+    //! 55. A video's field order is read by ffprobe's word, and `unknown` or a missing one is
+    //!     none: `field_order`.
+    //! 56. A video whose average frame rate is more than 2 % off its nominal rate has a varying
+    //!     frame rate; within 2 %, or with either rate unknown, it does not:
+    //!     `variable_frame_rate`.
+    //! 57. Exactly 2 % off either way is steady and just over is varying, and a video varies
+    //!     exactly when its average rate, not the nominal one, is its frame rate:
+    //!     `variable_frame_rate`, `frame_rate`.
 
     use super::*;
     use crate::error::FfmpegError;
@@ -1014,6 +1039,9 @@ mod tests {
                         color_primaries: None,
                         color_space: None,
                         cover_art: false,
+                        level: Some(12),
+                        field_order: some("progressive"),
+                        variable_frame_rate: false,
                     }),
                     audio: None,
                 },
@@ -1174,6 +1202,9 @@ mod tests {
                     color_primaries: None,
                     color_space: None,
                     cover_art: false,
+                    level: Some(60),
+                    field_order: some("progressive"),
+                    variable_frame_rate: false,
                 }),
                 audio: None,
             }
@@ -1417,6 +1448,9 @@ mod tests {
                     color_primaries: None,
                     color_space: None,
                     cover_art: false,
+                    level: None,
+                    field_order: None,
+                    variable_frame_rate: false,
                 }),
                 audio: None,
             }
@@ -1598,6 +1632,105 @@ mod tests {
                 frame_rate_of(&info),
                 expected,
                 "avg {average:?}, r {nominal:?}"
+            );
+        }
+    }
+
+    fn video_of(info: &MediaInfo) -> &VideoProps {
+        stream(info, 0)
+            .video
+            .as_ref()
+            .unwrap_or_else(|| panic!("no video in {info:?}"))
+    }
+
+    #[test]
+    fn the_codec_level_is_read_and_ffprobes_unknown_is_none() {
+        for (fields, expected) in [
+            (r#", "level": 41"#, Some(41)),
+            (r#", "level": 120"#, Some(120)),
+            (r#", "level": -99"#, None),
+            ("", None),
+        ] {
+            let info = parsed(&single_video(fields));
+
+            assert_eq!(video_of(&info).level, expected, "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn the_field_order_is_read_and_unknown_is_none() {
+        for (fields, expected) in [
+            (r#", "field_order": "progressive""#, some("progressive")),
+            (r#", "field_order": "tt""#, some("tt")),
+            (r#", "field_order": "bb""#, some("bb")),
+            (r#", "field_order": "unknown""#, None),
+            ("", None),
+        ] {
+            let info = parsed(&single_video(fields));
+
+            assert_eq!(video_of(&info).field_order, expected, "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn a_frame_rate_more_than_2_percent_off_the_nominal_one_is_variable() {
+        // (avg_frame_rate, r_frame_rate, variable); None leaves the field out.
+        let cases: [(Option<&str>, Option<&str>, bool); 9] = [
+            (Some("25/1"), Some("25/1"), false),
+            // A fragmented 25 fps MP4, 1.2 % under: the same rate, measured imprecisely.
+            (Some("320000/12949"), Some("25/1"), false),
+            // 23.976 against 29.97: 20 % apart.
+            (Some("24000/1001"), Some("30000/1001"), true),
+            (Some("24/1"), Some("60/1"), true),
+            // Just over 2 %.
+            (Some("2449/100"), Some("25/1"), true),
+            (None, Some("25/1"), false),
+            (Some("25/1"), None, false),
+            (Some("0/0"), Some("30000/1001"), false),
+            (None, None, false),
+        ];
+        for (average, nominal, expected) in cases {
+            let field = |name: &str, value: Option<&str>| {
+                value.map_or(String::new(), |value| format!(r#", "{name}": "{value}""#))
+            };
+            let json = single_video(&format!(
+                "{}{}",
+                field("avg_frame_rate", average),
+                field("r_frame_rate", nominal)
+            ));
+
+            let info = parsed(&json);
+
+            assert_eq!(
+                video_of(&info).variable_frame_rate,
+                expected,
+                "avg {average:?}, r {nominal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_video_varies_exactly_when_its_average_rate_is_used() {
+        let rate = |num, den| Some(Rational { num, den });
+        // (avg_frame_rate, expected frame_rate, variable) against an r_frame_rate of 25/1.
+        let cases = [
+            ("49/2", rate(25, 1), false),
+            ("51/2", rate(25, 1), false),
+            ("2449/100", rate(2449, 100), true),
+            ("2551/100", rate(2551, 100), true),
+        ];
+        for (average, expected_rate, expected_variable) in cases {
+            let json = single_video(&format!(
+                r#", "avg_frame_rate": "{average}", "r_frame_rate": "25/1""#
+            ));
+
+            let info = parsed(&json);
+
+            let video = video_of(&info);
+            assert_eq!(video.frame_rate, expected_rate, "avg {average}");
+            assert_eq!(
+                video.variable_frame_rate, expected_variable,
+                "avg {average}"
             );
         }
     }
