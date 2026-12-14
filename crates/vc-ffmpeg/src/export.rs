@@ -874,9 +874,6 @@ mod tests {
             dispositions: vec!["attached_pic".to_owned()],
             video: Some(VideoProps {
                 cover_art: true,
-                level: None,
-                field_order: None,
-                variable_frame_rate: false,
                 ..props()
             }),
             ..stream(index, StreamKind::Video, "mjpeg")

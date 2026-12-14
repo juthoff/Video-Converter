@@ -118,16 +118,14 @@ pub fn copy_cut(kept: &[Range], keyframes: &[f64]) -> Result<CutPlan, CoreError>
 
 /// The plan of `pieces`, with their length and how much of it is encoded.
 fn plan_of(pieces: Vec<Piece>, landings: Vec<Landing>) -> CutPlan {
-    let length = |how: Option<How>| -> f64 {
-        pieces
-            .iter()
-            .filter(|piece| how.is_none_or(|how| piece.how == how))
-            .map(|piece| piece.end - piece.start)
-            .sum()
-    };
+    let length = |piece: &Piece| piece.end - piece.start;
     CutPlan {
-        output_duration: length(None),
-        encoded_seconds: length(Some(How::Encode)),
+        output_duration: pieces.iter().map(length).sum(),
+        encoded_seconds: pieces
+            .iter()
+            .filter(|piece| piece.how == How::Encode)
+            .map(length)
+            .sum(),
         pieces,
         landings,
     }
@@ -150,8 +148,8 @@ fn check_kept(kept: &[Range]) -> Result<(), CoreError> {
         ));
     }
     // INVARIANT: each range is longer than nothing and starts at or after the end of the one
-    // before (`EditList::kept_ranges` gives them so). Otherwise a joined range could land after
-    // where it was planned.
+    // before (`EditList::kept_ranges` gives them so). Otherwise copy_cut could land a joined
+    // range late, and exact_cut would take frames twice or out of order.
     let ordered = kept.iter().all(|range| range.end > range.start)
         && kept.windows(2).all(|pair| pair[1].start >= pair[0].end);
     if !ordered {
@@ -175,9 +173,13 @@ pub fn exact_cut(kept: &[Range], keyframes: &[f64], duration: f64) -> Result<Cut
     let mut pieces = Vec::new();
     for range in kept {
         let (start, end) = (range.start, range.end);
+        // A keyframe just before `start` (within SAME_TIME) counts, so the start is on it; one at
+        // `end` does not: it starts nothing this range keeps.
         let inside = |k: &&f64| **k > start - SAME_TIME && **k < end - SAME_TIME;
         let mut own: Vec<Piece> = Vec::new();
         let mut add = |piece_start: f64, piece_end: f64, how: How| {
+            // Also drops the negative head left when `first` lies just before `start`
+            // (see `inside`).
             if piece_end - piece_start < SAME_TIME {
                 return;
             }
@@ -193,6 +195,9 @@ pub fn exact_cut(kept: &[Range], keyframes: &[f64], duration: f64) -> Result<Cut
                 }),
             }
         };
+        // INVARIANT: `keyframes` is sorted ascending (vc-ffmpeg's keyframe list is), so these
+        // are the first and last keyframe inside the range.
+        // Each scan is linear, which is fine for a film's few thousand keyframes.
         match (
             keyframes.iter().find(inside),
             keyframes.iter().rev().find(inside),
@@ -201,6 +206,7 @@ pub fn exact_cut(kept: &[Range], keyframes: &[f64], duration: f64) -> Result<Cut
                 add(start, first, How::Encode);
                 // A copy can end anywhere a decoder needs nothing after: on a keyframe, or at
                 // the end of the file. Otherwise the frames from the last keyframe are encoded.
+                // `duration` is trusted as given: one too short copies tails between keyframes.
                 if end > duration - SAME_TIME || on_keyframe(end) {
                     add(first, end, How::Copy);
                 } else {
@@ -275,6 +281,13 @@ mod tests {
     //! 16. On a 2 h film with a keyframe every 2 s, under 5 % of the export is encoded and every
     //!     copied piece starts on a keyframe: `encoded_seconds` / `output_duration`, `start` of
     //!     each copied piece, `output_duration`.
+    //! 17. A range start less than `SAME_TIME` after or before a keyframe counts as on it: no
+    //!     encoded head, the copy starts on the keyframe, the landing stays as planned: `pieces`,
+    //!     `landings`, `encoded_seconds`.
+    //! 18. A range end less than `SAME_TIME` from a keyframe, either side, or before the
+    //!     source's duration counts as on it: no encoded tail; one further away is encoded:
+    //!     `pieces`, `encoded_seconds`.
+    //! 19. An encoded piece serialises with `how` as `"encode"`: JSON values.
 
     use super::*;
     use crate::project::{Edit, SourceRef, SAME_TIME};
@@ -516,6 +529,46 @@ mod tests {
         assert_eq!(plan.landings, [landing(1.2, 1.2), landing(1.5, 1.5)]);
     }
 
+    /// Half of `SAME_TIME`: a time this far from another counts as the same.
+    const NEAR: f64 = SAME_TIME / 2.0;
+
+    #[test]
+    fn a_start_within_same_time_of_a_keyframe_counts_as_on_it() {
+        for start in [2.0 + NEAR, 2.0 - NEAR] {
+            let plan = exact_cut(&[range(start, 4.2)], &EVERY_SECOND, SIX).unwrap();
+
+            assert_eq!(
+                plan.pieces,
+                [copy(2.0, 4.0), encode(4.0, 4.2)],
+                "start {start}"
+            );
+            assert_eq!(plan.landings, [landing(start, start)], "start {start}");
+            assert_close(plan.encoded_seconds, 0.2, &format!("start {start}"));
+        }
+    }
+
+    #[test]
+    fn an_end_within_same_time_of_a_keyframe_or_the_source_end_counts_as_on_it() {
+        for end in [4.0 + NEAR, 4.0 - NEAR, SIX - NEAR] {
+            let plan = exact_cut(&[range(1.5, end)], &EVERY_SECOND, SIX).unwrap();
+
+            assert_eq!(plan.pieces, [encode(1.5, 2.0), copy(2.0, end)], "end {end}");
+            assert_close(plan.encoded_seconds, 0.5, &format!("end {end}"));
+        }
+    }
+
+    #[test]
+    fn an_end_further_than_same_time_from_the_source_end_has_an_encoded_tail() {
+        let end = SIX - 2.0 * SAME_TIME;
+
+        let plan = exact_cut(&[range(1.5, end)], &EVERY_SECOND, SIX).unwrap();
+
+        assert_eq!(
+            plan.pieces,
+            [encode(1.5, 2.0), copy(2.0, 5.0), encode(5.0, end)]
+        );
+    }
+
     #[test]
     fn an_exact_cut_refuses_what_a_copy_cut_refuses() {
         assert_invalid(exact_cut(&[], &EVERY_SECOND, SIX), "no ranges");
@@ -660,5 +713,18 @@ mod tests {
                 "encodedSeconds": 0.0,
             })
         );
+    }
+
+    #[test]
+    fn an_encoded_piece_serialises_with_how_encode() {
+        let plan = exact_cut(&[range(1.5, 2.5)], &EVERY_SECOND, SIX).unwrap();
+
+        let value = serde_json::to_value(&plan).unwrap();
+
+        assert_eq!(
+            value["pieces"],
+            json!([{"start": 1.5, "end": 2.5, "how": "encode"}])
+        );
+        assert_eq!(value["encodedSeconds"], json!(1.0));
     }
 }

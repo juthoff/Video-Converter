@@ -251,27 +251,20 @@ const FRAME_RATE_TOLERANCE: f64 = 0.02;
 /// agrees with it, and the average otherwise.
 fn frame_rate(average: Option<Rational>, nominal: Option<Rational>) -> Option<Rational> {
     match (average, nominal) {
-        (Some(average), Some(nominal)) => {
-            let difference = (average.as_f64() - nominal.as_f64()).abs();
-            if difference <= nominal.as_f64() * FRAME_RATE_TOLERANCE {
-                Some(nominal)
-            } else {
-                Some(average)
-            }
-        }
+        (Some(average), Some(nominal)) if !differs(average, nominal) => Some(nominal),
         (average, nominal) => average.or(nominal),
     }
+}
+
+/// Whether `average` is further from `nominal` than [`FRAME_RATE_TOLERANCE`] lets pass.
+fn differs(average: Rational, nominal: Rational) -> bool {
+    (average.as_f64() - nominal.as_f64()).abs() > nominal.as_f64() * FRAME_RATE_TOLERANCE
 }
 
 /// Whether the frames come at no steady rate: the average is further from the nominal rate than
 /// [`frame_rate`] lets pass. Unknown when either is missing, which counts as steady.
 fn varies(average: Option<Rational>, nominal: Option<Rational>) -> bool {
-    match (average, nominal) {
-        (Some(average), Some(nominal)) => {
-            (average.as_f64() - nominal.as_f64()).abs() > nominal.as_f64() * FRAME_RATE_TOLERANCE
-        }
-        _ => false,
-    }
+    matches!((average, nominal), (Some(average), Some(nominal)) if differs(average, nominal))
 }
 
 fn stream_kind(codec_type: Option<&Value>) -> StreamKind {
@@ -321,9 +314,11 @@ fn stream_from_raw(raw: RawStream, position: usize) -> Stream {
             color_primaries: text(raw.color_primaries.as_ref()),
             color_space: text(raw.color_space.as_ref()),
             cover_art,
-            // ffprobe prints -99 where the stream says no level.
+            // ffprobe prints -99 (FFmpeg's `AV_LEVEL_UNKNOWN`) where the stream says no level.
             level: whole::<i32>(raw.level.as_ref()).filter(|level| *level > 0),
+            // `unknown` becomes none, which `vc_core::smart_cut` lets pass as progressive.
             field_order: text(raw.field_order.as_ref()).filter(|order| order != "unknown"),
+            // A coarse test: a varying stream whose average stays within the tolerance passes.
             variable_frame_rate: varies(
                 rational(raw.avg_frame_rate.as_ref()),
                 rational(raw.r_frame_rate.as_ref()),
@@ -909,6 +904,9 @@ mod tests {
     //! 56. A video whose average frame rate is more than 2 % off its nominal rate has a varying
     //!     frame rate; within 2 %, or with either rate unknown, it does not:
     //!     `variable_frame_rate`.
+    //! 57. Exactly 2 % off either way is steady and just over is varying, and a video varies
+    //!     exactly when its average rate, not the nominal one, is its frame rate:
+    //!     `variable_frame_rate`, `frame_rate`.
 
     use super::*;
     use crate::error::FfmpegError;
@@ -1707,6 +1705,32 @@ mod tests {
                 video_of(&info).variable_frame_rate,
                 expected,
                 "avg {average:?}, r {nominal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_video_varies_exactly_when_its_average_rate_is_used() {
+        let rate = |num, den| Some(Rational { num, den });
+        // (avg_frame_rate, expected frame_rate, variable) against an r_frame_rate of 25/1.
+        let cases = [
+            ("49/2", rate(25, 1), false),
+            ("51/2", rate(25, 1), false),
+            ("2449/100", rate(2449, 100), true),
+            ("2551/100", rate(2551, 100), true),
+        ];
+        for (average, expected_rate, expected_variable) in cases {
+            let json = single_video(&format!(
+                r#", "avg_frame_rate": "{average}", "r_frame_rate": "25/1""#
+            ));
+
+            let info = parsed(&json);
+
+            let video = video_of(&info);
+            assert_eq!(video.frame_rate, expected_rate, "avg {average}");
+            assert_eq!(
+                video.variable_frame_rate, expected_variable,
+                "avg {average}"
             );
         }
     }

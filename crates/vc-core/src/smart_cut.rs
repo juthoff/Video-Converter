@@ -47,6 +47,8 @@ pub fn smart_encode(video: &Stream, capabilities: &Capabilities) -> Result<Smart
     if props.is_hdr() {
         return refuse("HDR video cannot be cut at any frame yet.");
     }
+    // A missing field order passes as progressive; vc-ffmpeg's probe also turns ffprobe's
+    // `unknown` into none, so an unknown scan is cut as progressive.
     if matches!(props.field_order.as_deref(), Some(order) if order != "progressive") {
         return refuse("Interlaced video cannot be cut at any frame.");
     }
@@ -64,6 +66,7 @@ pub fn smart_encode(video: &Stream, capabilities: &Capabilities) -> Result<Smart
         }
     };
     let profile = match (encoder, video.profile.as_deref(), ten_bit) {
+        // x264's `baseline` is Constrained Baseline, which decodes wherever Baseline does.
         (Encoder::Libx264, Some("Baseline" | "Constrained Baseline"), false) => "baseline",
         (Encoder::Libx264, Some("Main"), false) => "main",
         (Encoder::Libx264, Some("High"), false) => "high",
@@ -81,7 +84,9 @@ pub fn smart_encode(video: &Stream, capabilities: &Capabilities) -> Result<Smart
     let Some(level) = props.level else {
         return refuse("The video does not say its level, which the edges of a cut must match.");
     };
-    // H.264 counts tenths (41 is 4.1), HEVC thirtieths (123 is 4.1).
+    // ffprobe prints level_idc: H.264 counts tenths (41 is 4.1, H.264 Table A-1), HEVC
+    // thirtieths (123 is 4.1, H.265 A.4).
+    // Not checked against the levels the specs define: H.264's 1b (ffprobe's 9) becomes `0.9`.
     let (major, minor) = (level / level_unit, level % level_unit / (level_unit / 10));
     let level = if minor == 0 && encoder == Encoder::Libx265 {
         major.to_string()
@@ -110,6 +115,13 @@ mod tests {
     //!    without x265, an unknown or missing profile, a missing level, a 4:2:2 or 4:4:4 pixel
     //!    format, a profile that does not fit the pixel format, a varying frame rate, interlaced
     //!    video, a codec other than H.264 and HEVC, HDR: `Err` text (a keyword, a full stop).
+    //! 5. A stream without video properties is refused, before its codec is looked at: `Err`
+    //!    text.
+    //! 6. A missing codec, profile or pixel format is named "unknown" in a sentence that ends in
+    //!    a full stop and says the whole film is encoded: `Err` text.
+    //! 7. A stream with several problems is refused for the first in a fixed order: codec,
+    //!    x265, HDR, interlaced, frame rate, pixel format, profile, level. Pinned as the code
+    //!    checks today: `Err` text of each step as the problems are removed one by one.
 
     use super::*;
     use crate::media::{Stream, StreamKind, VideoProps};
@@ -362,5 +374,87 @@ mod tests {
         });
 
         assert_refused(&hdr, &with_x265(), &["HDR"]);
+    }
+
+    #[test]
+    fn a_stream_without_video_properties_is_refused_before_its_codec() {
+        let no_props = Stream {
+            video: None,
+            ..video("mpeg4", None, None, "yuv422p")
+        };
+
+        assert_eq!(
+            smart_encode(&no_props, &with_x265()),
+            Err("The film has no video to cut. So the whole film is encoded.".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_missing_codec_profile_or_pixel_format_is_named_unknown_in_a_full_sentence() {
+        let no_codec = Stream {
+            codec: None,
+            ..h264("High", "yuv420p")
+        };
+        let no_profile = video("h264", None, Some(41), "yuv420p");
+        let no_pixel_format = with(h264("High", "yuv420p"), |video| video.pixel_format = None);
+
+        for (stream, keyword) in [
+            (no_codec, "codec is unknown."),
+            (no_profile, "profile unknown"),
+            (no_pixel_format, "pixel format unknown"),
+        ] {
+            let reason = smart_encode(&stream, &with_x265()).expect_err(keyword);
+
+            assert!(reason.contains(keyword), "{reason:?} lacks {keyword:?}");
+            assert!(
+                reason.ends_with(" So the whole film is encoded."),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_with_several_problems_is_refused_for_the_first_in_a_fixed_order() {
+        // Every problem at once: a codec other than H.264/HEVC, then, as HEVC, no x265, HDR,
+        // interlaced, a varying rate, 4:2:2, a profile that does not fit, no level.
+        let all = with(video("mpeg4", Some("Main 10"), None, "yuv422p"), |video| {
+            video.color_transfer = Some("smpte2084".to_owned());
+            video.field_order = Some("tt".to_owned());
+            video.variable_frame_rate = true;
+        });
+        let as_hevc = Stream {
+            codec: Some("hevc".to_owned()),
+            ..all.clone()
+        };
+        let sdr = with(as_hevc.clone(), |video| video.color_transfer = None);
+        let progressive = with(sdr.clone(), |video| {
+            video.field_order = Some("progressive".to_owned());
+        });
+        let steady = with(progressive.clone(), |video| {
+            video.variable_frame_rate = false;
+        });
+        let four_two_zero = with(steady.clone(), |video| {
+            video.pixel_format = Some("yuv420p".to_owned());
+        });
+        let main = Stream {
+            profile: Some("Main".to_owned()),
+            ..four_two_zero.clone()
+        };
+
+        let steps = [
+            (&all, with_x265(), "codec is mpeg4"),
+            (&as_hevc, software_only(), "x265"),
+            (&as_hevc, with_x265(), "HDR"),
+            (&sdr, with_x265(), "Interlaced"),
+            (&progressive, with_x265(), "frame rate"),
+            (&steady, with_x265(), "pixel format yuv422p"),
+            (&four_two_zero, with_x265(), "profile Main 10"),
+            (&main, with_x265(), "level"),
+        ];
+        for (stream, capabilities, keyword) in steps {
+            let reason = smart_encode(stream, &capabilities).expect_err(keyword);
+
+            assert!(reason.contains(keyword), "{reason:?} lacks {keyword:?}");
+        }
     }
 }
