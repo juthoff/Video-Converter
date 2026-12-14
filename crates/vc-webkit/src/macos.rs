@@ -70,7 +70,7 @@ pub fn switch_off<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri:
             tracing::error!(key, "A WebKit feature the app turns off is still on");
         }
         if still_on.is_empty() {
-            tracing::info!("WebKit's WebRTC and connection-hint features are off");
+            tracing::info!("Every WebKit feature the app turns off is off");
         }
     })
 }

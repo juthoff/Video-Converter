@@ -1,4 +1,4 @@
-//! WebKit's own feature switches, measured in a live `WKWebView` (#148, #149).
+//! WebKit's own feature switches, measured in a live `WKWebView` (#148, #149, #178).
 //!
 //! Scenarios and the attributes they check:
 //! 1. This WebKit has every key of `SWITCHED_OFF`: `is_enabled(&view, key)` is `Some(_)` for each,
@@ -13,7 +13,12 @@
 //!    empty list, and `is_enabled(&view, key)` is still `Some(false)` for each key.
 //! 6. The switch is per view, not global: in a second view, created afterwards with its own new
 //!    configuration, `is_enabled(&other, key)` is what the first view read before switching
-//!    (WebKit's default; `Some(true)` for each on macOS 26.6).
+//!    (WebKit's default; measured on macOS 26.6.2: `Some(true)` for the WebRTC and preconnect keys
+//!    and `WebTransportEnabled`, `Some(false)` for `LinkPrefetchEnabled` and
+//!    `SpeculationRulesPrefetchEnabled`).
+//! 7. Anchor DNS prefetching, a private preference and not a `_features` key, is off by default:
+//!    in a fresh view whose preferences respond to `_dnsPrefetchingEnabled`, that getter returns
+//!    `false`. A WebKit without the getter is reported and skipped.
 //!
 //! `switch_off`, the Tauri glue, needs a live Tauri window and is not tested here; it only hands
 //! the window's `WKWebView` to `switch_off_features` and logs what that returns.
@@ -27,7 +32,8 @@
 #[cfg(target_os = "macos")]
 fn main() {
     use objc2::rc::Retained;
-    use objc2::{MainThreadMarker, MainThreadOnly};
+    use objc2::runtime::NSObjectProtocol;
+    use objc2::{msg_send, sel, MainThreadMarker, MainThreadOnly};
     use objc2_foundation::NSRect;
     use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
     use vc_webkit::{is_enabled, switch_off_features, SWITCHED_OFF};
@@ -111,6 +117,23 @@ fn main() {
             "switching one view must leave {key} as WebKit's default in a view with its own new \
              configuration"
         );
+    }
+
+    let fresh = new_view(mtm);
+    // SAFETY: on the main thread; both getters are plain properties of a valid view and its
+    // configuration.
+    let preferences = unsafe { fresh.configuration().preferences() };
+    if preferences.respondsToSelector(sel!(_dnsPrefetchingEnabled)) {
+        // SAFETY: the preferences respond to `_dnsPrefetchingEnabled`, a BOOL getter without
+        // arguments, called on the main thread.
+        let dns_prefetching: bool = unsafe { msg_send![&*preferences, _dnsPrefetchingEnabled] };
+        println!("7. anchor DNS prefetching is {dns_prefetching}");
+        assert!(
+            !dns_prefetching,
+            "anchor DNS prefetching (_dnsPrefetchingEnabled) must be off in a fresh view"
+        );
+    } else {
+        println!("7. anchor DNS prefetching: this WebKit has no _dnsPrefetchingEnabled, skipped");
     }
 
     println!("switches: all checks passed");

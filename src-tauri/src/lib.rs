@@ -1295,7 +1295,8 @@ fn open_window(app: &tauri::App) -> tauri::Result<()> {
     #[cfg(target_os = "linux")]
     note_page_drags(&window, app.state::<PageDrag>().inner().clone())?;
     // What the script cannot close on macOS: a frame that has not loaded yet still has WebRTC,
-    // and `preconnect` hints still connect. WebKit's own switches turn both off.
+    // and `preconnect` hints still connect. WebKit's own switches turn both off, and WebTransport
+    // and the prefetch hints with them (#178).
     #[cfg(target_os = "macos")]
     vc_webkit::switch_off(&window)?;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

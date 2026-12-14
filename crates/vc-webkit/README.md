@@ -2,7 +2,8 @@
 
 The one crate of the workspace that may use `unsafe` ([ADR 0010](../../docs/decisions/0010-webkit-switches-with-unsafe.md)).
 It turns off WebKit's own features the app never uses but a page could misuse to send data out:
-WebRTC and `preconnect`-like hints (#148, #149). It does this through WebKit's private
+WebRTC and `preconnect`-like hints (#148, #149), then `<link rel=prefetch>`, speculation rules and
+WebTransport (#178). It does this through WebKit's private
 `WKPreferences` API, on macOS only.
 
 What belongs here: only code that needs `unsafe` to reach the webview engine. Every `unsafe` block

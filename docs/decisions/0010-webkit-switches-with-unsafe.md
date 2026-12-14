@@ -1,6 +1,8 @@
 # 0010: WebKit's private feature switches, from one crate that may use `unsafe`
 
-Status: accepted (2026-12-13)
+Status: accepted (2026-12-13). Amended 2026-12-14 (#178): three more keys are switched off the
+same way, `LinkPrefetchEnabled`, `SpeculationRulesPrefetchEnabled` and `WebTransportEnabled`, so
+"the four features" below now means the seven keys of `vc_webkit::SWITCHED_OFF`.
 
 ## Context
 
@@ -42,7 +44,8 @@ The other choice was to accept the risk on macOS.
 ## Consequences
 
 - WebRTC and `preconnect` are off in the main webview on macOS, in frames no script reaches too.
-  The app uses neither.
+  So are WebTransport, `<link rel=prefetch>` and speculation rules (#178). The app uses none of
+  them.
 - Private API can change with any macOS release. The integration test
   `crates/vc-webkit/tests/switches.rs` makes a real `WKWebView` and fails when a key is missing or
   does not switch off, so `cargo test` on a new macOS shows it. In a running app the log shows it.

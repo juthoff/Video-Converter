@@ -7,6 +7,9 @@
 //! - `<link rel=preconnect>` connects to its host, whatever the content security policy says
 //!   (#149).
 //!
+//! WebTransport and the prefetch hints are switched off as well (#178), so none of them can be
+//! another way past the policy.
+//!
 //! The switches are private API of WebKit and need `unsafe` code. This crate is the one place in
 //! the workspace that may have it.
 
@@ -17,12 +20,18 @@ mod macos;
 pub use macos::{is_enabled, switch_off, switch_off_features};
 
 /// The keys of the WebKit features that are turned off, as `+[WKPreferences _features]` names
-/// them: WebRTC (#148), then `preconnect` and the hints like it (#149).
-pub const SWITCHED_OFF: [&str; 4] = [
+/// them: WebRTC (#148), then `preconnect` and the hints like it (#149), then `<link rel=prefetch>`,
+/// speculation rules and WebTransport (#178). WebTransport is on by default; the two prefetch
+/// features are off by default (macOS 26.6.2) and are switched off so a later WebKit that turns
+/// them on opens no way out. The app uses none of them.
+pub const SWITCHED_OFF: [&str; 7] = [
     "PeerConnectionEnabled",
     "LinkPreconnect",
     "LinkPreconnectEarlyHintsEnabled",
     "LinkDNSPrefetchEnabled",
+    "LinkPrefetchEnabled",
+    "SpeculationRulesPrefetchEnabled",
+    "WebTransportEnabled",
 ];
 
 /// Which of [`SWITCHED_OFF`] a WebKit has, and which it lacks.
@@ -52,10 +61,25 @@ mod tests {
     //!    `found` is `SWITCHED_OFF` in its order, `missing` is empty.
     //! 3. A WebKit with some of the keys: `found` holds those and `missing` the rest, each in the
     //!    order of `SWITCHED_OFF`, whatever the order of `available`.
-    //! 4. The features switched off are WebRTC (#148) and `preconnect` with the hints like it
-    //!    (#149): `SWITCHED_OFF`, exactly and in this order.
+    //! 4. A WebKit with only the prefetch and WebTransport keys (#178), shuffled among other keys:
+    //!    `found` is those three in the order of `SWITCHED_OFF`, `missing` is WebRTC and the
+    //!    connection hints.
+    //! 5. The features switched off are WebRTC (#148), `preconnect` with the hints like it (#149),
+    //!    then link and speculation-rules prefetch and WebTransport (#178): `SWITCHED_OFF`, exactly
+    //!    and in this order.
 
     use super::*;
+
+    /// Every key `SWITCHED_OFF` must hold, in its order.
+    const EXPECTED: [&str; 7] = [
+        "PeerConnectionEnabled",
+        "LinkPreconnect",
+        "LinkPreconnectEarlyHintsEnabled",
+        "LinkDNSPrefetchEnabled",
+        "LinkPrefetchEnabled",
+        "SpeculationRulesPrefetchEnabled",
+        "WebTransportEnabled",
+    ];
 
     #[test]
     fn a_webkit_without_feature_keys_lacks_every_switched_off_key() {
@@ -69,23 +93,28 @@ mod tests {
     fn a_webkit_with_every_key_has_them_all_in_switched_off_order() {
         let available = [
             "WebGPUEnabled",
+            "WebTransportEnabled",
             "LinkDNSPrefetchEnabled",
             "LinkPreconnect",
+            "SpeculationRulesPrefetchEnabled",
             "PeerConnectionEnabled",
             "LinkPreconnect",
             "MediaSourceEnabled",
+            "LinkPrefetchEnabled",
             "LinkPreconnectEarlyHintsEnabled",
+            "WebTransportEnabled",
         ];
 
         let split = split(&available);
 
-        assert_eq!(split.found, SWITCHED_OFF.to_vec());
+        assert_eq!(split.found, EXPECTED);
         assert_eq!(split.missing, Vec::<&str>::new());
     }
 
     #[test]
     fn a_webkit_with_some_keys_splits_them_in_switched_off_order() {
         let available = [
+            "SpeculationRulesPrefetchEnabled",
             "LinkDNSPrefetchEnabled",
             "WebGPUEnabled",
             "PeerConnectionEnabled",
@@ -95,18 +124,45 @@ mod tests {
 
         assert_eq!(
             split.found,
-            ["PeerConnectionEnabled", "LinkDNSPrefetchEnabled"]
+            [
+                "PeerConnectionEnabled",
+                "LinkDNSPrefetchEnabled",
+                "SpeculationRulesPrefetchEnabled",
+            ]
         );
         assert_eq!(
             split.missing,
-            ["LinkPreconnect", "LinkPreconnectEarlyHintsEnabled"]
+            [
+                "LinkPreconnect",
+                "LinkPreconnectEarlyHintsEnabled",
+                "LinkPrefetchEnabled",
+                "WebTransportEnabled",
+            ]
         );
     }
 
     #[test]
-    fn the_switched_off_features_are_webrtc_and_the_connection_hints() {
+    fn a_webkit_with_only_the_prefetch_and_webtransport_keys_lacks_webrtc_and_the_hints() {
+        let available = [
+            "WebTransportEnabled",
+            "MediaSourceEnabled",
+            "SpeculationRulesPrefetchEnabled",
+            "WebGPUEnabled",
+            "LinkPrefetchEnabled",
+        ];
+
+        let split = split(&available);
+
         assert_eq!(
-            SWITCHED_OFF,
+            split.found,
+            [
+                "LinkPrefetchEnabled",
+                "SpeculationRulesPrefetchEnabled",
+                "WebTransportEnabled",
+            ]
+        );
+        assert_eq!(
+            split.missing,
             [
                 "PeerConnectionEnabled",
                 "LinkPreconnect",
@@ -114,5 +170,10 @@ mod tests {
                 "LinkDNSPrefetchEnabled",
             ]
         );
+    }
+
+    #[test]
+    fn the_switched_off_features_are_webrtc_the_connection_hints_prefetch_and_webtransport() {
+        assert_eq!(SWITCHED_OFF, EXPECTED);
     }
 }

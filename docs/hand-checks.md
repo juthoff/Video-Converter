@@ -40,6 +40,17 @@ capture such as Wireshark for host lookups and SMB (filters `dns.qry.name == "x.
 - **`preconnect`** (#149). Add `<link rel=preconnect href=http://x.example/>` and
   `<link rel=preconnect href=http://127.0.0.1:9999/>`. No lookup and no connection.
   `--host-resolver-rules` is what should stop the first; that it stops the second is not known.
+- **`prefetch`** (#178). Add `<link rel=prefetch href=http://x.example/>` and
+  `<link rel=prefetch href=http://127.0.0.1:9999/>` to `document.head`. No lookup and no
+  connection.
+- **Speculation rules** (#178). In the console:
+  `document.head.appendChild(Object.assign(document.createElement("script"), {type: "speculationrules", textContent: JSON.stringify({prefetch: [{source: "list", urls: ["http://127.0.0.1:9999/a", "http://x.example/b"]}]})}))`.
+  No lookup and no connection.
+- **WebTransport** (#178). In the console: `new WebTransport("https://127.0.0.1:9999/")`, then
+  `new WebTransport("https://x.example/")`. Each throws or rejects for the content security
+  policy, and no UDP packet goes to port 9999 (packet capture, filter `udp.port == 9999`).
+- **Anchor DNS prefetching** (#178). Add `<a href=http://x.example/>x</a>` to `document.body`,
+  also inside a new frame (`srcdoc`). No lookup of `x.example` is made.
 - **Download** (#118). In the console:
   `Object.assign(document.body.appendChild(document.createElement("a")), {download: "", href: "http://x.example/f"}).click()`.
   No lookup is made, and no file is saved.
@@ -74,6 +85,18 @@ way. A failure here is a new issue.
   `RTCPeerConnection` either.
 - **`preconnect`** (#149). Do the Windows check of that name. `LinkPreconnect` is off, so the
   listener sees no connection.
+- **`prefetch`, speculation rules, WebTransport, anchor DNS prefetching** (#178). Read from
+  WebKit's preferences in a fresh `WKWebView`, not measured with a listener
+  (`crates/vc-webkit/tests/switches.rs` prints them). 2026-12-14, macOS 26.6.2:
+  `LinkPrefetchEnabled` and `SpeculationRulesPrefetchEnabled` are off by default.
+  `WebTransportEnabled` is on by default. All three are now switched off with the others.
+  `-[WKPreferences _dnsPrefetchingEnabled]` is off by default. The test fails if a key can no
+  longer be switched off, or if that preference reads on. If the getter is gone, it only prints a
+  line. Still open: whether a page can turn anchor DNS prefetching back on with
+  `<meta http-equiv=x-dns-prefetch-control content=on>` in a frame whose `src` has not loaded.
+  Insert that meta and `<a href=http://x.example/>x</a>` into
+  `frames[frames.length - 1].document` of such a frame. No lookup of `x.example` is made. The
+  Windows checks of the same names are still to be done.
 - **A drag from the page chooses nothing** (#120). Do the same as on Linux. On macOS, wry 0.58
   (`src/wkwebview/drag_drop.rs`) reads every file `NSURL` on the drag pasteboard and never checks
   where the drag came from. So the code alone doesn't show that this is safe: it depends on whether
