@@ -1219,7 +1219,7 @@ function names(commands) {
 describe("only paths the user dropped or picked", () => {
   it("every command that takes a path checks it", async () => {
     // These name a job by the path it was asked for, and touch no file.
-    const onlyNameAJob = ["cancel_preview", "cancel_thumbnails"];
+    const onlyNameAJob = ["cancel_keyframes", "cancel_preview", "cancel_thumbnails"];
     const code = await shellSource();
     const commands = tauriCommands(code);
     // The premise: no command is written in a way the parser does not see.
@@ -1233,6 +1233,7 @@ describe("only paths the user dropped or picked", () => {
       "find_cover",
       "open_preview",
       "probe_file",
+      "request_keyframes",
       "request_thumbnails",
       ...onlyNameAJob,
     ]) {
