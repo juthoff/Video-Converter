@@ -24,7 +24,7 @@ use std::process::Command;
 use std::sync::Barrier;
 use std::thread;
 
-use vc_testkit::{fixtures_dir, generate, Clip, ClipError, DURATION_SECONDS};
+use vc_testkit::{fixtures_dir, generate, Clip, ClipError};
 
 const FFMPEG: &str = "ffmpeg";
 
@@ -137,9 +137,10 @@ fn every_clip_is_generated_as_its_recipe_says() {
         );
         assert_eq!(streams(&path), expected_streams(clip), "{clip:?}");
         let duration = duration_seconds(&path);
+        let seconds = clip.seconds();
         assert!(
-            (duration - f64::from(DURATION_SECONDS)).abs() <= 0.5,
-            "{clip:?}: lasts {duration} s, not about {DURATION_SECONDS} s"
+            (duration - f64::from(seconds)).abs() <= 0.5,
+            "{clip:?}: lasts {duration} s, not about {seconds} s"
         );
     }
 }

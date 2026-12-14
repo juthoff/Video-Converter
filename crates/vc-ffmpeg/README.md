@@ -15,6 +15,7 @@ do run FFmpeg generate their own clips of a few seconds.
 | `job_log` | the file that keeps one job's FFmpeg stderr |
 | `progress` | reading what FFmpeg prints with `-progress`: how far a job is |
 | `proxy` | the preview proxy: a small H.264/AAC MP4 of a file the webview cannot play itself |
+| `keyframes` | where a file's keyframes are, read from its packets with ffprobe and cached per file |
 | `thumbnail` | a file's poster frame and thumbnail strip, made with keyframe seeks into a cache folder |
 | `cache` | writing and checking files in the app's cache folder, without following links |
 | `cover` | the small copy of a cover picture, made into the same cache folder as the thumbnails |

@@ -58,6 +58,7 @@ pub mod exports;
 pub mod files;
 pub mod guard;
 pub mod import;
+pub mod keyframes;
 pub mod logging;
 pub mod media_scheme;
 pub mod picked;
@@ -397,6 +398,49 @@ fn thumbnails_piece(app: tauri::AppHandle, path: String, duration: Option<f64>) 
     })
 }
 
+/// The piece of [`Background::Keyframes`] work that lists the keyframes of `path`. It answers
+/// through events, like [`thumbnails_piece`].
+fn keyframes_piece(app: tauri::AppHandle, path: String) -> Piece {
+    Box::new(move |cancel| {
+        let made = list_keyframes(&app, Path::new(&path), cancel);
+        let sent = match made {
+            // Cancelled: the editor no longer has the file and wants no answer.
+            Ok(None) => Ok(()),
+            Ok(Some(times)) => app.emit(
+                keyframes::READY_EVENT,
+                keyframes::KeyframesReady { path, times },
+            ),
+            Err(error) => {
+                warn_kind("The keyframes could not be listed")(&error);
+                app.emit(
+                    keyframes::FAILED_EVENT,
+                    keyframes::KeyframesFailed { path, error },
+                )
+            }
+        };
+        if let Err(error) = sent {
+            tracing::warn!("The UI could not be told about keyframes: {error}");
+        }
+    })
+}
+
+/// The keyframes of the main video of `source`, probed anew so they rest on what is on disk now.
+fn list_keyframes(
+    app: &tauri::AppHandle,
+    source: &Path,
+    cancel: &CancelToken,
+) -> Result<Option<Vec<f64>>, CommandError> {
+    let toolchain = toolchain(app)?;
+    let media = probe(&toolchain.ffprobe.path, &probe_runner(app), source)?;
+    keyframes::make(
+        &toolchain.ffprobe.path,
+        source,
+        &media,
+        &cache_dir(app)?,
+        cancel,
+    )
+}
+
 /// The piece of [`Background::Thumbnails`] work that makes the small copy of `cover`. The path
 /// of the copy goes to `reply`, or nothing when there is none.
 fn small_cover_piece(
@@ -629,6 +673,28 @@ fn request_thumbnails(
 #[tauri::command]
 fn cancel_thumbnails(exports: tauri::State<'_, Exports>, path: String) {
     exports.cancel_key(Background::Thumbnails, &path);
+}
+
+/// Asks for the keyframes of the file at `path`, the times a cut can start without encoding.
+/// `keyframes://ready` or `keyframes://failed` follows, unless [`cancel_keyframes`] comes first.
+// A plain command like `request_thumbnails`: queueing never waits for the work.
+#[tauri::command]
+fn request_keyframes(
+    app: tauri::AppHandle,
+    chosen: tauri::State<'_, ChosenPaths>,
+    exports: tauri::State<'_, Exports>,
+    path: String,
+) -> Result<(), CommandError> {
+    chosen.check(&path)?;
+    let piece = keyframes_piece(app, path.clone());
+    exports.submit(Background::Keyframes, &path, piece);
+    Ok(())
+}
+
+/// Says that the keyframes of the file at `path` are no longer wanted. No event follows.
+#[tauri::command]
+fn cancel_keyframes(exports: tauri::State<'_, Exports>, path: String) {
+    exports.cancel_key(Background::Keyframes, &path);
 }
 
 /// Returns the user's settings.
@@ -1725,6 +1791,8 @@ pub fn run() {
             probe_file,
             request_thumbnails,
             cancel_thumbnails,
+            request_keyframes,
+            cancel_keyframes,
             open_preview,
             cancel_preview,
             find_cover,

@@ -93,6 +93,9 @@ pub const MAX_UNFINISHED: usize = 100;
 pub enum Background {
     Thumbnails,
     Proxies,
+    /// Lists of keyframes for the editor: short, but they must not wait behind a Library's
+    /// thumbnails.
+    Keyframes,
 }
 
 impl Background {
@@ -101,6 +104,7 @@ impl Background {
         match self {
             Self::Thumbnails => "thumbnails",
             Self::Proxies => "proxies",
+            Self::Keyframes => "keyframes",
         }
     }
 }

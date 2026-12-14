@@ -436,6 +436,65 @@ export async function onThumbnails(handler: (event: ThumbnailEvent) => void): Pr
 }
 
 /**
+ * Asks for the keyframes of the file at `path`: the times, in seconds of the file, where a cut
+ * can start without encoding. Resolves at once; the times arrive through `onKeyframes`.
+ */
+export function requestKeyframes(path: string): Promise<void> {
+  return call<void>("request_keyframes", { path });
+}
+
+/** Says that the keyframes of the file at `path` are no longer wanted. No event follows. */
+export function cancelKeyframes(path: string): Promise<void> {
+  return call<void>("cancel_keyframes", { path });
+}
+
+/** The answer to `requestKeyframes`, for the file at `path`. `times` are sorted. */
+export type KeyframeEvent =
+  | { type: "ready"; path: string; times: number[] }
+  | { type: "failed"; path: string; error: BackendError };
+
+/** Mirrors `KeyframesReady` in `src-tauri/src/keyframes.rs`. */
+interface KeyframesReadyPayload {
+  path: string;
+  times: number[];
+}
+
+/** Mirrors `KeyframesFailed` in `src-tauri/src/keyframes.rs`. */
+interface KeyframesFailedPayload {
+  path: string;
+  error: unknown;
+}
+
+/**
+ * Calls `handler` when keyframes are known or could not be read. Resolves with the function
+ * that ends the subscription.
+ */
+export async function onKeyframes(handler: (event: KeyframeEvent) => void): Promise<() => void> {
+  let stopReady: (() => void) | undefined;
+  try {
+    // The event names are `READY_EVENT` and `FAILED_EVENT` in `src-tauri/src/keyframes.rs`.
+    stopReady = await listen<KeyframesReadyPayload>("keyframes://ready", ({ payload }) => {
+      handler({ type: "ready", path: payload.path, times: payload.times });
+    });
+    const stopFailed = await listen<KeyframesFailedPayload>(
+      "keyframes://failed",
+      ({ payload }) => {
+        handler({ type: "failed", path: payload.path, error: toBackendError(payload.error) });
+      },
+    );
+    const stop = stopReady;
+    return () => {
+      stop();
+      stopFailed();
+    };
+  } catch (error) {
+    // Half a subscription is none: nobody would ever end the first one.
+    stopReady?.();
+    throw toBackendError(error);
+  }
+}
+
+/**
  * What keeps the webview from playing a file as it is; `value` is FFmpeg's name for it.
  * Mirrors `ProxyReason` in `crates/vc-core/src/preview.rs`.
  */

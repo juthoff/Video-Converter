@@ -63,7 +63,43 @@ pub enum Clip {
     MkvH264TenBit,
     /// Matroska, H.264 + AC-3 in 5.1: needs an audio conversion that keeps the channels.
     MkvH264Surround,
+    /// MP4, faststart, [`GOP_SECONDS`] long, H.264 with a keyframe exactly every second
+    /// (25 frames) and no others, AAC, and a `mov_text` subtitle with one cue per second
+    /// ("Second 1" … "Second 6"): the clip for cutting.
+    Mp4Gop,
 }
+
+/// How long [`Clip::Mp4Gop`] is: long enough for cuts between keyframes.
+pub const GOP_SECONDS: u32 = 6;
+
+/// The streams [`Clip::Mp4Gop`] has besides its main video and audio.
+const GOP_OTHER_STREAMS: [(&str, &str); 1] = [("subtitle", "mov_text")];
+
+/// The subtitles of [`Clip::Mp4Gop`]: one cue per second.
+const GOP_SUBTITLES: &str = "1
+00:00:00,000 --> 00:00:01,000
+Second 1
+
+2
+00:00:01,000 --> 00:00:02,000
+Second 2
+
+3
+00:00:02,000 --> 00:00:03,000
+Second 3
+
+4
+00:00:03,000 --> 00:00:04,000
+Second 4
+
+5
+00:00:04,000 --> 00:00:05,000
+Second 5
+
+6
+00:00:05,000 --> 00:00:06,000
+Second 6
+";
 
 /// The streams [`Clip::Mp4Rich`] has besides its main video and audio.
 const RICH_OTHER_STREAMS: [(&str, &str); 4] = [
@@ -131,7 +167,7 @@ pub struct ClipSpec {
 }
 
 impl Clip {
-    pub const ALL: [Clip; 15] = [
+    pub const ALL: [Clip; 16] = [
         Clip::Mp4H264Aac,
         Clip::Mp4H264AacNoFaststart,
         Clip::M4vH264Aac,
@@ -147,7 +183,16 @@ impl Clip {
         Clip::Mp4Ac3ThenAac,
         Clip::MkvH264TenBit,
         Clip::MkvH264Surround,
+        Clip::Mp4Gop,
     ];
+
+    /// How long the clip is, in seconds.
+    pub fn seconds(self) -> u32 {
+        match self {
+            Clip::Mp4Gop => GOP_SECONDS,
+            _ => DURATION_SECONDS,
+        }
+    }
 
     pub fn spec(self) -> ClipSpec {
         let (extension, video, audio, faststart) = match self {
@@ -165,9 +210,11 @@ impl Clip {
             Clip::Mp4Ac3ThenAac => ("mp4", Some("h264"), Some("ac3"), Some(true)),
             Clip::MkvH264TenBit => ("mkv", Some("h264"), Some("aac"), None),
             Clip::MkvH264Surround => ("mkv", Some("h264"), Some("ac3"), None),
+            Clip::Mp4Gop => ("mp4", Some("h264"), Some("aac"), Some(true)),
         };
         let other_streams: &'static [(&'static str, &'static str)] = match self {
             Clip::Mp4Rich => &RICH_OTHER_STREAMS,
+            Clip::Mp4Gop => &GOP_OTHER_STREAMS,
             Clip::Mp4Ac3ThenAac => &[("audio", "aac")],
             _ => &[],
         };
@@ -199,6 +246,7 @@ impl Clip {
             Clip::Mp4Ac3ThenAac => "mp4-ac3-then-aac",
             Clip::MkvH264TenBit => "mkv-h264-ten-bit",
             Clip::MkvH264Surround => "mkv-h264-surround",
+            Clip::Mp4Gop => "mp4-h264-gop",
         };
         format!("{name}.v{RECIPE_VERSION}.{}", self.spec().extension)
     }
@@ -216,6 +264,10 @@ impl Clip {
                     contents: RICH_SUBTITLES,
                 },
             ],
+            Clip::Mp4Gop => &[SideInput {
+                demuxer: "srt",
+                contents: GOP_SUBTITLES,
+            }],
             _ => &[],
         }
     }
@@ -228,6 +280,9 @@ impl Clip {
     fn recipe(self, side_inputs: &[PathBuf]) -> Vec<OsString> {
         if self == Clip::Mp4Rich {
             return rich_recipe(&side_inputs[0], &side_inputs[1]);
+        }
+        if self == Clip::Mp4Gop {
+            return gop_recipe(&side_inputs[0]);
         }
         let spec = self.spec();
         let mut args: Vec<OsString> = Vec::new();
@@ -361,6 +416,41 @@ fn rich_recipe(metadata: &Path, subtitles: &Path) -> Vec<OsString> {
         "-metadata:s:s:0", "language=eng",
         "-disposition:a:0", "default",
         "-disposition:a:1", "0",
+        "-movflags", "+faststart",
+        "-f", "mp4",
+    ];
+    args.extend(words(&options));
+    args
+}
+
+/// The FFmpeg arguments of [`Clip::Mp4Gop`], reading its subtitles from `subtitles`.
+fn gop_recipe(subtitles: &Path) -> Vec<OsString> {
+    let words = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+    let mut args = Vec::new();
+    let video = format!("testsrc2=duration={GOP_SECONDS}:size=320x180:rate=25");
+    let sound = format!("sine=frequency=440:duration={GOP_SECONDS}");
+    for source in [video.as_str(), &sound] {
+        args.extend(words(&["-f", "lavfi", "-i", source]));
+    }
+    args.extend(words(&["-f", "srt", "-i"]));
+    args.push(subtitles.as_os_str().to_owned());
+
+    #[rustfmt::skip] // one option and its value per line
+    let options = [
+        "-map", "0:v",
+        "-map", "1:a",
+        "-map", "2:s",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p",
+        // A keyframe every 25 frames, one a second, and none in between: no scene cuts, and
+        // every keyframe an IDR frame, which a cut may start on.
+        "-g", "25",
+        "-keyint_min", "25",
+        "-sc_threshold", "0",
+        "-x264-params", "open-gop=0",
+        "-c:a", "aac",
+        "-c:s", "mov_text",
         "-movflags", "+faststart",
         "-f", "mp4",
     ];
@@ -540,9 +630,9 @@ mod tests {
     //!    `to_string()`, entries in the target dir.
     //! 5. A clip that is already there is returned untouched, without starting FFmpeg: returned
     //!    path, file contents.
-    //! 6. Only the fragmented clip is fragmented, and only the rich clip and the one with two
-    //!    audio tracks have streams besides their main video and audio: `spec()` fragmented and
-    //!    other_streams over `Clip::ALL`.
+    //! 6. Only the fragmented clip is fragmented, and only the rich clip, the one with two audio
+    //!    tracks and the clip for cutting have streams besides their main video and audio:
+    //!    `spec()` fragmented and other_streams over `Clip::ALL`.
     //! 7. A clip whose recipe reads side files leaves none of them behind when FFmpeg is
     //!    missing: error variant, entries in the target dir.
 
@@ -611,6 +701,7 @@ mod tests {
             (Clip::Mp4Ac3ThenAac, "mp4", Some("h264"), Some("ac3"), Some(true)),
             (Clip::MkvH264TenBit, "mkv", Some("h264"), Some("aac"), None),
             (Clip::MkvH264Surround, "mkv", Some("h264"), Some("ac3"), None),
+            (Clip::Mp4Gop, "mp4", Some("h264"), Some("aac"), Some(true)),
         ];
         for (clip, extension, video, audio, faststart) in recipes {
             let spec = clip.spec();
@@ -681,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_fragmented_clip_is_fragmented_and_two_clips_have_other_streams() {
+    fn only_the_fragmented_clip_is_fragmented_and_three_clips_have_other_streams() {
         for clip in Clip::ALL {
             let spec = clip.spec();
 
@@ -694,6 +785,7 @@ mod tests {
                     ("data", "bin_data"),
                 ],
                 Clip::Mp4Ac3ThenAac => &[("audio", "aac")],
+                Clip::Mp4Gop => &[("subtitle", "mov_text")],
                 _ => &[],
             };
             assert_eq!(spec.other_streams, expected, "{clip:?}");
